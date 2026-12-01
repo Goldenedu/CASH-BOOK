@@ -45,21 +45,65 @@ export async function getStudentMoneyData(db, body) {
     const studentIdFilter = parseInt(body.studentId, 10) || 0;
     const balanceFilter = String(body.balanceFilter || "").trim(); // 'has_balance' | 'zero_balance'
 
+    // 🎯 CSV Export ဖြစ်ပါက ၁ ကြိမ်လျှင် 5000 အထိ ခွင့်ပြုပြီး UI ပုံမှန်ကြည့်ချိန်တွင် 100 ဖြင့် ထိန်းချုပ်မည်
+    const isExport = body.isExport === true || body.isExport === 'true';
     const page = Math.max(1, parseInt(body.page || 1, 10));
-    const limit = Math.min(100, Math.max(1, parseInt(body.limit || 20, 10)));
+    const maxLimit = isExport ? 5000 : 100;
+    const limit = Math.min(maxLimit, Math.max(1, parseInt(body.limit || 20, 10)));
     const offset = (page - 1) * limit;
 
     const dateFrom = String(body.dateFrom || body.fromDate || "").trim();
     const dateTo = String(body.dateTo || body.toDate || "").trim();
 
-    let whereClauses = [`(fy IN (?, ?))`];
-    let params = [fy, `FY ${fy}`];
+    // 1. Base Filters (FY + Student ID + Search + Balance Filter)
+    let baseWhereClauses = [`fy IN (?, ?)`];
+    let baseParams = [fy, `FY ${fy}`];
 
     // 🎯 FIX 1: ကျောင်းသားတစ်ဦးချင်း စစ်ဆေးရာတွင် Primary Key (id) နှင့် မရောထွေးစေဘဲ student_id သီးသန့်သာ စစ်သည်
     if (studentIdFilter > 0) {
-      whereClauses.push(`student_id = ?`);
-      params.push(studentIdFilter);
+      baseWhereClauses.push(`student_id = ?`);
+      baseParams.push(studentIdFilter);
     }
+
+    // 🎯 FIX 2: ရှာဖွေရာတွင် ဂဏန်းဖြစ်ပါက တိတိကျကျ 4-Digit (ID#### ဥပမာ - 0076) ဖြင့်သာ စစ်ဆေးသည်
+    if (searchVal) {
+      const numMatch = searchVal.match(/^\s*(?:ID\s*[-:\s]*)?(\d+)\s*$/i);
+      if (numMatch) {
+        const studentIdNum = parseInt(numMatch[1], 10);
+        const padded4Digit = String(studentIdNum).padStart(4, '0');
+        baseWhereClauses.push(`(student_id = ? OR fyid LIKE ? OR fyid_name LIKE ?)`);
+        baseParams.push(studentIdNum, `%${padded4Digit}%`, `%${padded4Digit}%`);
+      } else {
+        baseWhereClauses.push(`(fyid_name LIKE ? OR fyid LIKE ? OR remark LIKE ?)`);
+        const p = `%${searchVal}%`;
+        baseParams.push(p, p, p);
+      }
+    }
+
+    // 🎯 FEATURE: ငွေလက်ကျန်ရှိသော / မရှိသော ကျောင်းသားများအား သီးသန့် စစ်ထုတ်ခြင်း
+    if (balanceFilter === 'has_balance') {
+      baseWhereClauses.push(`student_id IN (
+        SELECT student_id
+        FROM student_money
+        WHERE fy IN (?, ?) AND student_id > 0
+        GROUP BY student_id
+        HAVING ROUND(SUM(debit - credit), 2) > 0
+      )`);
+      baseParams.push(fy, `FY ${fy}`);
+    } else if (balanceFilter === 'zero_balance') {
+      baseWhereClauses.push(`student_id IN (
+        SELECT student_id
+        FROM student_money
+        WHERE fy IN (?, ?) AND student_id > 0
+        GROUP BY student_id
+        HAVING ROUND(SUM(debit - credit), 2) <= 0
+      )`);
+      baseParams.push(fy, `FY ${fy}`);
+    }
+
+    // 2. Full Filters (Base Filters + Date Range)
+    let whereClauses = [...baseWhereClauses];
+    let params = [...baseParams];
 
     if (dateFrom) {
       whereClauses.push(`date >= ?`);
@@ -70,118 +114,163 @@ export async function getStudentMoneyData(db, body) {
       params.push(dateTo);
     }
 
-    // 🎯 FIX 2: ရှာဖွေရာတွင် ဂဏန်းဖြစ်ပါက တိတိကျကျ 4-Digit (ID#### ဥပမာ - 0076) ဖြင့်သာ စစ်ဆေးသည် (ID 1176 နှင့် လုံးဝ မရောတော့ပါ)
-    if (searchVal) {
-      const numMatch = searchVal.match(/^\s*(?:ID\s*[-:\s]*)?(\d+)\s*$/i);
-      if (numMatch) {
-        const studentIdNum = parseInt(numMatch[1], 10);
-        const padded4Digit = String(studentIdNum).padStart(4, '0'); // 76 -> 0076
-        whereClauses.push(`(student_id = ? OR fyid LIKE ? OR fyid_name LIKE ?)`);
-        params.push(studentIdNum, `%${padded4Digit}%`, `%${padded4Digit}%`);
-      } else {
-        whereClauses.push(`(fyid_name LIKE ? OR fyid LIKE ? OR remark LIKE ?)`);
-        const p = `%${searchVal}%`;
-        params.push(p, p, p);
-      }
-    }
-
-    // 🎯 FEATURE: ငွေလက်ကျန်ရှိသော ကျောင်းသားများအား သီးသန့် စစ်ထုတ်ခြင်း
-    if (balanceFilter === 'has_balance') {
-      whereClauses.push(`student_id IN (
-        SELECT student_id 
-        FROM student_money 
-        WHERE fy IN (?, ?) AND student_id IS NOT NULL 
-        GROUP BY student_id 
-        HAVING SUM(debit - credit) > 0
-      )`);
-      params.push(fy, `FY ${fy}`);
-    } else if (balanceFilter === 'zero_balance') {
-      whereClauses.push(`student_id IN (
-        SELECT student_id 
-        FROM student_money 
-        WHERE fy IN (?, ?) AND student_id IS NOT NULL 
-        GROUP BY student_id 
-        HAVING SUM(debit - credit) <= 0
-      )`);
-      params.push(fy, `FY ${fy}`);
-    }
-
+    const baseWhereSql = `WHERE ${baseWhereClauses.join(' AND ')}`;
     const whereSql = `WHERE ${whereClauses.join(' AND ')}`;
 
-    // 🚀 D1 BATCH OPTIMIZATION: Zero Extra Round-Trip (Active Depositors Count Included)
+    const dataQuery = `
+      SELECT id, no, date, fy, student_id, fyid, fyid_name, class, method, debit, credit, balances, remark, uniqueid
+      FROM student_money ${whereSql}
+      ORDER BY no DESC, id DESC
+      LIMIT ? OFFSET ?
+    `;
+
+    // =========================================================================
+    // 🚀 FAST PATH FOR CSV EXPORT (KPI / Vault SUM Query များကို Skip လုပ်သည်)
+    // =========================================================================
+    if (isExport) {
+      const exportBatch = [
+        db.prepare(dataQuery).bind(...params, limit, offset)
+      ];
+      if (page === 1) {
+        exportBatch.push(db.prepare(`SELECT COUNT(id) as c FROM student_money ${whereSql}`).bind(...params));
+      }
+
+      const exportRes = await db.batch(exportBatch);
+      const rawRows = exportRes[0]?.results || [];
+      const totalRows = (page === 1) ? (exportRes[1]?.results[0]?.c || 0) : 0;
+
+      return {
+        success: true,
+        data: rawRows.map(r => ({
+          ...r, studentId: r.student_id, fyidName: r.fyid_name, uniqueId: r.uniqueid
+        })),
+        totalRows,
+        page,
+        limit,
+        stats: {}
+      };
+    }
+
+    // =========================================================================
+    // 🚀 NORMAL UI & STATEMENT MODAL PATH (Single D1 Batch Round-Trip)
+    // =========================================================================
+    const hasSearchOrBalFilter = Boolean(searchVal || balanceFilter);
+    const hasDateFilter = Boolean(dateFrom || dateTo);
+
     const batchQueries = [
-      // ၁။ Pagination အတွက် Filtered Count
+      // [0] Pagination အတွက် Filtered Count
       db.prepare(`SELECT COUNT(id) as c FROM student_money ${whereSql}`).bind(...params),
 
-      // ၂။ Filtered Range Stats & Active Depositors (မုန့်ဖိုးအပ်နှံထားသော ကျောင်းသားဦးရေပါ တစ်ပါတည်း တွက်ချက်သည်)
+      // [1] Filtered Deposit & Withdraw (student_id > 0 ဖြစ်မှသာ ကျောင်းသားငွေသွင်း/ထုတ်အဖြစ် တွက်မည်)
       db.prepare(`
-        SELECT 
-          COALESCE(SUM(CASE WHEN student_id IS NOT NULL THEN debit ELSE 0 END), 0) as d,
-          COALESCE(SUM(CASE WHEN student_id IS NOT NULL THEN credit ELSE 0 END), 0) as c,
-          COUNT(DISTINCT CASE WHEN student_id IS NOT NULL THEN student_id END) as active_depositors
+        SELECT
+          COALESCE(SUM(CASE WHEN student_id > 0 THEN debit ELSE 0 END), 0) as d,
+          COALESCE(SUM(CASE WHEN student_id > 0 THEN credit ELSE 0 END), 0) as c
         FROM student_money ${whereSql}
-      `).bind(...params)
+      `).bind(...params),
+
+      // [2] Table Data Rows
+      db.prepare(dataQuery).bind(...params, limit, offset)
     ];
 
     if (studentIdFilter > 0) {
-      // 🎯 FIX: student_id တစ်ခုတည်းကိုသာ စစ်ဆေးပြီး မသက်ဆိုင်သော အခြား Transaction ID များကို လုံးဝ ပေါင်းမထည့်စေရ
+      // [3] Statement Modal: ကျောင်းသားတစ်ဦးတည်း၏ FY တစ်ခုလုံးစာ All-Time Current Balance
       batchQueries.push(
         db.prepare(`
-          SELECT 
+          SELECT
             COALESCE(SUM(debit), 0) as cum_d,
             COALESCE(SUM(credit), 0) as cum_c
-          FROM student_money 
+          FROM student_money
           WHERE student_id = ? AND fy IN (?, ?)
         `).bind(studentIdFilter, fy, `FY ${fy}`)
       );
     } else {
-      // 🎯 ပင်မ Finance စာအုပ်ကြီးအတွက် တစ်ကျောင်းလုံး၏ Trust Balance နှင့် PM Cashier လက်ကျန် ဆွဲယူခြင်း
+      // [3] Active Depositors: လက်ရှိ မုန့်ဖိုးလက်ကျန် (> 0 MMK) အမှန်တကယ် ရှိနေသေးသော ကျောင်းသားဦးရေ
       batchQueries.push(
         db.prepare(`
-          SELECT 
-            COALESCE(SUM(CASE WHEN student_id IS NOT NULL THEN debit ELSE 0 END), 0) as cum_d,
-            COALESCE(SUM(CASE WHEN student_id IS NOT NULL THEN credit ELSE 0 END), 0) as cum_c
-          FROM student_money WHERE fy IN (?, ?)
-        `).bind(fy, `FY ${fy}`),
-        db.prepare(`SELECT COALESCE(SUM(debit - credit), 0) as pm_bal FROM pm_cashier_book WHERE fy IN (?, ?)`).bind(fy, `FY ${fy}`)
+          SELECT COUNT(*) as active_depositors FROM (
+            SELECT student_id
+            FROM student_money
+            ${baseWhereSql} AND student_id > 0
+            GROUP BY student_id
+            HAVING ROUND(SUM(debit - credit), 2) > 0
+          )
+        `).bind(...baseParams),
+
+        // [4] PM Cashier Counter Cash Balance
+        db.prepare(`
+          SELECT COALESCE(SUM(debit - credit), 0) as pm_bal
+          FROM pm_cashier_book
+          WHERE fy IN (?, ?)
+        `).bind(fy, `FY ${fy}`)
       );
+
+      // [5] Search သို့မဟုတ် Date Filter သုံးထားလျှင်လည်း Transfer Modal အတွက် တစ်ကျောင်းလုံး၏ Vault Cash အမှန်ကို သီးသန့်ယူထားမည်
+      if (hasSearchOrBalFilter || hasDateFilter) {
+        batchQueries.push(
+          db.prepare(`
+            SELECT
+              COALESCE(SUM(CASE WHEN student_id > 0 THEN debit ELSE 0 END), 0) as school_d,
+              COALESCE(SUM(CASE WHEN student_id > 0 THEN credit ELSE 0 END), 0) as school_c
+            FROM student_money
+            WHERE fy IN (?, ?)
+          `).bind(fy, `FY ${fy}`)
+        );
+      }
     }
 
     const batchResults = await db.batch(batchQueries);
     const totalRows = batchResults[0]?.results[0]?.c || 0;
     const stats = batchResults[1]?.results[0] || { d: 0, c: 0 };
-    const cumStats = batchResults[2]?.results[0] || { cum_d: 0, cum_c: 0 };
+    const rawRows = batchResults[2]?.results || [];
 
-    // ကျောင်းသား Statement ဖြစ်ပါက ထိုကျောင်းသား၏ All-Time Balance ဖြစ်ပြီး ပင်မစာအုပ်ဖြစ်ပါက ကျောင်းလုံးကျွတ် Cumulative Trust Balance ဖြစ်သည်
-    const cumulativeTrustBal = parseFloat(cumStats.cum_d || 0) - parseFloat(cumStats.cum_c || 0);
-    const pmCashierCash = (studentIdFilter === 0 && batchResults[3]) ? parseFloat(batchResults[3].results[0]?.pm_bal || 0) : 0;
-    const financeVaultCash = (studentIdFilter === 0) ? (cumulativeTrustBal - pmCashierCash) : 0;
+    const totalIncome = parseFloat(stats.d || 0);
+    const totalExpense = parseFloat(stats.c || 0);
+    const filteredBalance = totalIncome - totalExpense;
 
-    const dataQuery = `
-      SELECT id, no, date, fy, student_id, fyid, fyid_name, class, method, debit, credit, balances, remark, uniqueid 
-      FROM student_money ${whereSql} 
-      ORDER BY CAST(no AS INTEGER) DESC, id DESC 
-      LIMIT ? OFFSET ?
-    `;
-    const rowsRes = await db.prepare(dataQuery).bind(...params, limit, offset).all();
+    let displayBalance = filteredBalance;
+    let activeDepositors = 0;
+    let pmCashierCash = 0;
+    let financeVaultCash = 0;
+
+    if (studentIdFilter > 0) {
+      const cumStats = batchResults[3]?.results[0] || { cum_d: 0, cum_c: 0 };
+      const studentAllTimeBal = parseFloat(cumStats.cum_d || 0) - parseFloat(cumStats.cum_c || 0);
+      displayBalance = studentAllTimeBal;
+      activeDepositors = studentAllTimeBal > 0 ? 1 : 0;
+    } else {
+      activeDepositors = parseInt(batchResults[3]?.results[0]?.active_depositors || 0, 10);
+      pmCashierCash = parseFloat(batchResults[4]?.results[0]?.pm_bal || 0);
+
+      const schoolTrustBal = (hasSearchOrBalFilter || hasDateFilter)
+        ? (parseFloat(batchResults[5]?.results[0]?.school_d || 0) - parseFloat(batchResults[5]?.results[0]?.school_c || 0))
+        : filteredBalance;
+
+      financeVaultCash = schoolTrustBal - pmCashierCash;
+      displayBalance = filteredBalance;
+    }
 
     return {
       success: true,
-      data: (rowsRes.results || []).map(r => ({
+      data: rawRows.map(r => ({
         ...r, studentId: r.student_id, fyidName: r.fyid_name, uniqueId: r.uniqueid
       })),
-      totalRows, page, limit,
+      totalRows,
+      page,
+      limit,
       stats: {
-        totalIncome: parseFloat(stats.d || 0),
-        totalExpense: parseFloat(stats.c || 0),
-        balance: cumulativeTrustBal,
-        activeDepositors: parseInt(stats.active_depositors || 0, 10),
+        totalIncome,
+        totalExpense,
+        balance: displayBalance,
+        activeDepositors,
         pmCashierCash,
         financeVaultCash,
-        filteredBalance: parseFloat(stats.d || 0) - parseFloat(stats.c || 0)
+        filteredBalance
       }
     };
-  } catch (err) { return { success: false, message: err.message }; }
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
 }
 
 export async function getStudentMoneySummary(db, body) {

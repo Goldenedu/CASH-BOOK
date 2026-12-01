@@ -674,35 +674,61 @@ async function exportToCSVStudentMoney() {
   try {
     if (typeof toggleLoading === 'function') toggleLoading(true);
     const searchVal = (document.getElementById('stm-search')?.value || '').trim();
-    // 🎯 Filtered CSV Export Support
     const balanceFilter = (document.getElementById('stm-balance-filter')?.value || '').trim();
     const dateFrom = document.getElementById('stm-date-from')?.value || '';
     const dateTo = document.getElementById('stm-date-to')?.value || '';
 
-    const res = await callApi('getStudentMoneyData', {
-      page: 1,
-      limit: 10000,
-      searchVal,
-      balanceFilter,
-      dateFrom,
-      dateTo,
-      forceRefresh: true
-    }, 'GET');
+    const chunkSize = 5000;
+    let page = 1;
+    let totalRows = 0;
+    let allRecords = [];
 
-    const records = res?.data || gStudentMoneyHistoryData;
-    if (!records || records.length === 0) return showToast("ERROR", "ထုတ်ယူရန် စာရင်း မရှိပါ။");
+    // 🎯 စာရင်း ၅,၀၀၀ ထက်ကျော်နေလျှင်ပင် အကုန်ရသည်အထိ Page အလိုက် ဆက်တိုက်ဆွဲယူသည်
+    while (true) {
+      const res = await callApi('getStudentMoneyData', {
+        page,
+        limit: chunkSize,
+        isExport: true,
+        searchVal,
+        balanceFilter,
+        dateFrom,
+        dateTo,
+        forceRefresh: true
+      }, 'GET');
+
+      if (!res || !res.success) {
+        return showToast("ERROR", res?.message || "CSV Export ဒေတာ ရယူမှု မအောင်မြင်ပါ။");
+      }
+
+      const batch = res.data || [];
+      if (page === 1) {
+        totalRows = res.totalRows || batch.length;
+      }
+      allRecords = allRecords.concat(batch);
+
+      if (batch.length < chunkSize || allRecords.length >= totalRows) {
+        break;
+      }
+      page++;
+    }
+
+    if (allRecords.length === 0) return showToast("ERROR", "ထုတ်ယူရန် စာရင်း မရှိပါ။");
 
     let csv = "NO,DATE,FY,ID,FYID,NAME,CLASS,METHOD,DEBIT,CREDIT,BALANCES,REMARK\n";
     const safeCell = window.safeCsvCell || (s => `"${String(s || '').replace(/"/g, '""')}"`);
-    records.forEach((r, idx) => {
+    allRecords.forEach((r, idx) => {
       const cleanId = typeof window.sanitizeFyidStr === 'function' ? window.sanitizeFyidStr(r.fyid) : (r.fyid || '');
-      csv += `${idx + 1},${safeCell(r.date || '')},${safeCell(r.fy || '')},${r.studentId || ''},${safeCell(cleanId)},${safeCell(r.fyidName || '')},${safeCell(r.class || '')},${safeCell(r.method || '')},${r.debit || 0},${r.credit || 0},${r.balances || 0},${safeCell(r.remark || '')}\n`;
+      const rowNo = r.no || (idx + 1); // Table ရှိ NO အတိုင်း ထုတ်ပေးမည်
+      csv += `${rowNo},${safeCell(r.date || '')},${safeCell(r.fy || '')},${r.studentId || ''},${safeCell(cleanId)},${safeCell(r.fyidName || '')},${safeCell(r.class || '')},${safeCell(r.method || '')},${r.debit || 0},${r.credit || 0},${r.balances || 0},${safeCell(r.remark || '')}\n`;
     });
+
     const blob = new Blob(["\uFEFF" + csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = `Student_Money_${getMMTDateString()}.csv`;
     a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   } catch (e) {
     showToast("ERROR", "CSV Export မအောင်မြင်ပါ။");
   } finally {
