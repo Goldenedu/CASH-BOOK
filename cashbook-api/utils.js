@@ -166,7 +166,10 @@ export async function generateVoucherNo(db, tableName, prefix, entryDate) {
 
   // 🚀 Duplicate Voucher ကာကွယ်ရန် MAX sequence နှင့် COUNT နှစ်ခုလုံးကို စစ်ဆေးသည်
   const maxRow = await db.prepare(
-    `SELECT MAX(CAST(SUBSTR(vr_no, ?) AS INTEGER)) as maxSeq, COUNT(id) as cnt FROM ${tableName} WHERE vr_no LIKE ?`
+    `SELECT vr_no FROM ${tableName}
+    WHERE date = ? AND vr_no >= ? AND vr_no < ?
+    ORDER BY vr_no DESC
+    LIMIT 1`
   ).bind(basePrefix.length + 1, pattern).first();
 
   const maxSeq = maxRow ? Math.max(parseInt(maxRow.maxSeq || 0, 10), parseInt(maxRow.cnt || 0, 10)) : 0;
@@ -179,7 +182,7 @@ export async function generateFyNo(db, tableName, fy) {
 
   // 🚀 MAX(no) နှင့် COUNT(id) နှစ်ခုလုံးကို စစ်ဆေးသဖြင့် NULL ရှိနေသော်လည်း 1 က ပြန်မစတော့ပါ
   const lastNoRow = await db.prepare(
-    `SELECT MAX(CAST(no AS INTEGER)) as maxNo, COUNT(id) as cnt FROM ${tableName} WHERE fy IN (?, ?)`
+    `SELECT no FROM ${tableName} WHERE fy = ? ORDER BY no DESC LIMIT 1`
   ).bind(normFy, cleanFy).first();
   const maxNo = lastNoRow && lastNoRow.maxNo ? parseInt(lastNoRow.maxNo, 10) : 0;
   const cnt = lastNoRow && lastNoRow.cnt ? parseInt(lastNoRow.cnt, 10) : 0;
