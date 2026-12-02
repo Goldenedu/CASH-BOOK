@@ -151,28 +151,28 @@ export function generateUniqueId(prefix) {
 }
 
 export async function generateVoucherNo(db, tableName, prefix, entryDate) {
-  let ddmmyy = "";
-  const parts = String(entryDate || '').split('-');
-  if (parts.length === 3) {
-    const y = parts[0].slice(-2);
-    ddmmyy = `${parts[2]}${parts[1]}${y}`;
-  } else {
-    const now = new Date(Date.now() + (6.5 * 3600 * 1000));
-    ddmmyy = `${String(now.getDate()).padStart(2, '0')}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getFullYear()).slice(-2)}`;
-  }
+  const cleanDate = getMyanmarDateString(entryDate);
+  const parts = cleanDate.split('-');
+  const ddmmyy = `${parts[2]}${parts[1]}${parts[0].slice(-2)}`;
 
   const basePrefix = `${prefix}-${ddmmyy}-`;
-  const pattern = `${basePrefix}%`;
+  const upperBound = `${prefix}-${ddmmyy}.`; // ASCII '.' (46) သည် '-' (45) ထက် ကြီးသဖြင့် Range Seek ရသည်
 
-  // 🚀 Duplicate Voucher ကာကွယ်ရန် MAX sequence နှင့် COUNT နှစ်ခုလုံးကို စစ်ဆေးသည်
-  const maxRow = await db.prepare(
+  // 🚀 1-Row Index Seek (date + vr_no) -> ? ၃ ခု၊ .bind() ၃ ခု အတိအကျ
+  const lastVrRow = await db.prepare(
     `SELECT vr_no FROM ${tableName}
-    WHERE date = ? AND vr_no >= ? AND vr_no < ?
-    ORDER BY vr_no DESC
-    LIMIT 1`
-  ).bind(basePrefix.length + 1, pattern).first();
+     WHERE date = ? AND vr_no >= ? AND vr_no < ?
+     ORDER BY vr_no DESC
+     LIMIT 1`
+  ).bind(cleanDate, basePrefix, upperBound).first();
 
-  const maxSeq = maxRow ? Math.max(parseInt(maxRow.maxSeq || 0, 10), parseInt(maxRow.cnt || 0, 10)) : 0;
+  let maxSeq = 0;
+  if (lastVrRow && lastVrRow.vr_no) {
+    const suffix = String(lastVrRow.vr_no).slice(basePrefix.length);
+    const parsed = parseInt(suffix, 10);
+    if (!isNaN(parsed)) maxSeq = parsed;
+  }
+
   return `${basePrefix}${String(maxSeq + 1).padStart(3, '0')}`;
 }
 
@@ -180,13 +180,18 @@ export async function generateFyNo(db, tableName, fy) {
   const normFy = normalizeFyStr(fy);
   const cleanFy = normFy.replace(/^FY\s*/i, '');
 
-  // 🚀 MAX(no) နှင့် COUNT(id) နှစ်ခုလုံးကို စစ်ဆေးသဖြင့် NULL ရှိနေသော်လည်း 1 က ပြန်မစတော့ပါ
+  // 🎯 Table အလိုက် သိမ်းထားသော FY Format ကို တိကျစွာ ရွေးချယ်ခြင်း
+  const targetFy = (tableName === 'student_money' || tableName === 'student' || tableName === 'promotion')
+    ? cleanFy
+    : normFy;
+
+  // 🚀 1-Row Index Seek (fy + no DESC) -> ? ၁ ခု၊ .bind() ၁ ခု အတိအကျ
   const lastNoRow = await db.prepare(
     `SELECT no FROM ${tableName} WHERE fy = ? ORDER BY no DESC LIMIT 1`
-  ).bind(normFy, cleanFy).first();
-  const maxNo = lastNoRow && lastNoRow.maxNo ? parseInt(lastNoRow.maxNo, 10) : 0;
-  const cnt = lastNoRow && lastNoRow.cnt ? parseInt(lastNoRow.cnt, 10) : 0;
-  return Math.max(maxNo, cnt) + 1;
+  ).bind(targetFy).first();
+
+  const maxNo = lastNoRow && lastNoRow.no ? parseInt(lastNoRow.no, 10) : 0;
+  return (isNaN(maxNo) ? 0 : maxNo) + 1;
 }
 
 /**
