@@ -31,17 +31,26 @@ import {
 function makeRecalcQueue() {
   const targets = new Map();
   return {
-    add(table, fy, date) {
-      if (!table || !fy || !date) return;
+    add(table, fy, date, fromNo = null) {
+      if (!table || !fy) return;
+      if (!date && !fromNo) return;
       const key = `${table}|${normalizeFyStr(fy).replace(/^FY\s*/i, '')}`;
+      const parsedNo = (fromNo && parseInt(fromNo, 10) > 0) ? parseInt(fromNo, 10) : null;
       const existing = targets.get(key);
-      if (!existing || date < existing.date) {
-        targets.set(key, { table, fy, date });
+      if (!existing) {
+        targets.set(key, { table, fy, date: date || null, fromNo: parsedNo });
+      } else {
+        if (date && (!existing.date || date < existing.date)) {
+          existing.date = date;
+        }
+        if (parsedNo && (!existing.fromNo || parsedNo < existing.fromNo)) {
+          existing.fromNo = parsedNo;
+        }
       }
     },
     async flush(db) {
-      for (const { table, fy, date } of targets.values()) {
-        await recalculateLedgerBalances(db, table, fy, date);
+      for (const { table, fy, date, fromNo } of targets.values()) {
+        await recalculateLedgerBalances(db, table, fy, date, fromNo ? { fromNo } : {});
       }
     }
   };
@@ -111,7 +120,11 @@ function createInsertIncomeStatement(db, p, isMigration = false) {
  * ⚡ Phase 2.1: Atomic Batch Clean for Linked Income Records (With `no` & `vr_no` Preservation Map)
  */
 async function cleanLinkedIncomeEntries(db, uniqueid, captureMeta = false) {
-  if (!uniqueid) return { cash: false, bank: false, ca_cash: false, ca_bank: false, preservedMap: new Map() };
+  const emptyMinNo = { income: null, cash: null, bank: null, ca_cash: null, ca_bank: null };
+  if (!uniqueid) {
+    return { cash: false, bank: false, ca_cash: false, ca_bank: false, deletedMinNo: emptyMinNo, preservedMap: new Map() };
+  }
+
   const uids = [
     uniqueid,
     `${uniqueid}_CASH`,
@@ -127,38 +140,48 @@ async function cleanLinkedIncomeEntries(db, uniqueid, captureMeta = false) {
   ];
 
   const placeholders = uids.map(() => '?').join(', ');
+  const tables = ['income', 'cash', 'bank', 'ca_cash', 'ca_bank'];
   const preservedMap = new Map();
+  const deletedMinNo = { ...emptyMinNo };
+  const affected = { income: false, cash: false, bank: false, ca_cash: false, ca_bank: false };
 
-  // 🛡️ Edit/Update လုပ်ချိန်တွင် မူလ no နှင့် vr_no များအားလုံးကို မဖျက်မီ မှတ်သားထားသည်
-  if (captureMeta) {
-    const tables = ['income', 'cash', 'bank', 'ca_cash', 'ca_bank'];
-    const selectBatch = tables.map(tbl =>
-      db.prepare(`SELECT uniqueid, no, vr_no, fy FROM ${tbl} WHERE uniqueid IN (${placeholders})`).bind(...uids)
-    );
-    const results = await db.batch(selectBatch);
-    results.forEach((res, idx) => {
-      const tbl = tables[idx];
-      (res?.results || []).forEach(r => {
-        if (r.uniqueid) {
+  // UNIQUE index ဖြင့် အမှန်တကယ်ရှိသော rows များနှင့် ၎င်းတို့၏ `no` / `vr_no` ကို စစ်ဆေးသည်
+  const selectBatch = tables.map(tbl =>
+    db.prepare(`SELECT uniqueid, no, vr_no, fy FROM ${tbl} WHERE uniqueid IN (${placeholders})`).bind(...uids)
+  );
+  const results = await db.batch(selectBatch);
+
+  const deleteStmts = [];
+  results.forEach((res, idx) => {
+    const tbl = tables[idx];
+    const rows = res?.results || [];
+    if (rows.length > 0) {
+      affected[tbl] = true;
+      deleteStmts.push(
+        db.prepare(`DELETE FROM ${tbl} WHERE uniqueid IN (${placeholders})`).bind(...uids)
+      );
+      rows.forEach(r => {
+        const n = parseInt(r.no, 10);
+        if (!isNaN(n) && n > 0 && (deletedMinNo[tbl] === null || n < deletedMinNo[tbl])) {
+          deletedMinNo[tbl] = n;
+        }
+        if (captureMeta && r.uniqueid) {
           preservedMap.set(`${tbl}:${r.uniqueid}`, { no: r.no, vrNo: r.vr_no, fy: r.fy });
         }
       });
-    });
+    }
+  });
+
+  if (deleteStmts.length > 0) {
+    await db.batch(deleteStmts);
   }
 
-  await db.batch([
-    db.prepare(`DELETE FROM income WHERE uniqueid IN (${placeholders})`).bind(...uids),
-    db.prepare(`DELETE FROM cash WHERE uniqueid IN (${placeholders})`).bind(...uids),
-    db.prepare(`DELETE FROM bank WHERE uniqueid IN (${placeholders})`).bind(...uids),
-    db.prepare(`DELETE FROM ca_cash WHERE uniqueid IN (${placeholders})`).bind(...uids),
-    db.prepare(`DELETE FROM ca_bank WHERE uniqueid IN (${placeholders})`).bind(...uids)
-  ]);
-
   return {
-    cash: true,
-    bank: true,
-    ca_cash: true,
-    ca_bank: true,
+    cash: affected.cash,
+    bank: affected.bank,
+    ca_cash: affected.ca_cash,
+    ca_bank: affected.ca_bank,
+    deletedMinNo,
     preservedMap
   };
 }
@@ -227,8 +250,12 @@ async function upsertDailyIncomeRollup(db, tableName, entryDate, fy, createdBy, 
   const count = parseInt(stats?.studentCount || 0, 10);
 
   if (count <= 0 || netAmount <= 0) {
-    await db.prepare(`DELETE FROM ${tableName} WHERE uniqueid = ?`).bind(uniqueid).run();
-    recalcQueue?.add(tableName, normFy, entryDate);
+    const existingDel = await db.prepare(`SELECT no FROM ${tableName} WHERE uniqueid = ?`).bind(uniqueid).first();
+    if (existingDel) {
+      await db.prepare(`DELETE FROM ${tableName} WHERE uniqueid = ?`).bind(uniqueid).run();
+      const delNextNo = (existingDel.no && parseInt(existingDel.no, 10) > 0) ? parseInt(existingDel.no, 10) + 1 : null;
+      recalcQueue?.add(tableName, normFy, entryDate, delNextNo);
+    }
     return;
   }
 
@@ -697,9 +724,9 @@ export async function deleteIncomeEntry(db, session, body) {
       return { success: false, message: "Unique ID မပါဝင်ပါ။" };
     }
 
-    const existing = await db.prepare(`SELECT fy, date, is_locked, uniqueid FROM income WHERE uniqueid = ?`).bind(uniqueid).first();
+    const existing = await db.prepare(`SELECT no, fy, date, method, is_locked, uniqueid FROM income WHERE uniqueid = ?`).bind(uniqueid).first();
     if (!existing) {
-      return { success: false, message: "ပြင်ဆင်မည့် ဝင်ငွေစာရင်း ရှာမတွေ့ပါ။" };
+      return { success: false, message: "ဖျက်သိမ်းမည့် ဝင်ငွေစာရင်း ရှာမတွေ့ပါ။" };
     }
 
     // 🎯 Phase 2: Mutation Policy Check
@@ -722,28 +749,32 @@ export async function deleteIncomeEntry(db, session, body) {
       };
     }
 
-    const entryDate = existing?.date || null;
-    const fy = existing?.fy || null;
+    const entryDate = existing.date || null;
+    const fy = existing.fy || null;
 
     const recalcQueue = makeRecalcQueue();
-    const cleanResults = await cleanLinkedIncomeEntries(db, uniqueid);
+    const cleanResults = await cleanLinkedIncomeEntries(db, uniqueid, false);
+    const minNos = cleanResults.deletedMinNo || {};
 
-    if (cleanResults.ca_cash) recalcQueue.add('ca_cash', fy, entryDate);
-    if (cleanResults.ca_bank) recalcQueue.add('ca_bank', fy, entryDate);
-    if (cleanResults.cash) recalcQueue.add('cash', fy, entryDate);
-    if (cleanResults.bank) recalcQueue.add('bank', fy, entryDate);
-    recalcQueue.add('income', fy, entryDate);
+    // အမှန်တကယ် ဖျက်လိုက်ရသော Table များကိုသာ ၎င်းတို့၏ `no + 1` ဖြင့် Recalc Queue ထဲ ထည့်မည်
+    if (cleanResults.ca_cash) recalcQueue.add('ca_cash', fy, entryDate, minNos.ca_cash ? minNos.ca_cash + 1 : null);
+    if (cleanResults.ca_bank) recalcQueue.add('ca_bank', fy, entryDate, minNos.ca_bank ? minNos.ca_bank + 1 : null);
+    if (cleanResults.cash) recalcQueue.add('cash', fy, entryDate, minNos.cash ? minNos.cash + 1 : null);
+    if (cleanResults.bank) recalcQueue.add('bank', fy, entryDate, minNos.bank ? minNos.bank + 1 : null);
+
+    const incMinNo = minNos.income || (existing.no ? parseInt(existing.no, 10) : null);
+    recalcQueue.add('income', fy, entryDate, incMinNo ? incMinNo + 1 : null);
 
     if (entryDate) {
-      await syncDailyIncomeRollupForDate(db, entryDate, fy, session?.name || 'Admin', null, recalcQueue);
+      const targetMethod = (cleanResults.ca_cash && cleanResults.ca_bank) ? null : (existing.method || null);
+      await syncDailyIncomeRollupForDate(db, entryDate, fy, session?.name || 'Admin', targetMethod, recalcQueue);
     }
 
-    // Flush all batched recalcs at the end
     await recalcQueue.flush(db);
 
     return {
       success: true,
-      message: "ဝင်ငွေစာရင်း အောင်မြင်စွာ ဖျက်သိမ်းပြီးပါပြီ。"
+      message: "ဝင်ငွေစာရင်း အောင်မြင်စွာ ဖျက်သိမ်းပြီးပါပြီ။"
     };
   } catch (err) {
     console.error("Error in deleteIncomeEntry handler:", err);

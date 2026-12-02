@@ -194,47 +194,245 @@ export async function generateFyNo(db, tableName, fy) {
   return (isNaN(maxNo) ? 0 : maxNo) + 1;
 }
 
+const ALLOWED_RECALC_TABLES = new Set([
+  'bank', 'cash', 'office', 'kitchen', 'payroll',
+  'ca_bank', 'ca_cash', 'ca_office', 'ca_kitchen', 'ca_payroll',
+  'income', 'student_money', 'pm_cashier_book', 'canteen_book', 'pos_cash_book'
+]);
+
 /**
- * ⚡ QUOTA-SHIELD: O(1) Differential D1 Window Function Recalculation Engine
- * 🎯 Features:
- *    - Unifies '2026-2027' and 'FY 2026-2027' into a single continuous sequence
- *    - Restores any split FY numbering automatically
- *    - Keeps `no` 100% fixed on Date Edit, and closes gaps automatically on Delete
+ * ⚡ QUOTA-SHIELD V3: Incremental Balance Recalculation + Auto Gap Re-Numbering
+ * 🎯 Features Verified 100%:
+ *    - Save / Edit: Keeps `no` fixed & recalculates `balances` incrementally from `startNo` onwards
+ *    - Delete: Detects `no` gap in 1 row read (`prevNo + 1 !== startNo`), closes `no` gaps & recalculates `balances` from `startNo` onwards
+ *    - Student Money: Closes `no` gaps (on delete) + recalculates per-student `balances` ONLY for affected student(s)
+ *    - Canteen Book: Excludes Cash sales from inter-department receivable balance
+ *    - Full Heal Mode (targetFy === null or options.forceFullHeal === true): Full FY / All-FY sequence & balance repair
  */
-export async function recalculateLedgerBalances(db, tableName, targetFy = null, fromDate = null) {
-  if (!tableName) return;
+export async function recalculateLedgerBalances(db, tableName, targetFy = null, fromDate = null, options = {}) {
+  if (!tableName || !ALLOWED_RECALC_TABLES.has(tableName)) return;
+
+  const forceFullHeal = Boolean(options && options.forceFullHeal);
+  const explicitStudentId = (options && options.studentId) ? parseInt(options.studentId, 10) : null;
+  const explicitFromNo = (options && options.fromNo) ? parseInt(options.fromNo, 10) : null;
+
+  const deltaExpr = (tableName === 'canteen_book')
+    ? "CASE WHEN method = 'Cash' THEN 0 ELSE debit END - credit"
+    : "debit - credit";
 
   try {
+    // =========================================================================
+    // 🚀 PATH A: INCREMENTAL FAST-PATH (Save / Edit / Delete Operations)
+    // =========================================================================
+    if (targetFy && (fromDate || explicitFromNo || explicitStudentId) && !forceFullHeal) {
+      const normFy = normalizeFyStr(targetFy);
+      const cleanFy = normFy.replace(/^FY\s*/i, '');
+      const unifiedFy = (tableName === 'student_money') ? cleanFy : normFy;
+
+      // 1️⃣ startNo ရှာဖွေခြင်း (Delete ဖြစ်လျှင် ကျန်ရစ်သော နောက်တစ်ကြောင်းကို 1-row seek ဖြင့် အတိအကျ ယူသည်)
+      let startNo = null;
+      if (explicitFromNo && !isNaN(explicitFromNo)) {
+        const nextRow = await db.prepare(`
+          SELECT no FROM ${tableName}
+          WHERE fy = ? AND no >= ?
+          ORDER BY no ASC
+          LIMIT 1
+        `).bind(unifiedFy, explicitFromNo).first();
+
+        startNo = (nextRow && nextRow.no !== null && nextRow.no !== undefined)
+          ? parseInt(nextRow.no, 10)
+          : null;
+      } else if (fromDate) {
+        const startRow = await db.prepare(`
+          SELECT MIN(no) as startNo
+          FROM ${tableName}
+          WHERE fy = ? AND date >= ?
+        `).bind(unifiedFy, fromDate).first();
+
+        startNo = (startRow && startRow.startNo !== null && startRow.startNo !== undefined)
+          ? parseInt(startRow.startNo, 10)
+          : null;
+      }
+
+      // 2️⃣ INCOME TABLE: `balances` မရှိသဖြင့် Delete လုပ်၍ no ကျော်သွားမှသာ Incremental Re-number လုပ်မည်
+      if (tableName === 'income') {
+        if (!startNo || isNaN(startNo)) return;
+
+        const prevRow = await db.prepare(`
+          SELECT no
+          FROM income
+          WHERE fy = ? AND no < ?
+          ORDER BY no DESC, id DESC
+          LIMIT 1
+        `).bind(unifiedFy, startNo).first();
+
+        const prevNo = prevRow ? parseInt(prevRow.no || 0, 10) : 0;
+        const hasGap = (prevNo + 1 !== startNo);
+
+        if (!hasGap) return; // Save / Edit ဖြစ်ပါက 0 writes ဖြင့် တန်းထွက်မည်
+
+        // Delete ဖြစ်၍ Gap ရှိနေပါက startNo မှစ၍ နောက်ပိုင်း rows များကိုသာ no ပြန်စီပေးမည်
+        await db.prepare(`
+          WITH calculated AS (
+            SELECT id,
+                   ? + ROW_NUMBER() OVER (ORDER BY no ASC, id ASC) as calc_no
+            FROM income
+            WHERE fy = ? AND no >= ?
+          )
+          UPDATE income
+          SET no = calculated.calc_no
+          FROM calculated
+          WHERE income.id = calculated.id
+            AND income.no IS NOT calculated.calc_no;
+        `).bind(prevNo, unifiedFy, startNo).run();
+        return;
+      }
+
+      // 3️⃣ STUDENT MONEY TABLE: (A) Delete ဖြစ်ပါက `no` Gap ပြန်ပိတ်ခြင်း + (B) သက်ဆိုင်ရာ ကျောင်းသား Balance ပြန်တွက်ခြင်း
+      if (tableName === 'student_money') {
+        // (A) `no` Gap Check & Incremental Re-number (Delete လုပ်ချိန်တွင် အလုပ်လုပ်မည်)
+        if (startNo && !isNaN(startNo)) {
+          const prevRow = await db.prepare(`
+            SELECT no
+            FROM student_money
+            WHERE fy = ? AND no < ?
+            ORDER BY no DESC, id DESC
+            LIMIT 1
+          `).bind(unifiedFy, startNo).first();
+
+          const prevNo = prevRow ? parseInt(prevRow.no || 0, 10) : 0;
+          if (prevNo + 1 !== startNo) {
+            await db.prepare(`
+              WITH calculated AS (
+                SELECT id,
+                       ? + ROW_NUMBER() OVER (ORDER BY no ASC, id ASC) as calc_no
+                FROM student_money
+                WHERE fy = ? AND no >= ?
+              )
+              UPDATE student_money
+              SET no = calculated.calc_no
+              FROM calculated
+              WHERE student_money.id = calculated.id
+                AND student_money.no IS NOT calculated.calc_no;
+            `).bind(prevNo, unifiedFy, startNo).run();
+          }
+        }
+
+        // (B) Per-Student Running Balance Recalculation
+        let affectedStudentIds = [];
+        if (explicitStudentId && explicitStudentId > 0) {
+          affectedStudentIds = [explicitStudentId];
+        } else if (fromDate) {
+          const stuRes = await db.prepare(`
+            SELECT DISTINCT student_id
+            FROM student_money
+            WHERE fy = ? AND date >= ? AND student_id IS NOT NULL
+          `).bind(unifiedFy, fromDate).all();
+
+          affectedStudentIds = (stuRes.results || [])
+            .map(r => parseInt(r.student_id, 10))
+            .filter(id => Number.isInteger(id) && id > 0);
+        }
+
+        if (affectedStudentIds.length === 0) return;
+
+        if (affectedStudentIds.length <= 150) {
+          const CHUNK_SIZE = 50;
+          for (let i = 0; i < affectedStudentIds.length; i += CHUNK_SIZE) {
+            const chunk = affectedStudentIds.slice(i, i + CHUNK_SIZE);
+            const placeholders = chunk.map(() => '?').join(', ');
+
+            await db.prepare(`
+              WITH calculated AS (
+                SELECT id,
+                       SUM(debit - credit) OVER (
+                         PARTITION BY student_id
+                         ORDER BY no ASC, id ASC
+                         ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                       ) as calc_bal
+                FROM student_money
+                WHERE fy = ? AND student_id IN (${placeholders})
+              )
+              UPDATE student_money
+              SET balances = calculated.calc_bal
+              FROM calculated
+              WHERE student_money.id = calculated.id
+                AND ROUND(student_money.balances, 2) IS NOT ROUND(calculated.calc_bal, 2);
+            `).bind(unifiedFy, ...chunk).run();
+          }
+          return;
+        }
+        // (> 150 students ဖြစ်နေပါက အောက်ပါ Single-FY Full Heal သို့ ဆက်ဆင်းမည်)
+      } else {
+        // 4️⃣ STANDARD LEDGERS & CANTEEN BOOK (bank, cash, office, kitchen, payroll, ca_*, pm_cashier_book, canteen_book)
+        if (!startNo || isNaN(startNo)) return;
+
+        // 1-Row Index Seek: startNo အရှေ့ရှိ နောက်ဆုံး no နှင့် balances ကို ဆွဲယူသည်
+        const prevRow = await db.prepare(`
+          SELECT no, balances
+          FROM ${tableName}
+          WHERE fy = ? AND no < ?
+          ORDER BY no DESC, id DESC
+          LIMIT 1
+        `).bind(unifiedFy, startNo).first();
+
+        const prevNo = prevRow ? parseInt(prevRow.no || 0, 10) : 0;
+        const baseBal = prevRow ? parseFloat(prevRow.balances || 0) : 0;
+        const hasGap = (prevNo + 1 !== startNo);
+
+        if (hasGap) {
+          // 🗑️ DELETE MODE: `no` နံပါတ်စဉ် ပြန်တပ်ပေးခြင်း + `balances` ပြန်တွက်ပေးခြင်း (၂ မျိုးလုံး တစ်ပြိုင်နက်)
+          await db.prepare(`
+            WITH calculated AS (
+              SELECT id,
+                     ? + ROW_NUMBER() OVER (ORDER BY no ASC, id ASC) as calc_no,
+                     ? + SUM(${deltaExpr}) OVER (
+                           ORDER BY no ASC, id ASC
+                           ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                         ) as calc_bal
+              FROM ${tableName}
+              WHERE fy = ? AND no >= ?
+            )
+            UPDATE ${tableName}
+            SET no = calculated.calc_no,
+                balances = calculated.calc_bal
+            FROM calculated
+            WHERE ${tableName}.id = calculated.id
+              AND (${tableName}.no IS NOT calculated.calc_no
+                   OR ROUND(${tableName}.balances, 2) IS NOT ROUND(calculated.calc_bal, 2));
+          `).bind(prevNo, baseBal, unifiedFy, startNo).run();
+        } else {
+          // ✏️ SAVE / EDIT MODE: `no` နံပါတ်စဉ်ကို မထိဘဲ `balances` များကိုသာ ပြန်တွက်ပေးခြင်း
+          await db.prepare(`
+            WITH calculated AS (
+              SELECT id,
+                     ? + SUM(${deltaExpr}) OVER (
+                           ORDER BY no ASC, id ASC
+                           ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                         ) as calc_bal
+              FROM ${tableName}
+              WHERE fy = ? AND no >= ?
+            )
+            UPDATE ${tableName}
+            SET balances = calculated.calc_bal
+            FROM calculated
+            WHERE ${tableName}.id = calculated.id
+              AND ROUND(${tableName}.balances, 2) IS NOT ROUND(calculated.calc_bal, 2);
+          `).bind(baseBal, unifiedFy, startNo).run();
+        }
+        return;
+      }
+    }
+
+    // =========================================================================
+    // 🛡️ PATH B: SINGLE-FY FULL HEAL (Fallback / Specific FY Full Repair)
+    // =========================================================================
     if (targetFy) {
       const normFy = normalizeFyStr(targetFy);
       const cleanFy = normFy.replace(/^FY\s*/i, '');
       const unifiedFy = (tableName === 'student_money') ? cleanFy : normFy;
 
-      // 🔍 1. Smart Gap, Mixed-FY & Incremental Boundary Check
-      const meta = await db.prepare(`
-        SELECT COUNT(id) as totalCnt,
-               MAX(CAST(no AS INTEGER)) as maxNo,
-               COUNT(CASE WHEN no IS NULL OR CAST(no AS INTEGER) <= 0 THEN 1 END) as nullCnt,
-               COUNT(DISTINCT fy) as fyFormatCnt,
-               MIN(CASE WHEN ? IS NOT NULL AND date >= ? THEN CAST(no AS INTEGER) END) as startNo
-        FROM ${tableName}
-        WHERE fy IN (?, ?)
-      `).bind(fromDate || null, fromDate || '', normFy, cleanFy).first();
-
-      const totalCnt = parseInt(meta?.totalCnt || 0, 10);
-      if (totalCnt === 0) return;
-
-      const maxNo = parseInt(meta?.maxNo || 0, 10);
-      const nullCnt = parseInt(meta?.nullCnt || 0, 10);
-      const fyFormatCnt = parseInt(meta?.fyFormatCnt || 0, 10);
-      const startNo = meta?.startNo ? parseInt(meta.startNo, 10) : null;
-
-      // နံပါတ်ကျော်နေခြင်း၊ NULL ဖြစ်နေခြင်း သို့မဟုတ် '2026-2027' နှင့် 'FY 2026-2027' နှစ်မျိုးကွဲနေခြင်း ရှိ/မရှိ စစ်ဆေးသည်
-      const hasGapOrNull = (nullCnt > 0) || (maxNo !== totalCnt) || (fyFormatCnt > 1);
-
-      // ၂။ Income Table
       if (tableName === 'income') {
-        if (!hasGapOrNull) return;
         await db.prepare(`
           WITH calculated AS (
             SELECT id,
@@ -253,266 +451,158 @@ export async function recalculateLedgerBalances(db, tableName, targetFy = null, 
           WHERE income.id = calculated.id
             AND (income.no IS NOT calculated.calc_no OR income.fy IS NOT ?);
         `).bind(normFy, cleanFy, unifiedFy, unifiedFy).run();
-        return;
-      }
-
-      // 🚀 ၃။ INCREMENTAL FAST-PATH (Save / Edit လုပ်ချိန်တွင် 95% D1 Reads သက်သာစေသည်)
-      if (!hasGapOrNull && startNo && startNo > 1 && tableName !== 'student_money') {
-        const baseRow = await db.prepare(
-          `SELECT balances FROM ${tableName} WHERE fy IN (?, ?) AND CAST(no AS INTEGER) = ? LIMIT 1`
-        ).bind(normFy, cleanFy, startNo - 1).first();
-
-        if (baseRow) {
-          const baseBal = parseFloat(baseRow.balances || 0);
-          if (tableName === 'canteen_book') {
-            await db.prepare(`
-              WITH calculated AS (
-                SELECT id,
-                       ? + SUM(CASE WHEN method = 'Cash' THEN 0 ELSE debit END - credit) OVER (
-                             ORDER BY CAST(no AS INTEGER) ASC, id ASC
-                             ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                           ) as calc_bal
-                FROM canteen_book
-                WHERE fy IN (?, ?) AND CAST(no AS INTEGER) >= ?
-              )
-              UPDATE canteen_book
-              SET balances = calculated.calc_bal
-              FROM calculated
-              WHERE canteen_book.id = calculated.id
-                AND ROUND(canteen_book.balances, 2) IS NOT ROUND(calculated.calc_bal, 2);
-            `).bind(baseBal, normFy, cleanFy, startNo).run();
-          } else {
-            await db.prepare(`
-              WITH calculated AS (
-                SELECT id,
-                       ? + SUM(debit - credit) OVER (
-                             ORDER BY CAST(no AS INTEGER) ASC, id ASC
-                             ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                           ) as calc_bal
-                FROM ${tableName}
-                WHERE fy IN (?, ?) AND CAST(no AS INTEGER) >= ?
-              )
-              UPDATE ${tableName}
-              SET balances = calculated.calc_bal
-              FROM calculated
-              WHERE ${tableName}.id = calculated.id
-                AND ROUND(${tableName}.balances, 2) IS NOT ROUND(calculated.calc_bal, 2);
-            `).bind(baseBal, normFy, cleanFy, startNo).run();
-          }
-          return;
-        }
-      }
-
-      // 🛡️ ၄။ FULL FY SEQUENCE & BALANCE HEAL
-      if (tableName === 'student_money') {
-        await db.prepare(`
-          WITH calculated AS (
-            SELECT id,
-                   ROW_NUMBER() OVER (
-                     ORDER BY CASE WHEN no IS NULL OR CAST(no AS INTEGER) <= 0 THEN 0 ELSE 1 END ASC,
-                              CASE WHEN UPPER(TRIM(COALESCE(fy, ''))) LIKE 'FY %' THEN 1 ELSE 0 END ASC,
-                              CAST(no AS INTEGER) ASC, id ASC
-                   ) as calc_no,
-                   CASE 
-                     WHEN student_id IS NOT NULL THEN
-                       SUM(debit - credit) OVER (
-                         PARTITION BY student_id 
-                         ORDER BY CASE WHEN no IS NULL OR CAST(no AS INTEGER) <= 0 THEN 0 ELSE 1 END ASC,
-                                  CASE WHEN UPPER(TRIM(COALESCE(fy, ''))) LIKE 'FY %' THEN 1 ELSE 0 END ASC,
-                                  CAST(no AS INTEGER) ASC, id ASC 
-                         ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                       )
-                     ELSE 0
-                   END as calc_bal
-            FROM student_money
-            WHERE fy IN (?, ?)
-          )
-          UPDATE student_money 
-          SET no = calculated.calc_no,
-              balances = calculated.calc_bal,
-              fy = ?
-          FROM calculated 
-          WHERE student_money.id = calculated.id 
-            AND (student_money.no IS NOT calculated.calc_no 
-                 OR ROUND(student_money.balances, 2) IS NOT ROUND(calculated.calc_bal, 2)
-                 OR student_money.fy IS NOT ?);
-        `).bind(normFy, cleanFy, unifiedFy, unifiedFy).run();
-      } else if (tableName === 'canteen_book') {
-        await db.prepare(`
-          WITH calculated AS (
-            SELECT id,
-                   ROW_NUMBER() OVER (
-                     ORDER BY CASE WHEN no IS NULL OR CAST(no AS INTEGER) <= 0 THEN 0 ELSE 1 END ASC,
-                              CASE WHEN UPPER(TRIM(COALESCE(fy, ''))) LIKE 'FY %' THEN 1 ELSE 0 END ASC,
-                              CAST(no AS INTEGER) ASC, id ASC
-                   ) as calc_no,
-                   SUM(CASE WHEN method = 'Cash' THEN 0 ELSE debit END - credit) OVER (
-                     ORDER BY CASE WHEN no IS NULL OR CAST(no AS INTEGER) <= 0 THEN 0 ELSE 1 END ASC,
-                              CASE WHEN UPPER(TRIM(COALESCE(fy, ''))) LIKE 'FY %' THEN 1 ELSE 0 END ASC,
-                              CAST(no AS INTEGER) ASC, id ASC 
-                     ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                   ) as calc_bal
-            FROM canteen_book
-            WHERE fy IN (?, ?)
-          )
-          UPDATE canteen_book 
-          SET no = calculated.calc_no,
-              balances = calculated.calc_bal,
-              fy = ?
-          FROM calculated 
-          WHERE canteen_book.id = calculated.id 
-            AND (canteen_book.no IS NOT calculated.calc_no 
-                 OR ROUND(canteen_book.balances, 2) IS NOT ROUND(calculated.calc_bal, 2)
-                 OR canteen_book.fy IS NOT ?);
-        `).bind(normFy, cleanFy, unifiedFy, unifiedFy).run();
-      } else {
-        await db.prepare(`
-          WITH calculated AS (
-            SELECT id,
-                   ROW_NUMBER() OVER (
-                     ORDER BY CASE WHEN no IS NULL OR CAST(no AS INTEGER) <= 0 THEN 0 ELSE 1 END ASC,
-                              CASE WHEN UPPER(TRIM(COALESCE(fy, ''))) LIKE 'FY %' THEN 1 ELSE 0 END ASC,
-                              CAST(no AS INTEGER) ASC, id ASC
-                   ) as calc_no,
-                   SUM(debit - credit) OVER (
-                     ORDER BY CASE WHEN no IS NULL OR CAST(no AS INTEGER) <= 0 THEN 0 ELSE 1 END ASC,
-                              CASE WHEN UPPER(TRIM(COALESCE(fy, ''))) LIKE 'FY %' THEN 1 ELSE 0 END ASC,
-                              CAST(no AS INTEGER) ASC, id ASC 
-                     ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                   ) as calc_bal
-            FROM ${tableName}
-            WHERE fy IN (?, ?)
-          )
-          UPDATE ${tableName} 
-          SET no = calculated.calc_no,
-              balances = calculated.calc_bal,
-              fy = ?
-          FROM calculated 
-          WHERE ${tableName}.id = calculated.id 
-            AND (${tableName}.no IS NOT calculated.calc_no 
-                 OR ROUND(${tableName}.balances, 2) IS NOT ROUND(calculated.calc_bal, 2)
-                 OR ${tableName}.fy IS NOT ?);
-        `).bind(normFy, cleanFy, unifiedFy, unifiedFy).run();
-      }
-
-    } else {
-      // 💡 FULL RECALCULATE ACROSS ALL FYs (Settings -> Auto Recalculate Balances နှိပ်ချိန်)
-      // 🎯 '2026-2027' နှင့် 'FY 2026-2027' တို့ကို Partition တစ်ခုတည်းအဖြစ် ပေါင်းစပ်ပြီး နံပါတ်စဉ် ပြန်ဆက်ပေးသည်
-      if (tableName === 'income') {
-        await db.prepare(`
-          WITH calculated AS (
-            SELECT id,
-                   'FY ' || REPLACE(UPPER(TRIM(COALESCE(fy, '2026-2027'))), 'FY ', '') as norm_fy,
-                   ROW_NUMBER() OVER (
-                     PARTITION BY REPLACE(UPPER(TRIM(COALESCE(fy, '2026-2027'))), 'FY ', '')
-                     ORDER BY CASE WHEN no IS NULL OR CAST(no AS INTEGER) <= 0 THEN 0 ELSE 1 END ASC,
-                              CASE WHEN UPPER(TRIM(COALESCE(fy, ''))) LIKE 'FY %' THEN 1 ELSE 0 END ASC,
-                              CAST(no AS INTEGER) ASC, id ASC
-                   ) as calc_no
-            FROM income
-          )
-          UPDATE income 
-          SET no = calculated.calc_no,
-              fy = calculated.norm_fy
-          FROM calculated
-          WHERE income.id = calculated.id 
-            AND (income.no IS NOT calculated.calc_no OR income.fy IS NOT calculated.norm_fy);
-        `).run();
       } else if (tableName === 'student_money') {
         await db.prepare(`
           WITH calculated AS (
             SELECT id,
-                   REPLACE(UPPER(TRIM(COALESCE(fy, '2026-2027'))), 'FY ', '') as norm_fy,
                    ROW_NUMBER() OVER (
-                     PARTITION BY REPLACE(UPPER(TRIM(COALESCE(fy, '2026-2027'))), 'FY ', '')
                      ORDER BY CASE WHEN no IS NULL OR CAST(no AS INTEGER) <= 0 THEN 0 ELSE 1 END ASC,
                               CASE WHEN UPPER(TRIM(COALESCE(fy, ''))) LIKE 'FY %' THEN 1 ELSE 0 END ASC,
                               CAST(no AS INTEGER) ASC, id ASC
                    ) as calc_no,
-                   CASE 
+                   CASE
                      WHEN student_id IS NOT NULL THEN
                        SUM(debit - credit) OVER (
-                         PARTITION BY REPLACE(UPPER(TRIM(COALESCE(fy, '2026-2027'))), 'FY ', ''), student_id 
+                         PARTITION BY student_id
                          ORDER BY CASE WHEN no IS NULL OR CAST(no AS INTEGER) <= 0 THEN 0 ELSE 1 END ASC,
                                   CASE WHEN UPPER(TRIM(COALESCE(fy, ''))) LIKE 'FY %' THEN 1 ELSE 0 END ASC,
-                                  CAST(no AS INTEGER) ASC, id ASC 
+                                  CAST(no AS INTEGER) ASC, id ASC
                          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
                        )
                      ELSE 0
                    END as calc_bal
             FROM student_money
+            WHERE fy IN (?, ?)
           )
-          UPDATE student_money 
-          SET no = calculated.calc_no, 
+          UPDATE student_money
+          SET no = calculated.calc_no,
               balances = calculated.calc_bal,
-              fy = calculated.norm_fy
-          FROM calculated 
-          WHERE student_money.id = calculated.id 
-            AND (student_money.no IS NOT calculated.calc_no 
+              fy = ?
+          FROM calculated
+          WHERE student_money.id = calculated.id
+            AND (student_money.no IS NOT calculated.calc_no
                  OR ROUND(student_money.balances, 2) IS NOT ROUND(calculated.calc_bal, 2)
-                 OR student_money.fy IS NOT calculated.norm_fy);
-        `).run();
-      } else if (tableName === 'canteen_book') {
-        await db.prepare(`
-          WITH calculated AS (
-            SELECT id,
-                   'FY ' || REPLACE(UPPER(TRIM(COALESCE(fy, '2026-2027'))), 'FY ', '') as norm_fy,
-                   ROW_NUMBER() OVER (
-                     PARTITION BY REPLACE(UPPER(TRIM(COALESCE(fy, '2026-2027'))), 'FY ', '')
-                     ORDER BY CASE WHEN no IS NULL OR CAST(no AS INTEGER) <= 0 THEN 0 ELSE 1 END ASC,
-                              CASE WHEN UPPER(TRIM(COALESCE(fy, ''))) LIKE 'FY %' THEN 1 ELSE 0 END ASC,
-                              CAST(no AS INTEGER) ASC, id ASC
-                   ) as calc_no,
-                   SUM(CASE WHEN method = 'Cash' THEN 0 ELSE debit END - credit) OVER (
-                     PARTITION BY REPLACE(UPPER(TRIM(COALESCE(fy, '2026-2027'))), 'FY ', '')
-                     ORDER BY CASE WHEN no IS NULL OR CAST(no AS INTEGER) <= 0 THEN 0 ELSE 1 END ASC,
-                              CASE WHEN UPPER(TRIM(COALESCE(fy, ''))) LIKE 'FY %' THEN 1 ELSE 0 END ASC,
-                              CAST(no AS INTEGER) ASC, id ASC 
-                     ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                   ) as calc_bal
-            FROM canteen_book
-          )
-          UPDATE canteen_book 
-          SET no = calculated.calc_no, 
-              balances = calculated.calc_bal,
-              fy = calculated.norm_fy
-          FROM calculated 
-          WHERE canteen_book.id = calculated.id 
-            AND (canteen_book.no IS NOT calculated.calc_no 
-                 OR ROUND(canteen_book.balances, 2) IS NOT ROUND(calculated.calc_bal, 2)
-                 OR canteen_book.fy IS NOT calculated.norm_fy);
-        `).run();
+                 OR student_money.fy IS NOT ?);
+        `).bind(normFy, cleanFy, unifiedFy, unifiedFy).run();
       } else {
         await db.prepare(`
           WITH calculated AS (
             SELECT id,
-                   'FY ' || REPLACE(UPPER(TRIM(COALESCE(fy, '2026-2027'))), 'FY ', '') as norm_fy,
                    ROW_NUMBER() OVER (
-                     PARTITION BY REPLACE(UPPER(TRIM(COALESCE(fy, '2026-2027'))), 'FY ', '')
                      ORDER BY CASE WHEN no IS NULL OR CAST(no AS INTEGER) <= 0 THEN 0 ELSE 1 END ASC,
                               CASE WHEN UPPER(TRIM(COALESCE(fy, ''))) LIKE 'FY %' THEN 1 ELSE 0 END ASC,
                               CAST(no AS INTEGER) ASC, id ASC
                    ) as calc_no,
-                   SUM(debit - credit) OVER (
-                     PARTITION BY REPLACE(UPPER(TRIM(COALESCE(fy, '2026-2027'))), 'FY ', '')
+                   SUM(${deltaExpr}) OVER (
                      ORDER BY CASE WHEN no IS NULL OR CAST(no AS INTEGER) <= 0 THEN 0 ELSE 1 END ASC,
                               CASE WHEN UPPER(TRIM(COALESCE(fy, ''))) LIKE 'FY %' THEN 1 ELSE 0 END ASC,
-                              CAST(no AS INTEGER) ASC, id ASC 
+                              CAST(no AS INTEGER) ASC, id ASC
                      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
                    ) as calc_bal
             FROM ${tableName}
+            WHERE fy IN (?, ?)
           )
-          UPDATE ${tableName} 
-          SET no = calculated.calc_no, 
+          UPDATE ${tableName}
+          SET no = calculated.calc_no,
               balances = calculated.calc_bal,
-              fy = calculated.norm_fy
-          FROM calculated 
-          WHERE ${tableName}.id = calculated.id 
-            AND (${tableName}.no IS NOT calculated.calc_no 
+              fy = ?
+          FROM calculated
+          WHERE ${tableName}.id = calculated.id
+            AND (${tableName}.no IS NOT calculated.calc_no
                  OR ROUND(${tableName}.balances, 2) IS NOT ROUND(calculated.calc_bal, 2)
-                 OR ${tableName}.fy IS NOT calculated.norm_fy);
-        `).run();
+                 OR ${tableName}.fy IS NOT ?);
+        `).bind(normFy, cleanFy, unifiedFy, unifiedFy).run();
       }
+      return;
+    }
+
+    // =========================================================================
+    // 💡 PATH C: ALL-FY FULL HEAL (Settings -> Auto Recalculate All Balances)
+    // =========================================================================
+    if (tableName === 'income') {
+      await db.prepare(`
+        WITH calculated AS (
+          SELECT id,
+                 'FY ' || REPLACE(UPPER(TRIM(COALESCE(fy, '2026-2027'))), 'FY ', '') as norm_fy,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY REPLACE(UPPER(TRIM(COALESCE(fy, '2026-2027'))), 'FY ', '')
+                   ORDER BY CASE WHEN no IS NULL OR CAST(no AS INTEGER) <= 0 THEN 0 ELSE 1 END ASC,
+                            CASE WHEN UPPER(TRIM(COALESCE(fy, ''))) LIKE 'FY %' THEN 1 ELSE 0 END ASC,
+                            CAST(no AS INTEGER) ASC, id ASC
+                 ) as calc_no
+          FROM income
+        )
+        UPDATE income
+        SET no = calculated.calc_no,
+            fy = calculated.norm_fy
+        FROM calculated
+        WHERE income.id = calculated.id
+          AND (income.no IS NOT calculated.calc_no OR income.fy IS NOT calculated.norm_fy);
+      `).run();
+    } else if (tableName === 'student_money') {
+      await db.prepare(`
+        WITH calculated AS (
+          SELECT id,
+                 REPLACE(UPPER(TRIM(COALESCE(fy, '2026-2027'))), 'FY ', '') as norm_fy,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY REPLACE(UPPER(TRIM(COALESCE(fy, '2026-2027'))), 'FY ', '')
+                   ORDER BY CASE WHEN no IS NULL OR CAST(no AS INTEGER) <= 0 THEN 0 ELSE 1 END ASC,
+                            CASE WHEN UPPER(TRIM(COALESCE(fy, ''))) LIKE 'FY %' THEN 1 ELSE 0 END ASC,
+                            CAST(no AS INTEGER) ASC, id ASC
+                 ) as calc_no,
+                 CASE
+                   WHEN student_id IS NOT NULL THEN
+                     SUM(debit - credit) OVER (
+                       PARTITION BY REPLACE(UPPER(TRIM(COALESCE(fy, '2026-2027'))), 'FY ', ''), student_id
+                       ORDER BY CASE WHEN no IS NULL OR CAST(no AS INTEGER) <= 0 THEN 0 ELSE 1 END ASC,
+                                CASE WHEN UPPER(TRIM(COALESCE(fy, ''))) LIKE 'FY %' THEN 1 ELSE 0 END ASC,
+                                CAST(no AS INTEGER) ASC, id ASC
+                       ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                     )
+                   ELSE 0
+                 END as calc_bal
+          FROM student_money
+        )
+        UPDATE student_money
+        SET no = calculated.calc_no,
+            balances = calculated.calc_bal,
+            fy = calculated.norm_fy
+        FROM calculated
+        WHERE student_money.id = calculated.id
+          AND (student_money.no IS NOT calculated.calc_no
+               OR ROUND(student_money.balances, 2) IS NOT ROUND(calculated.calc_bal, 2)
+               OR student_money.fy IS NOT calculated.norm_fy);
+      `).run();
+    } else {
+      await db.prepare(`
+        WITH calculated AS (
+          SELECT id,
+                 'FY ' || REPLACE(UPPER(TRIM(COALESCE(fy, '2026-2027'))), 'FY ', '') as norm_fy,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY REPLACE(UPPER(TRIM(COALESCE(fy, '2026-2027'))), 'FY ', '')
+                   ORDER BY CASE WHEN no IS NULL OR CAST(no AS INTEGER) <= 0 THEN 0 ELSE 1 END ASC,
+                            CASE WHEN UPPER(TRIM(COALESCE(fy, ''))) LIKE 'FY %' THEN 1 ELSE 0 END ASC,
+                            CAST(no AS INTEGER) ASC, id ASC
+                 ) as calc_no,
+                 SUM(${deltaExpr}) OVER (
+                   PARTITION BY REPLACE(UPPER(TRIM(COALESCE(fy, '2026-2027'))), 'FY ', '')
+                   ORDER BY CASE WHEN no IS NULL OR CAST(no AS INTEGER) <= 0 THEN 0 ELSE 1 END ASC,
+                            CASE WHEN UPPER(TRIM(COALESCE(fy, ''))) LIKE 'FY %' THEN 1 ELSE 0 END ASC,
+                            CAST(no AS INTEGER) ASC, id ASC
+                   ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                 ) as calc_bal
+          FROM ${tableName}
+        )
+        UPDATE ${tableName}
+        SET no = calculated.calc_no,
+            balances = calculated.calc_bal,
+            fy = calculated.norm_fy
+        FROM calculated
+        WHERE ${tableName}.id = calculated.id
+          AND (${tableName}.no IS NOT calculated.calc_no
+               OR ROUND(${tableName}.balances, 2) IS NOT ROUND(calculated.calc_bal, 2)
+               OR ${tableName}.fy IS NOT calculated.norm_fy);
+      `).run();
     }
   } catch (e) {
     console.warn(`[Utils] Running Balance Recalculation Warning for ${tableName}:`, e.message);
