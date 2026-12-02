@@ -817,3 +817,78 @@ INSERT INTO pos_settings (setting_key, setting_value, description)
 VALUES (
   'daily_spending_cap', '10000', 'ကျောင်းသားတစ်ဦး တစ်ရက် အများဆုံး မုန့်ဖိုးသုံးစွဲခွင့် ကန့်သတ်ငွေ (MMK)'
 ) ON CONFLICT(setting_key) DO NOTHING;
+
+
+-- ==============================================================================
+-- query များနှင့် ကိုက်ညီသော Index များ 
+-- ==============================================================================
+
+-- 1) Pagination & generateFyNo (1-row lookup) အတွက် Sort Indexes
+CREATE INDEX IF NOT EXISTS idx_income_fy_no_id       ON income(fy, no DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_bank_fy_no_id         ON bank(fy, no DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_cash_fy_no_id         ON cash(fy, no DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_office_fy_no_id       ON office(fy, no DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_kitchen_fy_no_id      ON kitchen(fy, no DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_payroll_fy_no_id      ON payroll(fy, no DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_ca_bank_fy_no_id      ON ca_bank(fy, no DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_ca_cash_fy_no_id      ON ca_cash(fy, no DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_ca_office_fy_no_id    ON ca_office(fy, no DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_ca_kitchen_fy_no_id   ON ca_kitchen(fy, no DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_ca_payroll_fy_no_id   ON ca_payroll(fy, no DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_sm_fy_no_id           ON student_money(fy, no DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_pm_fy_no_id           ON pm_cashier_book(fy, no DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_canteen_fy_no_id      ON canteen_book(fy, no DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_student_fy_no_id      ON student(fy, no DESC, id DESC);
+
+-- 2) Student-specific incremental balance recalc အတွက်
+CREATE INDEX IF NOT EXISTS idx_sm_fy_stu_no_id       ON student_money(fy, student_id, no ASC, id ASC);
+
+-- 3) Voucher No Generation & Exact Search အတွက် (date + vr_no)
+CREATE INDEX IF NOT EXISTS idx_income_date_vrno      ON income(date, vr_no);
+CREATE INDEX IF NOT EXISTS idx_income_vrno           ON income(vr_no);
+CREATE INDEX IF NOT EXISTS idx_income_fyid           ON income(fyid);
+CREATE INDEX IF NOT EXISTS idx_bank_date_vrno        ON bank(date, vr_no);
+CREATE INDEX IF NOT EXISTS idx_cash_date_vrno        ON cash(date, vr_no);
+CREATE INDEX IF NOT EXISTS idx_office_date_vrno      ON office(date, vr_no);
+CREATE INDEX IF NOT EXISTS idx_kitchen_date_vrno     ON kitchen(date, vr_no);
+CREATE INDEX IF NOT EXISTS idx_payroll_date_vrno     ON payroll(date, vr_no);
+CREATE INDEX IF NOT EXISTS idx_ca_bank_date_vrno     ON ca_bank(date, vr_no);
+CREATE INDEX IF NOT EXISTS idx_ca_cash_date_vrno     ON ca_cash(date, vr_no);
+CREATE INDEX IF NOT EXISTS idx_ca_office_date_vrno   ON ca_office(date, vr_no);
+CREATE INDEX IF NOT EXISTS idx_ca_kitchen_date_vrno  ON ca_kitchen(date, vr_no);
+CREATE INDEX IF NOT EXISTS idx_ca_payroll_date_vrno  ON ca_payroll(date, vr_no);
+CREATE INDEX IF NOT EXISTS idx_pm_date_vrno          ON pm_cashier_book(date, vr_no);
+CREATE INDEX IF NOT EXISTS idx_canteen_date_vrno     ON canteen_book(date, vr_no);
+
+-- ==============================================================================
+-- query များနှင့် ကိုက်ညီသော Index များ 
+-- ==============================================================================
+
+-- A. Ledger တိုင်း၏ FY အလိုက် Total Income/Expense/Count/MaxNo/Balance (1-Row Read!)
+CREATE TABLE IF NOT EXISTS ledger_meta_stats (
+  table_name TEXT NOT NULL,
+  fy TEXT NOT NULL,
+  total_rows INTEGER NOT NULL DEFAULT 0,
+  total_debit REAL NOT NULL DEFAULT 0,
+  total_credit REAL NOT NULL DEFAULT 0,
+  last_balance REAL NOT NULL DEFAULT 0,
+  max_no INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT DEFAULT (datetime('now')),
+  PRIMARY KEY (table_name, fy)
+);
+
+-- B. Student Wallet Summary Table (Student ၁ ဦး Balance စစ်ရန် 1-Row Read!)
+CREATE TABLE IF NOT EXISTS student_wallet_balances (
+  fy TEXT NOT NULL,
+  student_id INTEGER NOT NULL,
+  fyid TEXT DEFAULT '',
+  fyid_name TEXT DEFAULT '',
+  class TEXT DEFAULT '',
+  total_deposit REAL NOT NULL DEFAULT 0,
+  total_withdraw REAL NOT NULL DEFAULT 0,
+  net_balance REAL NOT NULL DEFAULT 0,
+  tx_count INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT DEFAULT (datetime('now')),
+  PRIMARY KEY (fy, student_id)
+);
+CREATE INDEX IF NOT EXISTS idx_swb_fy_bal ON student_wallet_balances(fy, net_balance DESC);
