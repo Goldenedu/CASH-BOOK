@@ -471,7 +471,7 @@ export async function saveStudentMoneyEntry(db, session, body) {
     await db.batch(batchStatements);
 
     if (!isTransfer && studentId !== null) {
-      await recalculateLedgerBalances(db, 'student_money', cleanFy, entryDate);
+      await recalculateLedgerBalances(db, 'student_money', cleanFy, entryDate, { studentId });
     }
     if (isTransfer) {
       await recalculateLedgerBalances(db, 'pm_cashier_book', fy, entryDate);
@@ -487,7 +487,9 @@ export async function deleteStudentMoneyEntry(db, session, body) {
     const uid = body.uniqueId;
     if (!uid) return { success: false, message: "Unique ID မပါဝင်ပါ။" };
 
-    const existing = await db.prepare("SELECT fy, date, student_id, remark, created_by, uniqueid FROM student_money WHERE uniqueid = ?").bind(uid).first();
+    const existing = await db.prepare(
+      "SELECT no, fy, date, student_id, remark, created_by, uniqueid FROM student_money WHERE uniqueid = ?"
+    ).bind(uid).first();
     if (!existing) return { success: false, message: "ဖျက်မည့် စာရင်း ရှာမတွေ့ပါ။" };
 
     // 🎯 Phase 2: Mutation Policy Check
@@ -496,7 +498,8 @@ export async function deleteStudentMoneyEntry(db, session, body) {
       return { success: false, message: policy.message };
     }
 
-    // 🎯 BULLETPROOF SECURITY: PM Cashier မှ သွင်းထားသော စာရင်းများ ဖြစ်ပါက Student Money စာအုပ်မှ လုံးဝ ဖျက်ခွင့် မပြုပါ
+    // 🎯 BULLETPROOF SECURITY: PM Cashier မှ သွင်းထားသော စာရင်းများ ဖြစ်ပါက Student Money စာအုပ်မှ ဖျက်ခွင့် မပြုပါ
+    // (မှတ်ချက်: Finance Transfer ကို Admin မှ ဖျက်ခွင့်ပြုလိုပါက `includes('[PM Cashier')` ဟု ပြောင်းနိုင်သည်)
     const isPmCashierTransaction = (existing.remark && existing.remark.includes('PM Cashier')) ||
       (existing.created_by && existing.created_by.includes('PM Cashier'));
 
@@ -508,29 +511,51 @@ export async function deleteStudentMoneyEntry(db, session, body) {
     }
 
     const coreId = uid.replace(/^(STM_|PMC_|CAN_|POS_|OFF_)+/i, '');
-    const cleanFy = existing.fy ? existing.fy.replace(/^FY\s*/i, '') : '';
-    const isTransferOrCashier = existing.student_id === null || (existing.remark && existing.remark.includes('PM Cashier'));
-
+    const cleanFy = existing.fy ? existing.fy.replace(/^FY\s*/i, '') : getCurrentAcademicYear();
     const exactKeys = [uid, coreId, `STM_${coreId}`, `PMC_${coreId}`, `CAN_${coreId}`, `POS_${coreId}`, `OFF_${coreId}`];
+    const placeholders = exactKeys.map(() => '?').join(',');
+
+    // 🛡️ Linked Books (`pm_cashier_book`, `canteen_book`) တွင် အမှန်တကယ်ရှိနေသော row ၏ `no` ကို မဖျက်မီ ကြိုစစ်သည်
+    const [pmCheckRes, canCheckRes] = await db.batch([
+      db.prepare(`SELECT MIN(no) as minNo FROM pm_cashier_book WHERE uniqueid IN (${placeholders})`).bind(...exactKeys),
+      db.prepare(`SELECT MIN(no) as minNo FROM canteen_book WHERE uniqueid IN (${placeholders})`).bind(...exactKeys)
+    ]);
+    const pmMinNo = pmCheckRes?.results?.[0]?.minNo ? parseInt(pmCheckRes.results[0].minNo, 10) : null;
+    const canMinNo = canCheckRes?.results?.[0]?.minNo ? parseInt(canCheckRes.results[0].minNo, 10) : null;
 
     const batchStatements = [
-      db.prepare(`DELETE FROM student_money WHERE uniqueid IN (${exactKeys.map(() => '?').join(',')})`).bind(...exactKeys),
-      db.prepare(`DELETE FROM pm_cashier_book WHERE uniqueid IN (${exactKeys.map(() => '?').join(',')})`).bind(...exactKeys),
-      db.prepare(`DELETE FROM canteen_book WHERE uniqueid IN (${exactKeys.map(() => '?').join(',')})`).bind(...exactKeys),
-      db.prepare(`DELETE FROM pos_sales_orders WHERE uniqueid IN (${exactKeys.map(() => '?').join(',')})`).bind(...exactKeys)
+      db.prepare(`DELETE FROM student_money WHERE uniqueid IN (${placeholders})`).bind(...exactKeys),
+      db.prepare(`DELETE FROM pm_cashier_book WHERE uniqueid IN (${placeholders})`).bind(...exactKeys),
+      db.prepare(`DELETE FROM canteen_book WHERE uniqueid IN (${placeholders})`).bind(...exactKeys),
+      db.prepare(`DELETE FROM pos_sales_orders WHERE uniqueid IN (${placeholders})`).bind(...exactKeys)
     ];
 
     await db.batch(batchStatements);
 
+    // ⚡ 1. student_money: Transfer (student_id === null) ဖြစ်စေ Student Entry ဖြစ်စေ `no` gap ပြန်ပိတ်ပေးမည်
+    const nextNo = (existing.no && parseInt(existing.no, 10) > 0) ? parseInt(existing.no, 10) + 1 : null;
     if (existing.student_id !== null) {
-      await recalculateLedgerBalances(db, 'student_money', cleanFy, existing.date);
+      await recalculateLedgerBalances(db, 'student_money', cleanFy, existing.date, {
+        studentId: existing.student_id,
+        ...(nextNo ? { fromNo: nextNo } : {})
+      });
+    } else if (nextNo) {
+      // Transfer row ဖြစ်သဖြင့် ကျောင်းသား Balance မတွက်ဘဲ `no` နံပါတ်စဉ်သီးသန့် ပြန်ပိတ်ပေးမည် (0 wasted reads)
+      await recalculateLedgerBalances(db, 'student_money', cleanFy, null, { fromNo: nextNo });
     }
-    if (isTransferOrCashier) {
-      await recalculateLedgerBalances(db, 'pm_cashier_book', `FY ${cleanFy}`, existing.date);
+
+    // ⚡ 2. Linked Books များတွင် အမှန်တကယ် ဖျက်လိုက်ရမှသာ Recalculate လုပ်မည်
+    if (pmMinNo) {
+      await recalculateLedgerBalances(db, 'pm_cashier_book', `FY ${cleanFy}`, existing.date, { fromNo: pmMinNo + 1 });
+    }
+    if (canMinNo) {
+      await recalculateLedgerBalances(db, 'canteen_book', `FY ${cleanFy}`, existing.date, { fromNo: canMinNo + 1 });
     }
 
     return { success: true };
-  } catch (err) { return { success: false, message: err.message }; }
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
 }
 
 // ==============================================================================
@@ -769,7 +794,7 @@ export async function savePmCashierBookEntry(db, session, body) {
 
     await recalculateLedgerBalances(db, 'pm_cashier_book', fy, entryDate);
     if (category === 'PM Withdraw') {
-      await recalculateLedgerBalances(db, 'student_money', cleanFy, entryDate);
+      await recalculateLedgerBalances(db, 'student_money', cleanFy, entryDate, { studentId });
     }
 
     return { success: true, uniqueId: pmcUniqueId, vrNo: vrPm };
@@ -919,7 +944,7 @@ export async function saveCanteenBookEntry(db, session, body) {
 
     await recalculateLedgerBalances(db, 'canteen_book', fy, entryDate);
     if (category === 'POS Sales' && studentId > 0) {
-      await recalculateLedgerBalances(db, 'student_money', cleanFy, entryDate);
+      await recalculateLedgerBalances(db, 'student_money', cleanFy, entryDate, { studentId });
     }
 
     return { success: true, uniqueId: canUniqueId };

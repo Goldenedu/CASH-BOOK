@@ -789,14 +789,14 @@ export async function deleteExpenseEntry(db, session, body) {
 
     if (!uniqueid) return { success: false, message: "Unique ID မပါဝင်ပါ။" };
 
-    // 🛠️ BUGFIX 1: Payroll Query တွင် debit, credit, unpaid_bonus, unpaid_fund များကို မဖြစ်မနေ ထည့်သွင်းဆွဲယူသည်
+    // 🚀 Fetch `no` along with required columns per table
     let existingQuery = '';
     if (tableName === 'payroll') {
-      existingQuery = `SELECT fy, date, category, staff_id, description, debit, credit, unpaid_bonus, unpaid_fund, id, transfer, is_locked, uniqueid FROM payroll WHERE uniqueid = ?`;
+      existingQuery = `SELECT no, fy, date, category, staff_id, description, debit, credit, unpaid_bonus, unpaid_fund, id, transfer, is_locked, uniqueid FROM payroll WHERE uniqueid = ?`;
     } else if (tableName === 'office') {
-      existingQuery = `SELECT fy, date, category, unit, description, id, transfer, is_locked, uniqueid FROM office WHERE uniqueid = ?`;
-    } else { // kitchen
-      existingQuery = `SELECT fy, date, category, description, id, transfer, is_locked, uniqueid FROM kitchen WHERE uniqueid = ?`;
+      existingQuery = `SELECT no, fy, date, category, unit, description, id, transfer, is_locked, uniqueid FROM office WHERE uniqueid = ?`;
+    } else {
+      existingQuery = `SELECT no, fy, date, category, description, id, transfer, is_locked, uniqueid FROM kitchen WHERE uniqueid = ?`;
     }
 
     const existing = await db.prepare(existingQuery).bind(uniqueid).first();
@@ -828,27 +828,48 @@ export async function deleteExpenseEntry(db, session, body) {
     const oldDate = existing.date || null;
     const profitUid = `UNIPROFIT_${uniqueid}`;
     const cashierUid = `UNICASHIER_${uniqueid}`;
-    const caOfficeUid = `UNICASHIER_OFF_${uniqueid}`; // 🎯 CAOffice Linked UID
+    const caOfficeUid = `UNICASHIER_OFF_${uniqueid}`;
     const transferUid = `TRANS_${uniqueid}`;
 
-    // ⚡ Quota-Shield: Primary Table Delete
     const batchStatements = [
       db.prepare(`DELETE FROM ${tableName} WHERE uniqueid = ?`).bind(uniqueid)
     ];
 
+    const linkedRecalcs = new Map(); // table -> minDeletedNo
+    const trackLinked = (tbl, noVal) => {
+      if (!tbl || tbl === tableName) return;
+      const parsed = (noVal && parseInt(noVal, 10) > 0) ? parseInt(noVal, 10) : null;
+      const prev = linkedRecalcs.get(tbl);
+      if (prev === undefined || (parsed && (!prev || parsed < prev))) {
+        linkedRecalcs.set(tbl, parsed);
+      }
+    };
+
     const wasUniform = (tableName === 'office') && (existing.category === "Advance Uniform" || existing.category === "Advance Unifrom");
 
+    // 🛡️ Uniform ဖြစ်ပါက အမှန်တကယ်ရှိနေသော Linked rows များ၏ `no` ကိုသာ ကြိုစစ်ပြီး ၎င်းတို့ကိုသာ ဖျက်+Recalc လုပ်မည်
     if (wasUniform) {
-      batchStatements.push(
-        db.prepare(`DELETE FROM cash WHERE uniqueid = ?`).bind(profitUid),
-        db.prepare(`DELETE FROM bank WHERE uniqueid = ?`).bind(profitUid),
-        db.prepare(`DELETE FROM ca_cash WHERE uniqueid = ?`).bind(cashierUid),
-        db.prepare(`DELETE FROM ca_bank WHERE uniqueid = ?`).bind(cashierUid),
-        db.prepare(`DELETE FROM ca_office WHERE uniqueid = ?`).bind(caOfficeUid) // 🎯 CAOffice မှပါ ဖျက်သိမ်းမည်
+      const uniTargets = [
+        { tbl: 'cash', uid: profitUid },
+        { tbl: 'bank', uid: profitUid },
+        { tbl: 'ca_cash', uid: cashierUid },
+        { tbl: 'ca_bank', uid: cashierUid },
+        { tbl: 'ca_office', uid: caOfficeUid }
+      ];
+      const uniChecks = await db.batch(
+        uniTargets.map(t => db.prepare(`SELECT no FROM ${t.tbl} WHERE uniqueid = ?`).bind(t.uid))
       );
+      uniChecks.forEach((res, idx) => {
+        const row = res?.results?.[0];
+        if (row) {
+          const t = uniTargets[idx];
+          trackLinked(t.tbl, row.no);
+          batchStatements.push(db.prepare(`DELETE FROM ${t.tbl} WHERE uniqueid = ?`).bind(t.uid));
+        }
+      });
     }
 
-    // 🎯 BUGFIX 2: HR PAYROLL စာရင်း ဖျက်သိမ်းပါက STAFF LIST ၏ BONUS & FUND အား မူလအတိုင်း ၁၀၀% တိကျစွာ REVERT ပြုလုပ်ခြင်း
+    // 🎯 HR PAYROLL စာရင်း ဖျက်သိမ်းပါက STAFF LIST ၏ BONUS & FUND အား Revert ပြုလုပ်ခြင်း
     if (tableName === 'payroll') {
       let targetStaffId = null;
       if (existing.staff_id && existing.staff_id !== 'Normal') {
@@ -864,29 +885,29 @@ export async function deleteExpenseEntry(db, session, body) {
       const catNorm = String(existing.category || '').trim().toLowerCase();
 
       if (targetStaffId) {
+        // 🚀 Index-Only Seek (idx_staff_ft_staff_id) - OR CAST ဖြုတ်ထားသည်
         const staffRow = await db.prepare(
-          "SELECT id, unpaid_bonus, unpaid_fund, bonus, fund FROM staff_fulltime WHERE staff_id = ? OR CAST(staff_id AS TEXT) = ? LIMIT 1"
-        ).bind(targetStaffId, String(targetStaffId)).first();
+          "SELECT id, unpaid_bonus, unpaid_fund, bonus, fund FROM staff_fulltime WHERE staff_id = ? LIMIT 1"
+        ).bind(targetStaffId).first();
 
         if (staffRow) {
           if (catNorm.includes('salary')) {
-            // 🎯 FIX: staffRow.bonus အစား ဖျက်လိုက်သော payroll record ထဲက အမှန်တကယ် ပေါင်းခဲ့သည့် unpaid_bonus / unpaid_fund ကိုသာ အတိအကျ ပြန်နုတ်သည်
             const bonusToDeduct = parseFloat(existing.unpaid_bonus || staffRow.bonus || 0);
             const fundToDeduct = parseFloat(existing.unpaid_fund || staffRow.fund || 0);
 
-            const revBonus = Math.max(0, (parseFloat(staffRow.unpaid_bonus || 0)) - bonusToDeduct);
-            const revFund = Math.max(0, (parseFloat(staffRow.unpaid_fund || 0)) - fundToDeduct);
+            const revBonus = Math.max(0, parseFloat(staffRow.unpaid_bonus || 0) - bonusToDeduct);
+            const revFund = Math.max(0, parseFloat(staffRow.unpaid_fund || 0) - fundToDeduct);
 
             batchStatements.push(
               db.prepare(`UPDATE staff_fulltime SET unpaid_bonus = ?, unpaid_fund = ? WHERE id = ?`).bind(revBonus, revFund, staffRow.id)
             );
           } else if (catNorm.includes('bonus')) {
-            const revBonus = (parseFloat(staffRow.unpaid_bonus || 0)) + creditVal;
+            const revBonus = parseFloat(staffRow.unpaid_bonus || 0) + creditVal;
             batchStatements.push(
               db.prepare(`UPDATE staff_fulltime SET unpaid_bonus = ? WHERE id = ?`).bind(revBonus, staffRow.id)
             );
           } else if (catNorm.includes('fund')) {
-            const revFund = (parseFloat(staffRow.unpaid_fund || 0)) + creditVal;
+            const revFund = parseFloat(staffRow.unpaid_fund || 0) + creditVal;
             batchStatements.push(
               db.prepare(`UPDATE staff_fulltime SET unpaid_fund = ? WHERE id = ?`).bind(revFund, staffRow.id)
             );
@@ -895,15 +916,20 @@ export async function deleteExpenseEntry(db, session, body) {
       }
     }
 
-    // Only delete linked transfer records if it actually was a transfer
+    // Transfer စာရင်းဖြစ်မှသာ အမှန်တကယ်ရှိနေသော Linked Transfer row များကို စစ်၍ ဖျက်+Recalc လုပ်မည်
     if (existing.transfer || uid.startsWith('TRANS_')) {
-      batchStatements.push(
-        db.prepare(`DELETE FROM bank WHERE uniqueid = ?`).bind(transferUid),
-        db.prepare(`DELETE FROM cash WHERE uniqueid = ?`).bind(transferUid),
-        db.prepare(`DELETE FROM office WHERE uniqueid = ?`).bind(transferUid),
-        db.prepare(`DELETE FROM kitchen WHERE uniqueid = ?`).bind(transferUid),
-        db.prepare(`DELETE FROM payroll WHERE uniqueid = ?`).bind(transferUid)
+      const transTables = ['bank', 'cash', 'office', 'kitchen', 'payroll'];
+      const transChecks = await db.batch(
+        transTables.map(t => db.prepare(`SELECT no FROM ${t} WHERE uniqueid = ?`).bind(transferUid))
       );
+      transChecks.forEach((res, idx) => {
+        const row = res?.results?.[0];
+        if (row) {
+          const tbl = transTables[idx];
+          trackLinked(tbl, row.no);
+          batchStatements.push(db.prepare(`DELETE FROM ${tbl} WHERE uniqueid = ?`).bind(transferUid));
+        }
+      });
     }
 
     await db.batch(batchStatements);
@@ -916,15 +942,14 @@ export async function deleteExpenseEntry(db, session, body) {
       }
     }
 
-    // ⚡ Recalculate target book with incremental date
-    await recalculateLedgerBalances(db, tableName, targetFy, oldDate);
+    // ⚡ Primary Book Recalculate (no + balances)
+    const nextNo = (existing.no && parseInt(existing.no, 10) > 0) ? parseInt(existing.no, 10) + 1 : null;
+    await recalculateLedgerBalances(db, tableName, targetFy, oldDate, nextNo ? { fromNo: nextNo } : {});
 
-    if (wasUniform) {
-      await recalculateLedgerBalances(db, 'cash', targetFy, oldDate);
-      await recalculateLedgerBalances(db, 'bank', targetFy, oldDate);
-      await recalculateLedgerBalances(db, 'ca_cash', targetFy, oldDate);
-      await recalculateLedgerBalances(db, 'ca_bank', targetFy, oldDate);
-      await recalculateLedgerBalances(db, 'ca_office', targetFy, oldDate); // 🎯 CAOffice Balance & NO ပြန်ညှိမည်
+    // ⚡ အမှန်တကယ် ဖျက်လိုက်ရသော Linked Books များကိုသာ Recalculate လုပ်မည်
+    for (const [tbl, deletedNo] of linkedRecalcs.entries()) {
+      const linkedNextNo = (deletedNo && deletedNo > 0) ? deletedNo + 1 : null;
+      await recalculateLedgerBalances(db, tbl, targetFy, oldDate, linkedNextNo ? { fromNo: linkedNextNo } : {});
     }
 
     return { success: true, message: "စာရင်း အောင်မြင်စွာ ဖျက်သိမ်းပြီးပါပြီ။" };

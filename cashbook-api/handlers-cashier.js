@@ -551,8 +551,8 @@ export async function deleteCashierEntry(db, session, body) {
       return { success: false, message: "Unique ID မပါဝင်ပါ။" };
     }
 
-    // 🚀 OPTIMIZATION: Avoid SELECT * and FETCH `date` for Incremental Recalc
-    const existing = await db.prepare(`SELECT fy, date, transfer, is_locked, uniqueid FROM ${tableName} WHERE uniqueid = ?`).bind(uniqueid).first();
+    // 🚀 Fetch `no` & `date` for Incremental Recalc + Auto Re-numbering
+    const existing = await db.prepare(`SELECT no, fy, date, transfer, is_locked, uniqueid FROM ${tableName} WHERE uniqueid = ?`).bind(uniqueid).first();
     if (!existing) {
       return { success: false, message: "ဖျက်သိမ်းမည့် စာရင်း ရှာမတွေ့ပါ။" };
     }
@@ -583,6 +583,18 @@ export async function deleteCashierEntry(db, session, body) {
     const oldDate = existing.date || null;
     const transferUid = `TRANS_${uniqueid}`;
 
+    // Transfer စာရင်းဖြစ်ပါက တစ်ဖက်စာအုပ်၏ မူလ `no` ကို မဖျက်မီ ကြိုယူထားသည်
+    let linkedTable = null;
+    let linkedExistingNo = null;
+    if (existing.transfer) {
+      const meta = getCashierMeta(existing.transfer);
+      if (meta.tableName && meta.tableName !== tableName) {
+        linkedTable = meta.tableName;
+        const linkedRow = await db.prepare(`SELECT no FROM ${linkedTable} WHERE uniqueid = ?`).bind(transferUid).first();
+        if (linkedRow && linkedRow.no) linkedExistingNo = parseInt(linkedRow.no, 10);
+      }
+    }
+
     const batchStatements = [
       db.prepare(`DELETE FROM ${tableName} WHERE uniqueid = ?`).bind(uniqueid),
       db.prepare(`DELETE FROM ca_bank WHERE uniqueid = ?`).bind(transferUid),
@@ -594,14 +606,12 @@ export async function deleteCashierEntry(db, session, body) {
 
     await db.batch(batchStatements);
 
-    // ⚡ Quota-Shield Recalculate - Incremental (Phase 1)
-    await recalculateLedgerBalances(db, tableName, targetFy, oldDate);
+    const nextNo = (existing.no && parseInt(existing.no, 10) > 0) ? parseInt(existing.no, 10) + 1 : null;
+    await recalculateLedgerBalances(db, tableName, targetFy, oldDate, nextNo ? { fromNo: nextNo } : {});
 
-    if (existing.transfer) {
-      const { tableName: linkedTable } = getCashierMeta(existing.transfer);
-      if (linkedTable && linkedTable !== tableName) {
-        await recalculateLedgerBalances(db, linkedTable, targetFy, oldDate);
-      }
+    if (linkedTable) {
+      const linkedNextNo = (linkedExistingNo && linkedExistingNo > 0) ? linkedExistingNo + 1 : null;
+      await recalculateLedgerBalances(db, linkedTable, targetFy, oldDate, linkedNextNo ? { fromNo: linkedNextNo } : {});
     }
 
     return {
