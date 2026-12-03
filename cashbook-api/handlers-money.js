@@ -861,6 +861,7 @@ export async function saveStudentMoneyEntry(db, session, body) {
     }
 
     let generatedVrNo = null;
+    let insertedPmNo = null;
 
     // 🛡️ 2. VALIDATE BEFORE ANY MUTATION (Powered by O(1) Summary Tables)
     if (isTransfer) {
@@ -883,6 +884,7 @@ export async function saveStudentMoneyEntry(db, session, body) {
       }
 
       const noPm = preservedPmcNo || await generateFyNo(db, 'pm_cashier_book', fy);
+      insertedPmNo = noPm;
       const vrPm = preservedPmcVrNo || await generateVoucherNo(db, 'pm_cashier_book', 'PMC', entryDate);
       generatedVrNo = vrPm;
       const respPerson = body.responsibilityPerson || 'Cashier 1';
