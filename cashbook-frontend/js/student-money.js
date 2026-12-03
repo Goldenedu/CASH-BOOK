@@ -235,12 +235,23 @@ function updateDepositorsButtonUI() {
   const btn = document.getElementById('stm-btn-depositors');
   if (!btn) return;
 
+  btn.className = "px-3 py-2 rounded-lg text-xs flex items-center gap-1.5 transition-all whitespace-nowrap shrink-0 " +
+    (gIsDepositorsView ? "font-black" : "font-bold");
+
   if (gIsDepositorsView) {
-    btn.className = "px-3 py-2 bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400 text-white rounded-lg text-xs font-black flex items-center gap-1.5 shadow-md shadow-sky-500/10 transition-all whitespace-nowrap shrink-0";
-    btn.innerHTML = `<i class="fa-solid fa-users text-xs text-sky-300"></i><span>Depositors</span><span class="px-1.5 py-0.2 rounded bg-sky-400/20 text-sky-300 text-[10px] font-mono">ON</span>`;
+    // ရွေးထားချိန်: ON စာသားမထည့်ဘဲ အပြာရောင်ဘောင်နှင့် နောက်ခံ ပိုတောက်သွားမည်
+    btn.style.backgroundColor = "rgba(56, 189, 248, 0.22)";
+    btn.style.border = "1.5px solid #38bdf8";
+    btn.style.color = "#ffffff";
+    btn.style.boxShadow = "0 0 12px rgba(56, 189, 248, 0.35)";
+    btn.innerHTML = `<i class="fa-solid fa-users text-xs" style="color: #7dd3fc;"></i><span>Depositors</span>`;
   } else {
-    btn.className = "px-3 py-2 bg-[#0f172a] hover:bg-sky-500/15 border border-slate-700 hover:border-sky-400 text-sky-300 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all whitespace-nowrap shrink-0";
-    btn.innerHTML = `<i class="fa-solid fa-users text-xs text-sky-400"></i><span>Depositors</span>`;
+    // ပုံမှန်အခြေအနေ: အပြာရောင်ဘောင် ခပ်ရေးရေးလေးသာ ပေါ်မည်
+    btn.style.backgroundColor = "rgba(15, 23, 42, 0.9)";
+    btn.style.border = "1px solid rgba(56, 189, 248, 0.35)";
+    btn.style.color = "#7dd3fc";
+    btn.style.boxShadow = "none";
+    btn.innerHTML = `<i class="fa-solid fa-users text-xs" style="color: #38bdf8;"></i><span>Depositors</span>`;
   }
 }
 
@@ -257,27 +268,27 @@ function renderStudentMoneyTableHeader() {
   if (!thead) return;
 
   if (gIsDepositorsView) {
-    if (table) table.className = "w-full text-left border-collapse min-w-[980px]";
+    if (table) table.className = "w-full text-left border-collapse";
     thead.innerHTML = `
       <tr class="bg-[#0e172a]" style="height: 52px;">
-        <th scope="col" class="w-12 text-center text-slate-400 text-xs px-3 align-middle whitespace-nowrap">NO</th>
-        <th scope="col" class="w-28 text-slate-400 text-xs px-3 align-middle whitespace-nowrap">FY</th>
-        <th scope="col" class="w-24 text-slate-400 text-xs px-3 align-middle whitespace-nowrap">ID</th>
-        <th scope="col" class="min-w-[240px] text-slate-400 text-xs px-3 align-middle whitespace-nowrap">NAME</th>
-        <th scope="col" class="w-32 text-slate-400 text-xs px-3 align-middle whitespace-nowrap">GRADE</th>
-        <th scope="col" class="w-36 text-right text-emerald-400 text-xs px-3 align-middle leading-tight whitespace-nowrap">
+        <th scope="col" class="w-12 text-center text-slate-400 text-xs px-2 align-middle whitespace-nowrap">NO</th>
+        <th scope="col" class="w-24 text-slate-400 text-xs px-2 align-middle whitespace-nowrap">FY</th>
+        <th scope="col" class="w-20 text-slate-400 text-xs px-2 align-middle whitespace-nowrap">ID</th>
+        <th scope="col" class="min-w-[200px] text-slate-400 text-xs px-2 align-middle whitespace-nowrap">NAME</th>
+        <th scope="col" class="w-24 text-slate-400 text-xs px-2 align-middle whitespace-nowrap">GRADE</th>
+        <th scope="col" class="w-32 text-right text-emerald-400 text-xs px-2 align-middle leading-tight whitespace-nowrap">
           <div>DEBIT</div>
           <div class="text-[10px] text-emerald-400/90 font-semibold mt-0.5">(TOTAL DEPOSIT)</div>
         </th>
-        <th scope="col" class="w-36 text-right text-rose-400 text-xs px-3 align-middle leading-tight whitespace-nowrap">
+        <th scope="col" class="w-32 text-right text-rose-400 text-xs px-2 align-middle leading-tight whitespace-nowrap">
           <div>CREDIT</div>
           <div class="text-[10px] text-rose-400/90 font-semibold mt-0.5">(TOTAL WITHDRAW)</div>
         </th>
-        <th scope="col" class="w-40 text-right text-sky-400 text-xs px-3 align-middle leading-tight whitespace-nowrap">
+        <th scope="col" class="w-36 text-right text-indigo-400 text-xs px-2 align-middle leading-tight whitespace-nowrap">
           <div>BALANCE</div>
-          <div class="text-[10px] text-sky-400/90 font-semibold mt-0.5">(ACTIVE WALLET)</div>
+          <div class="text-[10px] text-indigo-400/90 font-semibold mt-0.5">(ACTIVE WALLET)</div>
         </th>
-        <th scope="col" class="w-20 text-center text-slate-400 text-xs px-3 right-0 sticky bg-[#0c1322] border-l border-slate-800 shadow-lg align-middle whitespace-nowrap">
+        <th scope="col" class="w-24 text-center text-slate-400 text-xs px-2 right-0 sticky bg-[#0c1322] border-l border-slate-800 shadow-lg align-middle whitespace-nowrap">
           ACTION
         </th>
       </tr>
@@ -379,28 +390,24 @@ function renderStudentMoneyTable() {
 
   let rowsHtml = '';
 
-  // 👥 MODE A: ACTIVE DEPOSITORS TABLE (FY, ID, Name, Grade, Debit, Credit, Balance)
+  // 👥 MODE A: ACTIVE DEPOSITORS TABLE (Single-Line, Main Table Width & Padding)
   if (gIsDepositorsView) {
     gStudentMoneyHistoryData.forEach((row, idx) => {
       const displayNo = ((gStudentMoneyPage - 1) * gStudentMoneyLimit) + idx + 1;
-      const cleanFyid = typeof window.sanitizeFyidStr === 'function' ? window.sanitizeFyidStr(row.fyid) : (row.fyid || '');
       const balStr = Number(row.balance || 0).toLocaleString('en-US', { minimumFractionDigits: 2 });
 
       rowsHtml += `
         <tr class="hover:bg-slate-800/30 text-slate-300 text-xs border-b border-slate-800/40">
-          <td class="text-center font-mono py-3 px-3 font-bold text-slate-400">${displayNo}</td>
-          <td class="font-mono font-bold text-indigo-300 py-3 px-3">${esc(row.fy || '-')}</td>
-          <td class="font-mono font-bold text-sky-400 py-3 px-3">${row.studentId || '-'}</td>
-          <td class="py-3 px-3">
-            <div class="font-bold text-slate-100">${esc(row.name || '-')}</div>
-            ${cleanFyid ? `<div class="text-[10px] font-mono text-indigo-400 mt-0.5">${esc(cleanFyid)}</div>` : ''}
-          </td>
-          <td class="py-3 px-3 font-semibold text-slate-300">${esc(row.grade || row.class || '-')}</td>
-          <td class="text-right text-emerald-400 font-mono font-bold py-3 px-3">${Number(row.debit || 0) > 0 ? Number(row.debit).toLocaleString('en-US') : '-'}</td>
-          <td class="text-right text-rose-400 font-mono font-bold py-3 px-3">${Number(row.credit || 0) > 0 ? Number(row.credit).toLocaleString('en-US') : '-'}</td>
-          <td class="text-right text-sky-400 font-mono font-extrabold py-3 px-3">${balStr}</td>
-          <td class="right-0 sticky bg-[#0c1322] border-l border-slate-800 text-center py-3 px-3">
-            <button onclick="openStudentStatementModal(${row.studentId})" class="p-1.5 text-amber-400 hover:text-amber-300 transition" title="View Statement">
+          <td class="text-center font-mono py-3 px-2 font-bold text-slate-400">${displayNo}</td>
+          <td class="font-mono font-bold text-indigo-300 py-3 px-2">${esc(row.fy || '-')}</td>
+          <td class="font-mono font-bold text-slate-200 py-3 px-2">${row.studentId || '-'}</td>
+          <td class="font-bold text-slate-100 py-3 px-2 whitespace-nowrap">${esc(row.name || '-')}</td>
+          <td class="py-3 px-2 whitespace-nowrap">${esc(row.grade || row.class || '-')}</td>
+          <td class="text-right text-emerald-400 font-mono font-bold py-3 px-2">${Number(row.debit || 0) > 0 ? Number(row.debit).toLocaleString('en-US') : '-'}</td>
+          <td class="text-right text-rose-400 font-mono font-bold py-3 px-2">${Number(row.credit || 0) > 0 ? Number(row.credit).toLocaleString('en-US') : '-'}</td>
+          <td class="text-right text-indigo-400 font-mono font-bold py-3 px-2">${balStr}</td>
+          <td class="right-0 sticky bg-[#0c1322] border-l border-slate-800 text-center py-3 px-2">
+            <button onclick="openStudentStatementModal(${row.studentId})" class="p-1 text-amber-400 hover:text-amber-300 transition" title="Statement">
               <i class="fa-solid fa-file-invoice"></i>
             </button>
           </td>
