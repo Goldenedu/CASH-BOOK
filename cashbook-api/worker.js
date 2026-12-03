@@ -645,6 +645,13 @@ export default {
           }
           result = await StudentMoneyHandlers.getStudentMoneySummary(db, body);
           break;
+          
+        case 'getStudentWalletBalance':
+          if (!can(userSession, 'ledger_read') && !can(userSession, 'cashier_read') && !can(userSession, 'student_read') && !can(userSession, 'pos_read')) {
+            return forbidden(corsHeaders);
+          }
+          result = await StudentMoneyHandlers.getStudentWalletBalance(db, body);
+          break;
 
         case 'saveStudentMoneyEntry':
           if (!can(userSession, 'ledger_write')) return forbidden(corsHeaders, "Student Money ပင်မစာအုပ်တွင် စာရင်းသွင်းခွင့် မရှိပါ။");
