@@ -1,18 +1,18 @@
 /**
  * ==============================================================================
- * GOLDEN ERP SYSTEM - SPMMS FRONTEND CONTROLLER (ENTERPRISE V9.7 FULL EDITION)
+ * GOLDEN ERP SYSTEM - SPMMS FRONTEND CONTROLLER (ENTERPRISE V10.1 QUOTA-SHIELD)
  * File: js/student-money.js (Location: cashbook-frontend/js/student-money.js)
- * 
+ *
  * 💡 Features:
  *   1. 🕒 STRICT MMT (UTC+06:30) TIMEZONE: Complete fix for midnight 1-day offset
- *   2. 🎯 WALLET BALANCE FILTER: Instant filtering for students with remaining wallet balance (> 0)
- *   3. 🌙 RETROSPECTIVE SETTLEMENT RADAR: Smart clearing of past/unsettled canteen shifts
- *   4. ⚡ QUOTA-SHIELD: True Server-Side 20-Row Pagination for Main, Statement & Settlement Views
- *   5. ⚖️ CLEAN INTER-DEPARTMENT RECEIVABLE: Cash sales do not inflate Canteen Book Balance
- *   6. 🛡️ ZERO-FREEZE VALIDATION: Form validation completes before loading/closing modals
- *   7. 🎯 HIGH-CONTRAST CENTER TOAST: Dead-center Z-index 999999 alert notifications
- *   8. 📄 DUAL-SLIP A4 TRANSFER VOUCHER: Clean printable vouchers with cut markers
- *   9. 🔄 INSTANT CACHE & LOOKUP: Client-side student directory cache
+ *   2. 👥 ACTIVE DEPOSITORS VIEW: Toggleable Active Depositors table (FY, ID, Name, Grade, Debit, Credit, Balance)
+ *   3. ⚡ PHASE 4.1 QUOTA-SHIELD:
+ *      - Lightweight 1-row `getStudentWalletBalance` lookup (with 350ms debounce & safe fallback)
+ *      - 450ms search debounce across Main, Settlement & PM Cashier tabs
+ *      - Conditional PM Cashier reload (only on Transfer mutations)
+ *      - True Server-Side 20-Row Pagination for Main, PM Cashier, Statement & Settlement views
+ *   4. 🔄 FULL EDIT & DELETE SUPPORT: Preserves FY, Cashier, original amounts & reloads fresh balances/numbers
+ *   5. 🌙 RETROSPECTIVE SETTLEMENT RADAR + A4 Dual-Slip Print Vouchers
  * ==============================================================================
  */
 
@@ -30,39 +30,52 @@ window.getMMTDateString = getMMTDateString;
 
 var gCurrentStudentMoneyTab = 'main'; // 'main', 'settlement', 'cashier', 'reconcile'
 
-// Main Student Money State
+// Main Student Money & Active Depositors State
 var gStudentMoneyHistoryData = [];
 var gStudentMoneyPage = 1, gStudentMoneyLimit = 20, gStudentMoneyTotalRows = 0;
-var gStudentMoneyStats = {}; // 💡 Memory-backed Stats Cache
+var gStudentMoneyStats = {};
+var gIsDepositorsView = false;
+
+// Edit Context Guards (Prevents false overdraft rejection during Edit)
+var gEditingStmOriginalCredit = 0;
+var gEditingStmOriginalStudentId = 0;
+var gEditingStmWasTransfer = false;
+var gEditingPmOriginalCredit = 0;
 
 // Canteen Book State
 var gCanteenBookData = [];
 var gCanteenBookFilteredData = [];
 var gCanteenPage = 1, gCanteenLimit = 20;
 
-// Canteen Evening Settlement State (20-Row Server Pagination D1 Quota Safe)
+// Canteen Evening Settlement State (20-Row Server Pagination)
 var gSettleHistoryData = [];
+var gCanteenSettlementsData = [];
 var gSettlePage = 1, gSettleLimit = 20, gSettleTotalRows = 0;
 var settleSearchTimeout = null;
 
-// PM Cashier Book State
+// PM Cashier Book State (20-Row Server Pagination)
 var gPmCashierBookData = [];
 var gPmCashierBookFilteredData = [];
-var gPmCashierPage = 1, gPmCashierLimit = 20;
+var gPmCashierPage = 1, gPmCashierLimit = 20, gPmCashierTotalRows = 0;
+var gPmCashierStats = {};
+var pmSearchTimeout = null;
 
 // Student Statement Modal State
 var gStmtStudentId = null;
 var gStmtPage = 1, gStmtLimit = 20, gStmtTotalRows = 0;
 
+// Lookup Cache & Debounce Timers
 var gStudentCacheForMoney = {};
 var isSubmitting = false;
 var searchTimeout = null;
+var stmLookupTimer = null;
+var pmLookupTimer = null;
 
 // Safe Escape Helpers
 const esc = window.escapeHtml || (s => s ? String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])) : '');
 const escAttr = window.escapeJsAttr || (s => s ? String(s).replace(/'/g, "\\'") : '');
 
-// 💡 Tab များ ဒေတာခေါ်ယူပြီးခြင်း ရှိ/မရှိ မှတ်သားထားမည့် State (0 D1 Quota)
+// 💡 Tab Loaded State Tracker (0 D1 Quota on repeat tab switches)
 var gLoadedTabs = {
   main: false,
   settlement: false,
@@ -71,19 +84,47 @@ var gLoadedTabs = {
 };
 
 // ==============================================================================
-// 💡 1. MAIN TAB SWITCHER (5 CORE UNIFIED TABS)
+// 💡 SHARED LIGHTWEIGHT 1-ROW WALLET BALANCE HELPER (PHASE 4.1)
+// ==============================================================================
+async function fetchSingleStudentWalletBalance(fyVal, studentIdNum, fyidHint = '') {
+  if (!navigator.onLine || !studentIdNum || studentIdNum <= 0) return null;
+
+  // 🚀 1. Primary: 1-Row Indexed Lookup (`getStudentWalletBalance`)
+  try {
+    const res = await callApi('getStudentWalletBalance', {
+      fy: fyVal,
+      studentId: studentIdNum
+    }, 'GET');
+
+    if (res && res.success) {
+      return Number(res.balance ?? res.data?.netBalance ?? res.data?.balance ?? 0);
+    }
+  } catch (e) { }
+
+  // 🛡️ 2. Safe Fallback (if backend endpoint isn't deployed yet): Exact `studentId` Filter (No LIKE scan)
+  try {
+    const sumRes = await callApi('getStudentMoneySummary', {
+      fy: fyVal,
+      studentId: studentIdNum
+    }, 'GET');
+
+    if (sumRes && sumRes.success && Array.isArray(sumRes.data)) {
+      const stu = sumRes.data.find(r => Number(r.studentId) === Number(studentIdNum));
+      return stu ? Number(stu.netBalance || 0) : 0;
+    }
+  } catch (e) { }
+
+  return null;
+}
+
+// ==============================================================================
+// 💡 1. MAIN TAB SWITCHER (4 UNIFIED TABS + 0ms MEMORY HYDRATION)
 // ==============================================================================
 
-/**
- * ==============================================================================
- * 💡 UNIFIED STUDENT MONEY SUB-TAB SWITCHER & SYNCHRONIZER (100% CONFLICT-FREE)
- * ==============================================================================
- */
 function syncStudentMoneyTabUI(activeTab) {
   const currentTab = activeTab || gCurrentStudentMoneyTab || 'main';
   const tabs = ['main', 'settlement', 'cashier', 'reconcile'];
 
-  // 🎯 Sidebar ကို လုံးဝ မထိခိုက်စေရန် #view-container အတွင်း၌သာ ကန့်သတ်ရှာဖွေသည်
   const container = document.getElementById('view-container');
   if (!container) return;
 
@@ -94,7 +135,6 @@ function syncStudentMoneyTabUI(activeTab) {
       ? "bg-sky-500/10 text-white shadow-sm"
       : "text-slate-400 hover:text-white hover:bg-slate-800/30";
 
-    // View ၄ ခုစလုံးရှိ သက်ဆိုင်ရာ Tab ခလုတ်များကို တစ်ပြိုင်နက်တည်း Active/Inactive ပြောင်းပေးသည်
     const selector = `.stm-tab-${t}, #stm-tab-${t}, [data-stm-tab="${t}"], [onclick*="switchStudentMoneySubTab('${t}')"]`;
     container.querySelectorAll(selector).forEach(btn => {
       btn.className = `${baseClass} ${stateClass}`;
@@ -103,43 +143,39 @@ function syncStudentMoneyTabUI(activeTab) {
   });
 }
 
-/**
- * ==============================================================================
- * 💡 UNIFIED STUDENT MONEY SUB-TAB SWITCHER (Zero-Freeze & Instant 0ms Memory Hydration)
- * ==============================================================================
- */
 async function switchStudentMoneySubTab(tabName, forceReload = false) {
   gCurrentStudentMoneyTab = tabName || 'main';
   const tabs = ['main', 'settlement', 'cashier', 'reconcile'];
 
-  // 1. View Toggle (Visible / Hidden)
+  // 1. View Toggle
   tabs.forEach(t => {
     const view = document.getElementById(`stm-${t}-view`);
     if (view) view.classList.toggle('hidden', t !== gCurrentStudentMoneyTab);
   });
 
-  // 2. Tab Buttons Styling & Border Synchronization
+  // 2. Tab Buttons Styling Sync
   syncStudentMoneyTabUI(gCurrentStudentMoneyTab);
 
-  // 3. Dynamic Add Button Visibility Control
+  // 3. Add Button Visibility
   const btnAdd = document.getElementById('stm-btn-add');
   if (btnAdd) {
-    if (gCurrentStudentMoneyTab === 'reconcile') {
-      btnAdd.classList.add('hidden');
-    } else {
-      btnAdd.classList.remove('hidden');
-    }
+    btnAdd.classList.toggle('hidden', gCurrentStudentMoneyTab === 'reconcile');
   }
 
-  // 4. 🎯 DOM-AWARE INSTANT HYDRATION (ဒုတိယအကြိမ် ဝင်ချိန်တွင် Freeze မဖြစ်စေရန် 0ms Render ပြုလုပ်ခြင်း)
+  // 4. DOM-Aware Instant Hydration (0ms, 0 D1 Quota when cached)
   if (gCurrentStudentMoneyTab === 'main') {
+    updateDepositorsButtonUI();
     const tableBody = document.getElementById('stm-table-body');
     const isDomEmpty = !tableBody || tableBody.children.length === 0;
 
-    if (!forceReload && gStudentMoneyHistoryData && gStudentMoneyHistoryData.length > 0) {
-      // Memory ထဲတွင် ရှိပြီးသားဖြစ်ပါက DOM ပေါ်သို့ ချက်ချင်း ရေးဆွဲသည် (0ms, 0 D1 Quota)
+    if (!forceReload && gLoadedTabs.main && gStudentMoneyHistoryData) {
       if (isDomEmpty) {
-        renderTopKPIs(gStudentMoneyStats.totalIncome, gStudentMoneyStats.totalExpense, gStudentMoneyStats.balance, gStudentMoneyStats.activeDepositors || 0);
+        renderTopKPIs(
+          gStudentMoneyStats.totalIncome,
+          gStudentMoneyStats.totalExpense,
+          gStudentMoneyStats.balance,
+          gStudentMoneyStats.activeDepositors || 0
+        );
         renderStudentMoneyTable();
       }
     } else {
@@ -151,7 +187,7 @@ async function switchStudentMoneySubTab(tabName, forceReload = false) {
     const settleBody = document.getElementById('adm-settle-history-body');
     const isDomEmpty = !settleBody || settleBody.children.length === 0;
 
-    if (!forceReload && gSettleHistoryData && gSettleHistoryData.length > 0) {
+    if (!forceReload && gLoadedTabs.settlement && gSettleHistoryData.length > 0) {
       if (isDomEmpty) renderAdminSettlementHistoryTable();
     } else {
       loadAdminSettlementDailyStats(dateInput);
@@ -161,8 +197,11 @@ async function switchStudentMoneySubTab(tabName, forceReload = false) {
     const cashierBody = document.getElementById('pm-cashier-table-body');
     const isDomEmpty = !cashierBody || cashierBody.children.length === 0;
 
-    if (!forceReload && gPmCashierBookData && gPmCashierBookData.length > 0) {
-      if (isDomEmpty) applyPmCashierBookSearchAndRender();
+    if (!forceReload && gLoadedTabs.cashier && gPmCashierBookData.length > 0) {
+      if (isDomEmpty) {
+        renderPmCashierKPIs(gPmCashierStats, gPmCashierBookData);
+        renderPmCashierBookTable();
+      }
     } else {
       await loadPmCashierBookData(false, forceReload);
     }
@@ -176,9 +215,10 @@ async function switchStudentMoneySubTab(tabName, forceReload = false) {
   }
 }
 
-/**
- * 💡 Render Aligned 4-KPI Stats for Student Money (Main Finance)
- */
+// ==============================================================================
+// 💡 2. STUDENT MONEY (MAIN FINANCE & ACTIVE DEPOSITORS VIEW)
+// ==============================================================================
+
 function renderTopKPIs(deposit, withdraw, bal, activeDepositors) {
   const elDep = document.getElementById('stm-total-deposit') || document.getElementById('stm-total-income');
   const elWith = document.getElementById('stm-total-withdraw') || document.getElementById('stm-total-expense');
@@ -191,11 +231,93 @@ function renderTopKPIs(deposit, withdraw, bal, activeDepositors) {
   if (elDepositors) elDepositors.textContent = Number(activeDepositors || 0).toLocaleString('en-US');
 }
 
-/**
- * 💡 Load Main Student Money Data
- */
+function updateDepositorsButtonUI() {
+  const btn = document.getElementById('stm-btn-depositors');
+  if (!btn) return;
+
+  if (gIsDepositorsView) {
+    btn.className = "px-3 py-2 bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400 text-white rounded-lg text-xs font-black flex items-center gap-1.5 shadow-md shadow-sky-500/10 transition-all whitespace-nowrap shrink-0";
+    btn.innerHTML = `<i class="fa-solid fa-users text-xs text-sky-300"></i><span>Depositors</span><span class="px-1.5 py-0.2 rounded bg-sky-400/20 text-sky-300 text-[10px] font-mono">ON</span>`;
+  } else {
+    btn.className = "px-3 py-2 bg-[#0f172a] hover:bg-sky-500/15 border border-slate-700 hover:border-sky-400 text-sky-300 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all whitespace-nowrap shrink-0";
+    btn.innerHTML = `<i class="fa-solid fa-users text-xs text-sky-400"></i><span>Depositors</span>`;
+  }
+}
+
+async function toggleDepositorsViewStudentMoney() {
+  gIsDepositorsView = !gIsDepositorsView;
+  gStudentMoneyPage = 1;
+  updateDepositorsButtonUI();
+  await loadStudentMoneyData(false, true);
+}
+
+function renderStudentMoneyTableHeader() {
+  const thead = document.getElementById('stm-table-head');
+  const table = document.getElementById('stm-main-table');
+  if (!thead) return;
+
+  if (gIsDepositorsView) {
+    if (table) table.className = "w-full text-left border-collapse min-w-[980px]";
+    thead.innerHTML = `
+      <tr class="bg-[#0e172a]" style="height: 52px;">
+        <th scope="col" class="w-12 text-center text-slate-400 text-xs px-3 align-middle whitespace-nowrap">NO</th>
+        <th scope="col" class="w-28 text-slate-400 text-xs px-3 align-middle whitespace-nowrap">FY</th>
+        <th scope="col" class="w-24 text-slate-400 text-xs px-3 align-middle whitespace-nowrap">ID</th>
+        <th scope="col" class="min-w-[240px] text-slate-400 text-xs px-3 align-middle whitespace-nowrap">NAME</th>
+        <th scope="col" class="w-32 text-slate-400 text-xs px-3 align-middle whitespace-nowrap">GRADE</th>
+        <th scope="col" class="w-36 text-right text-emerald-400 text-xs px-3 align-middle leading-tight whitespace-nowrap">
+          <div>DEBIT</div>
+          <div class="text-[10px] text-emerald-400/90 font-semibold mt-0.5">(TOTAL DEPOSIT)</div>
+        </th>
+        <th scope="col" class="w-36 text-right text-rose-400 text-xs px-3 align-middle leading-tight whitespace-nowrap">
+          <div>CREDIT</div>
+          <div class="text-[10px] text-rose-400/90 font-semibold mt-0.5">(TOTAL WITHDRAW)</div>
+        </th>
+        <th scope="col" class="w-40 text-right text-sky-400 text-xs px-3 align-middle leading-tight whitespace-nowrap">
+          <div>BALANCE</div>
+          <div class="text-[10px] text-sky-400/90 font-semibold mt-0.5">(ACTIVE WALLET)</div>
+        </th>
+        <th scope="col" class="w-20 text-center text-slate-400 text-xs px-3 right-0 sticky bg-[#0c1322] border-l border-slate-800 shadow-lg align-middle whitespace-nowrap">
+          ACTION
+        </th>
+      </tr>
+    `;
+  } else {
+    if (table) table.className = "w-full text-left border-collapse min-w-[1450px]";
+    thead.innerHTML = `
+      <tr class="bg-[#0e172a]" style="height: 52px;">
+        <th scope="col" class="w-12 text-center text-slate-400 text-xs px-2 align-middle whitespace-nowrap">NO</th>
+        <th scope="col" class="w-28 text-slate-400 text-xs px-2 align-middle whitespace-nowrap">DATE</th>
+        <th scope="col" class="w-24 text-slate-400 text-xs px-2 align-middle whitespace-nowrap">FY</th>
+        <th scope="col" class="w-20 text-slate-400 text-xs px-2 align-middle whitespace-nowrap">ID</th>
+        <th scope="col" class="w-32 text-slate-400 text-xs px-2 align-middle whitespace-nowrap">FYID</th>
+        <th scope="col" class="min-w-[200px] text-slate-400 text-xs px-2 align-middle whitespace-nowrap">FYID NAME</th>
+        <th scope="col" class="w-24 text-slate-400 text-xs px-2 align-middle whitespace-nowrap">CLASS</th>
+        <th scope="col" class="w-24 text-slate-400 text-xs px-2 align-middle whitespace-nowrap">METHOD</th>
+        <th scope="col" class="w-32 text-right text-emerald-400 text-xs px-2 align-middle leading-tight whitespace-nowrap">
+          <div>DEBIT</div>
+          <div class="text-[10px] text-emerald-400/90 font-semibold mt-0.5">(DEPOSIT)</div>
+        </th>
+        <th scope="col" class="w-32 text-right text-rose-400 text-xs px-2 align-middle leading-tight whitespace-nowrap">
+          <div>CREDIT</div>
+          <div class="text-[10px] text-rose-400/90 font-semibold mt-0.5">(WITHDRAW)</div>
+        </th>
+        <th scope="col" class="w-36 text-right text-indigo-400 text-xs px-2 align-middle leading-tight whitespace-nowrap">
+          <div>BALANCES</div>
+          <div class="text-[10px] text-indigo-400/90 font-semibold mt-0.5">(TRUST WALLET)</div>
+        </th>
+        <th scope="col" class="min-w-[200px] text-slate-400 text-xs px-2 align-middle whitespace-nowrap">REMARK</th>
+        <th scope="col" class="w-24 text-center text-slate-400 text-xs px-2 right-0 sticky bg-[#0c1322] border-l border-slate-800 shadow-lg align-middle whitespace-nowrap">
+          ACTION
+        </th>
+      </tr>
+    `;
+  }
+}
+
 async function loadStudentMoneyData(isSilent = false, forceRefresh = false) {
   syncStudentMoneyTabUI(gCurrentStudentMoneyTab || 'main');
+  updateDepositorsButtonUI();
 
   try {
     if (!isSilent && typeof toggleLoading === 'function') toggleLoading(true);
@@ -204,10 +326,10 @@ async function loadStudentMoneyData(isSilent = false, forceRefresh = false) {
     const dateFrom = document.getElementById('stm-date-from')?.value || '';
     const dateTo = document.getElementById('stm-date-to')?.value || '';
 
-    // 🎯 forceRefresh ကို dynamic ပြောင်းထားသဖြင့် Cache ရှိပါက D1 သို့ မခေါ်ပါ
     const res = await callApi('getStudentMoneyData', {
       page: gStudentMoneyPage,
       limit: gStudentMoneyLimit,
+      viewMode: gIsDepositorsView ? 'depositors' : '',
       searchVal,
       dateFrom,
       dateTo,
@@ -218,9 +340,14 @@ async function loadStudentMoneyData(isSilent = false, forceRefresh = false) {
       gStudentMoneyHistoryData = res.data || [];
       gStudentMoneyTotalRows = res.totalRows || 0;
       gStudentMoneyStats = res.stats || {};
-      gLoadedTabs.main = true; // Tab Loaded အဖြစ် မှတ်သားသည်
+      gLoadedTabs.main = true;
 
-      renderTopKPIs(gStudentMoneyStats.totalIncome, gStudentMoneyStats.totalExpense, gStudentMoneyStats.balance, gStudentMoneyStats.activeDepositors || 0);
+      renderTopKPIs(
+        gStudentMoneyStats.totalIncome,
+        gStudentMoneyStats.totalExpense,
+        gStudentMoneyStats.balance,
+        gStudentMoneyStats.activeDepositors || 0
+      );
       renderStudentMoneyTable();
     }
   } catch (err) {
@@ -231,100 +358,144 @@ async function loadStudentMoneyData(isSilent = false, forceRefresh = false) {
 }
 
 function renderStudentMoneyTable() {
+  renderStudentMoneyTableHeader();
+
   const tbody = document.getElementById('stm-table-body');
   if (!tbody) return;
   tbody.innerHTML = '';
 
-  if (gStudentMoneyHistoryData.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="13" class="text-center py-8 text-slate-500 font-bold">စာရင်း မရှိပါ။</td></tr>`;
+  const colSpanCount = gIsDepositorsView ? 9 : 13;
+
+  if (!gStudentMoneyHistoryData || gStudentMoneyHistoryData.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="${colSpanCount}" class="text-center py-8 text-slate-500 font-bold">${gIsDepositorsView ? 'လက်ရှိ မုန့်ဖိုးလက်ကျန်ရှိသော Active Depositor မရှိပါ။' : 'စာရင်း မရှိပါ။'}</td></tr>`;
     const info = document.getElementById('stm-pagination-info');
-    if (info) info.textContent = "Showing 0 entries";
+    if (info) info.textContent = gIsDepositorsView ? "Showing 0 active depositors" : "Showing 0 entries";
+    const prevBtn = document.getElementById('stm-btn-prev');
+    const nextBtn = document.getElementById('stm-btn-next');
+    if (prevBtn) prevBtn.disabled = true;
+    if (nextBtn) nextBtn.disabled = true;
     return;
   }
 
-  gStudentMoneyHistoryData.forEach((row, idx) => {
-    const displayNo = Math.floor(parseFloat(row.no || (gStudentMoneyTotalRows - ((gStudentMoneyPage - 1) * gStudentMoneyLimit + idx)))) || 1;
-    const isTransfer = row.studentId === null || row.studentId === 0 || row.fyid === 'TRANSFER' || row.fyid === 'RETURN';
-    const cleanFyid = typeof window.sanitizeFyidStr === 'function' ? window.sanitizeFyidStr(row.fyid) : (row.fyid || '');
+  let rowsHtml = '';
 
-    const isReturn = String(row.fyid || '').toUpperCase() === 'RETURN' || String(row.remark || '').includes('Return') || String(row.class || '').includes('Return');
-    const isXferOut = String(row.fyid || '').toUpperCase() === 'TRANSFER' || String(row.remark || '').includes('Transfer') || String(row.class || '').includes('Transfer');
+  // 👥 MODE A: ACTIVE DEPOSITORS TABLE (FY, ID, Name, Grade, Debit, Credit, Balance)
+  if (gIsDepositorsView) {
+    gStudentMoneyHistoryData.forEach((row, idx) => {
+      const displayNo = ((gStudentMoneyPage - 1) * gStudentMoneyLimit) + idx + 1;
+      const cleanFyid = typeof window.sanitizeFyidStr === 'function' ? window.sanitizeFyidStr(row.fyid) : (row.fyid || '');
+      const balStr = Number(row.balance || 0).toLocaleString('en-US', { minimumFractionDigits: 2 });
 
-    const balStr = isTransfer
-      ? '<span class="text-slate-500 font-mono">-</span>'
-      : Number(row.balances || 0).toLocaleString('en-US', { minimumFractionDigits: 2 });
-
-    // 🎯 ၁။ PM Cashier စာရင်း ဟုတ်/မဟုတ် တိကျစွာ စစ်ဆေးခြင်း
-    const isPmCashierTx = String(row.remark || '').includes('PM Cashier') ||
-      String(row.fyidName || '').includes('PM Cashier') ||
-      String(row.class || '').includes('Vault Transfer') ||
-      String(row.class || '').includes('Vault Return');
-
-    // 🎯 ၂။ Admin ဖြစ်စေကာမူ PM Cashier စာရင်းဖြစ်ပါက Edit/Delete လုံးဝ ခွင့်မပြုပါ
+      rowsHtml += `
+        <tr class="hover:bg-slate-800/30 text-slate-300 text-xs border-b border-slate-800/40">
+          <td class="text-center font-mono py-3 px-3 font-bold text-slate-400">${displayNo}</td>
+          <td class="font-mono font-bold text-indigo-300 py-3 px-3">${esc(row.fy || '-')}</td>
+          <td class="font-mono font-bold text-sky-400 py-3 px-3">${row.studentId || '-'}</td>
+          <td class="py-3 px-3">
+            <div class="font-bold text-slate-100">${esc(row.name || '-')}</div>
+            ${cleanFyid ? `<div class="text-[10px] font-mono text-indigo-400 mt-0.5">${esc(cleanFyid)}</div>` : ''}
+          </td>
+          <td class="py-3 px-3 font-semibold text-slate-300">${esc(row.grade || row.class || '-')}</td>
+          <td class="text-right text-emerald-400 font-mono font-bold py-3 px-3">${Number(row.debit || 0) > 0 ? Number(row.debit).toLocaleString('en-US') : '-'}</td>
+          <td class="text-right text-rose-400 font-mono font-bold py-3 px-3">${Number(row.credit || 0) > 0 ? Number(row.credit).toLocaleString('en-US') : '-'}</td>
+          <td class="text-right text-sky-400 font-mono font-extrabold py-3 px-3">${balStr}</td>
+          <td class="right-0 sticky bg-[#0c1322] border-l border-slate-800 text-center py-3 px-3">
+            <button onclick="openStudentStatementModal(${row.studentId})" class="p-1.5 text-amber-400 hover:text-amber-300 transition" title="View Statement">
+              <i class="fa-solid fa-file-invoice"></i>
+            </button>
+          </td>
+        </tr>
+      `;
+    });
+  } else {
+    // 📋 MODE B: STANDARD STUDENT MONEY LEDGER TABLE
     const userRole = localStorage.getItem('golden_user_role') || '';
     const isAdmin = (userRole === 'Admin' || userRole === 'Owner' || userRole === 'Finance' || userRole === 'Accountant');
 
-    const canEdit = isAdmin && !isPmCashierTx;
-    const canDelete = isAdmin && !isPmCashierTx;
-
-    // 🎯 ၃။ Inline Style ဖြင့် သေချာစွာ မှိန်ချခြင်း (Tailwind CSS သီးသန့် အားမကိုးဘဲ 100% သေချာစေသည်)
     const activeEditStyle = "color: #818cf8; cursor: pointer;";
     const disabledEditStyle = "color: #475569; opacity: 0.2; cursor: not-allowed; pointer-events: none;";
-
     const activeDelStyle = "color: #fb7185; cursor: pointer;";
     const disabledDelStyle = "color: #475569; opacity: 0.2; cursor: not-allowed; pointer-events: none;";
 
-    tbody.innerHTML += `
-      <tr class="hover:bg-slate-800/30 text-slate-300 text-xs border-b border-slate-800/40">
-        <td class="text-center font-mono py-3 px-2 font-bold text-slate-400">${displayNo}</td>
-        <td class="font-mono text-xs py-3 px-2">${esc(row.date)}</td>
-        <td class="font-mono font-bold text-indigo-300 py-3 px-2">${esc(row.fy)}</td>
-        <td class="font-mono font-bold py-3 px-2">
-          ${isTransfer
-        ? '<span class="px-2 py-0.5 rounded text-[10px] font-extrabold bg-purple-500/15 text-purple-300" style="border:none;">XFER</span>'
-        : (row.studentId || '-')}
-        </td>
-        <td class="font-mono font-bold py-3 px-2 ${isReturn ? 'text-emerald-400' : (isXferOut ? 'text-rose-400' : 'text-indigo-400')}">${esc(cleanFyid)}</td>
-        <td class="font-bold py-3 px-2 ${isReturn ? 'text-emerald-400' : (isXferOut ? 'text-rose-400' : 'text-slate-100')}">${esc(row.fyidName)}</td>
-        <td class="py-3 px-2">${esc(row.class)}</td>
-        <td class="font-semibold py-3 px-2">${esc(row.method)}</td>
-        <td class="text-right text-emerald-400 font-mono font-bold py-3 px-2">${row.debit > 0 ? Number(row.debit).toLocaleString('en-US') : '-'}</td>
-        <td class="text-right text-rose-400 font-mono font-bold py-3 px-2">${row.credit > 0 ? Number(row.credit).toLocaleString('en-US') : '-'}</td>
-        <td class="text-right text-indigo-400 font-mono font-bold py-3 px-2">${balStr}</td>
-        <td class="max-w-xs truncate text-[11px] text-slate-400 py-3 px-2" title="${esc(row.remark)}">${esc(row.remark || '-')}</td>
-        <td class="right-0 sticky bg-[#0c1322] border-l border-slate-800 text-center py-3 px-2">
-          <div class="flex justify-center items-center gap-2">
+    gStudentMoneyHistoryData.forEach((row, idx) => {
+      const displayNo = Math.floor(parseFloat(row.no || (gStudentMoneyTotalRows - ((gStudentMoneyPage - 1) * gStudentMoneyLimit + idx)))) || 1;
+      const isTransfer = row.studentId === null || row.studentId === 0 || row.fyid === 'TRANSFER' || row.fyid === 'RETURN';
+      const cleanFyid = typeof window.sanitizeFyidStr === 'function' ? window.sanitizeFyidStr(row.fyid) : (row.fyid || '');
+
+      const isReturn = String(row.fyid || '').toUpperCase() === 'RETURN' || String(row.remark || '').includes('Return') || String(row.class || '').includes('Return');
+      const isXferOut = String(row.fyid || '').toUpperCase() === 'TRANSFER' || String(row.remark || '').includes('Transfer') || String(row.class || '').includes('Transfer');
+
+      const balStr = isTransfer
+        ? '<span class="text-slate-500 font-mono">-</span>'
+        : Number(row.balances || 0).toLocaleString('en-US', { minimumFractionDigits: 2 });
+
+      // 🎯 Finance Transfer ကို Admin/Finance ပြင်/ဖျက်ခွင့်ရှိပြီး PM Cashier စာရင်းများကိုသာ Lock ထားသည်
+      const isFinanceTransfer = String(row.remark || '').startsWith('[Finance Transfer]');
+      const isPmCashierTx = !isFinanceTransfer && (
+        String(row.remark || '').includes('[PM Cashier') ||
+        String(row.class || '').includes('Vault Return')
+      );
+
+      const canEdit = isAdmin && !isPmCashierTx;
+      const canDelete = isAdmin && !isPmCashierTx;
+
+      rowsHtml += `
+        <tr class="hover:bg-slate-800/30 text-slate-300 text-xs border-b border-slate-800/40">
+          <td class="text-center font-mono py-3 px-2 font-bold text-slate-400">${displayNo}</td>
+          <td class="font-mono text-xs py-3 px-2">${esc(row.date)}</td>
+          <td class="font-mono font-bold text-indigo-300 py-3 px-2">${esc(row.fy)}</td>
+          <td class="font-mono font-bold py-3 px-2">
             ${isTransfer
-        ? `<button onclick="printRowTransferVoucher('${escAttr(row.uniqueId)}', 'main')" class="p-1 text-sky-400 hover:text-sky-300 transition" title="Print Transfer Slip"><i class="fa-solid fa-print"></i></button>`
-        : `<button onclick="openStudentStatementModal(${row.studentId})" class="p-1 text-amber-400 hover:text-amber-300 transition" title="Statement"><i class="fa-solid fa-file-invoice"></i></button>`}
-            
-            <!-- 🎯 Edit Button (PM Cashier စာရင်းဆိုပါက မီးခိုးရောင် အမှိန် ဖြစ်နေမည်) -->
-            <button onclick="editStudentMoneyEntry('${escAttr(row.uniqueId)}')" 
-                    style="${canEdit ? activeEditStyle : disabledEditStyle}" 
-                    class="p-1 transition" 
-                    title="${isPmCashierTx ? 'PM Cashier စာရင်းအား ဤနေရာမှ ပြင်ခွင့်မရှိပါ' : 'Edit'}"
-                    ${canEdit ? '' : 'disabled'}>
-              <i class="fa-solid fa-pen-to-square"></i>
-            </button>
-            
-            <!-- 🎯 Delete Button (PM Cashier စာရင်းဆိုပါက မီးခိုးရောင် အမှိန် ဖြစ်နေမည်) -->
-            <button onclick="deleteStudentMoneyEntry('${escAttr(row.uniqueId)}')" 
-                    style="${canDelete ? activeDelStyle : disabledDelStyle}" 
-                    class="p-1 transition" 
-                    title="${isPmCashierTx ? 'PM Cashier စာရင်းအား ဤနေရာမှ ဖျက်ခွင့်မရှိပါ' : 'Delete'}"
-                    ${canDelete ? '' : 'disabled'}>
-              <i class="fa-solid fa-trash"></i>
-            </button>
-          </div>
-        </td>
-      </tr>
-    `;
-  });
+          ? '<span class="px-2 py-0.5 rounded text-[10px] font-extrabold bg-purple-500/15 text-purple-300" style="border:none;">XFER</span>'
+          : (row.studentId || '-')}
+          </td>
+          <td class="font-mono font-bold py-3 px-2 ${isReturn ? 'text-emerald-400' : (isXferOut ? 'text-rose-400' : 'text-indigo-400')}">${esc(cleanFyid)}</td>
+          <td class="font-bold py-3 px-2 ${isReturn ? 'text-emerald-400' : (isXferOut ? 'text-rose-400' : 'text-slate-100')}">${esc(row.fyidName)}</td>
+          <td class="py-3 px-2">${esc(row.class)}</td>
+          <td class="font-semibold py-3 px-2">${esc(row.method)}</td>
+          <td class="text-right text-emerald-400 font-mono font-bold py-3 px-2">${row.debit > 0 ? Number(row.debit).toLocaleString('en-US') : '-'}</td>
+          <td class="text-right text-rose-400 font-mono font-bold py-3 px-2">${row.credit > 0 ? Number(row.credit).toLocaleString('en-US') : '-'}</td>
+          <td class="text-right text-indigo-400 font-mono font-bold py-3 px-2">${balStr}</td>
+          <td class="max-w-xs truncate text-[11px] text-slate-400 py-3 px-2" title="${esc(row.remark)}">${esc(row.remark || '-')}</td>
+          <td class="right-0 sticky bg-[#0c1322] border-l border-slate-800 text-center py-3 px-2">
+            <div class="flex justify-center items-center gap-2">
+              ${isTransfer
+          ? `<button onclick="printRowTransferVoucher('${escAttr(row.uniqueId)}', 'main')" class="p-1 text-sky-400 hover:text-sky-300 transition" title="Print Transfer Slip"><i class="fa-solid fa-print"></i></button>`
+          : `<button onclick="openStudentStatementModal(${row.studentId})" class="p-1 text-amber-400 hover:text-amber-300 transition" title="Statement"><i class="fa-solid fa-file-invoice"></i></button>`}
+
+              <button onclick="editStudentMoneyEntry('${escAttr(row.uniqueId)}')"
+                      style="${canEdit ? activeEditStyle : disabledEditStyle}"
+                      class="p-1 transition"
+                      title="${isPmCashierTx ? 'PM Cashier စာရင်းအား ဤနေရာမှ ပြင်ခွင့်မရှိပါ' : 'Edit'}"
+                      ${canEdit ? '' : 'disabled'}>
+                <i class="fa-solid fa-pen-to-square"></i>
+              </button>
+
+              <button onclick="deleteStudentMoneyEntry('${escAttr(row.uniqueId)}')"
+                      style="${canDelete ? activeDelStyle : disabledDelStyle}"
+                      class="p-1 transition"
+                      title="${isPmCashierTx ? 'PM Cashier စာရင်းအား ဤနေရာမှ ဖျက်ခွင့်မရှိပါ' : 'Delete'}"
+                      ${canDelete ? '' : 'disabled'}>
+                <i class="fa-solid fa-trash"></i>
+              </button>
+            </div>
+          </td>
+        </tr>
+      `;
+    });
+  }
+
+  tbody.innerHTML = rowsHtml;
 
   const start = (gStudentMoneyPage - 1) * gStudentMoneyLimit + 1;
   const end = Math.min(start + gStudentMoneyLimit - 1, gStudentMoneyTotalRows);
   const info = document.getElementById('stm-pagination-info');
-  if (info) info.textContent = gStudentMoneyTotalRows === 0 ? "Showing 0 entries" : `Showing ${start} to ${end} of ${gStudentMoneyTotalRows} entries`;
+  if (info) {
+    const label = gIsDepositorsView ? 'active depositors' : 'entries';
+    info.textContent = gStudentMoneyTotalRows === 0
+      ? `Showing 0 ${label}`
+      : `Showing ${start} to ${end} of ${gStudentMoneyTotalRows} ${label}`;
+  }
 
   const prevBtn = document.getElementById('stm-btn-prev');
   const nextBtn = document.getElementById('stm-btn-next');
@@ -332,21 +503,27 @@ function renderStudentMoneyTable() {
   if (nextBtn) nextBtn.disabled = (end >= gStudentMoneyTotalRows);
 }
 
+// 🚀 PHASE 4.1: 450ms Search Debounce (Prevents per-keystroke D1 scans)
 function onSearchInputStudentMoney() {
   clearTimeout(searchTimeout);
-  searchTimeout = setTimeout(() => { gStudentMoneyPage = 1; loadStudentMoneyData(true); }, 250);
+  searchTimeout = setTimeout(() => {
+    gStudentMoneyPage = 1;
+    loadStudentMoneyData(true, false);
+  }, 450);
 }
 
 function clearDateFilterStudentMoney() {
-  document.getElementById('stm-date-from').value = '';
-  document.getElementById('stm-date-to').value = '';
+  const f = document.getElementById('stm-date-from');
+  const t = document.getElementById('stm-date-to');
+  if (f) f.value = '';
+  if (t) t.value = '';
   gStudentMoneyPage = 1;
-  loadStudentMoneyData(false);
+  loadStudentMoneyData(false, false);
 }
 
 function changePageStudentMoney(delta) {
-  gStudentMoneyPage += delta;
-  loadStudentMoneyData(false);
+  gStudentMoneyPage = Math.max(1, gStudentMoneyPage + delta);
+  loadStudentMoneyData(false, false);
 }
 
 function populateFYDropdownMoney() {
@@ -366,14 +543,21 @@ function populateFYDropdownMoney() {
 }
 
 function openAddModalStudentMoney() {
+  gEditingStmOriginalCredit = 0;
+  gEditingStmOriginalStudentId = 0;
+  gEditingStmWasTransfer = false;
+
   const form = document.getElementById('student-money-form');
   if (form) form.reset();
+
+  const titleEl = document.getElementById('stm-form-title');
+  if (titleEl) titleEl.textContent = "Add Student Money / Transfer";
 
   const uid = document.getElementById('stm-uniqueId');
   if (uid) uid.value = '';
 
   const dateEl = document.getElementById('stm-date');
-  if (dateEl) dateEl.value = getMMTDateString(); // 🕒 Strict MMT Today
+  if (dateEl) dateEl.value = getMMTDateString();
 
   const deb = document.getElementById('stm-debit');
   const cred = document.getElementById('stm-credit');
@@ -421,8 +605,9 @@ function onStudentMoneyEntryTypeChange() {
 
     lockInput(deb);
     unlockInput(cred);
-    if (desc) desc.value = "Finance မှ PM Cashier သို့ အရင်းငွေလွှဲပေးခြင်း";
-
+    if (desc && (!desc.value || desc.value.includes('မုန့်ဖိုးအပ်ငွေ') || desc.value.includes('ငွေပြန်ထုတ်'))) {
+      desc.value = "Finance မှ PM Cashier သို့ အရင်းငွေလွှဲပေးခြင်း";
+    }
   } else {
     if (stuBox) stuBox.classList.remove('hidden');
     if (respBox) respBox.classList.add('hidden');
@@ -433,7 +618,6 @@ function onStudentMoneyEntryTypeChange() {
       if (desc && (!desc.value || desc.value.includes('ငွေပြန်ထုတ်') || desc.value.includes('အရင်းငွေလွှဲ'))) {
         desc.value = "ကျောင်းသား မုန့်ဖိုးအပ်ငွေ";
       }
-
     } else if (type === 'Withdraw') {
       lockInput(deb);
       unlockInput(cred);
@@ -461,8 +645,7 @@ function onCreditInputStudentMoney() {
 }
 
 /**
- * 💡 Student ID / Academic Year Change Handler
- * Features: 100% Original Parity + Offline Pre-cached Balance Support + Zero D1 Quota Cost
+ * 💡 Student ID / FY Change Handler (Instant Cache Name + Debounced 1-Row Wallet Balance Lookup)
  */
 async function onStudentIdOrFYChangeMoney() {
   const fyVal = document.getElementById('stm-fy')?.value || (typeof window.getCurrentAcademicYear === 'function' ? window.getCurrentAcademicYear() : '2026-2027');
@@ -474,7 +657,8 @@ async function onStudentIdOrFYChangeMoney() {
   const liveBadge = document.getElementById('stm-wallet-live-badge');
   const liveAmountEl = document.getElementById('stm-wallet-live-amount');
 
-  // ၁။ ID အလွတ်ဖြစ်ပါက အားလုံးအား မူရင်းအတိုင်း Reset ပြုလုပ်ခြင်း
+  clearTimeout(stmLookupTimer);
+
   if (!idVal) {
     if (fyidShow) fyidShow.value = "";
     if (fyidNameShow) fyidNameShow.value = "";
@@ -486,93 +670,78 @@ async function onStudentIdOrFYChangeMoney() {
   const targetIdNum = parseInt(idVal, 10);
   if (isNaN(targetIdNum) || targetIdNum <= 0) return;
 
-  // ၂။ Memory Cache စစ်ဆေးခြင်း + အော့ဖ်လိုင်း Pre-cached LocalStorage ချိတ်ဆက်ခြင်း
+  // 1. Instant LocalStorage / Memory Cache hydration (0 D1 Quota)
   if (!window.gStudentCacheForMoney) window.gStudentCacheForMoney = {};
-
   if (!gStudentCacheForMoney[fyVal] || gStudentCacheForMoney[fyVal].length === 0) {
-    // 📶 အော့ဖ်လိုင်းအတွက် Pre-cache ထားသော LocalStorage မှ အရင်ဆုံး ဖတ်ယူသည် (0 D1 Quota)
     try {
       const localMaster = localStorage.getItem(`golden_master_students_${fyVal}`);
-      if (localMaster) {
-        gStudentCacheForMoney[fyVal] = JSON.parse(localMaster);
-      }
+      if (localMaster) gStudentCacheForMoney[fyVal] = JSON.parse(localMaster);
     } catch (e) { }
-
-    // Cache တွင် မရှိသေးဘဲ အွန်လိုင်းဖြစ်နေမှသာ D1 Database သို့ API လှမ်းခေါ်သည်
-    if ((!gStudentCacheForMoney[fyVal] || gStudentCacheForMoney[fyVal].length === 0) && navigator.onLine) {
-      try {
-        const res = await callApi('getStudentData', { fy: fyVal, limit: 5000 }, 'GET');
-        if (res && res.success && res.data) {
-          gStudentCacheForMoney[fyVal] = res.data;
-        }
-      } catch (e) { }
-    }
   }
 
   const list = gStudentCacheForMoney[fyVal] || [];
   let matched = list.find(s => parseInt(s.studentId || s.student_id || s.id, 10) === targetIdNum);
 
-  // ၃။ Cache တွင် မတွေ့ရှိပါက အွန်လိုင်းဖြစ်နေလျှင် Single Lookup ထပ်မံလုပ်ဆောင်ခြင်း (မူရင်းအတိုင်း)
-  if (!matched && navigator.onLine) {
-    try {
-      const singleRes = await callApi('lookupStudentById', { studentId: targetIdNum, fy: fyVal }, 'GET');
-      if (singleRes && singleRes.success && singleRes.data) {
-        matched = singleRes.data;
-      }
-    } catch (e) { }
-  }
-
-  // ၄။ ကျောင်းသားတွေ့ရှိပါက အချက်အလက်များ ဖြည့်သွင်းခြင်း
-  if (matched) {
-    const actualFyid = typeof window.sanitizeFyidStr === 'function' ? window.sanitizeFyidStr(matched.fyid || '') : (matched.fyid || '');
-    const rawName = matched.name || matched.fyidName || '';
-    // နာမည်ရှေ့တွင် [ID...] နှစ်ထပ်ကွမ်း မဖြစ်စေရန် သန့်စင်ခြင်း
+  const applyMatchedStudentUI = (stu) => {
+    const actualFyid = typeof window.sanitizeFyidStr === 'function' ? window.sanitizeFyidStr(stu.fyid || '') : (stu.fyid || '');
+    const rawName = stu.name || stu.fyidName || '';
     const cleanName = rawName.replace(/^(\[[^\]]+\]\s*)+/, '').trim();
 
     if (fyidShow) fyidShow.value = actualFyid;
     if (fyidNameShow) fyidNameShow.value = cleanName ? `[${actualFyid}] ${cleanName}` : `[${actualFyid}] ${rawName}`;
-    if (classEl) classEl.value = matched.class || '';
+    if (classEl) classEl.value = stu.class || '';
 
-    // 🎯 ၄.၁။ Offline / Fast Render: Cache ထဲတွင် လက်ကျန်ငွေ ပါရှိပြီးဖြစ်ပါက ချက်ချင်းပြသပေးသည် (0ms)
-    if (matched.balance !== undefined && liveBadge && liveAmountEl) {
-      liveAmountEl.textContent = `${Number(matched.balance || 0).toLocaleString('en-US')} MMK`;
+    if (stu.balance !== undefined && liveBadge && liveAmountEl) {
+      liveAmountEl.textContent = `${Number(stu.balance || 0).toLocaleString('en-US')} MMK`;
       liveBadge.classList.remove('hidden');
     }
+    return actualFyid;
+  };
 
-    // 🎯 ၄.၂။ အွန်လိုင်းဖြစ်နေပါက နောက်ဆုံးရ Real-time Balance ကို D1 မှ လှမ်းယူပြီး Update လုပ်သည် (မူရင်းအတိုင်း)
-    if (navigator.onLine) {
+  let actualFyid = matched ? applyMatchedStudentUI(matched) : '';
+
+  // 2. 🚀 Debounced 1-Row Remote Lookup (350ms prevents 4x API calls while typing multi-digit IDs)
+  stmLookupTimer = setTimeout(async () => {
+    const currentTypedId = parseInt(document.getElementById('stm-id-search')?.value.trim() || '0', 10);
+    if (currentTypedId !== targetIdNum) return;
+
+    if (!matched && navigator.onLine) {
       try {
-        const sumRes = await callApi('getStudentMoneySummary', {
-          fy: fyVal,
-          studentId: targetIdNum,
-          searchVal: actualFyid
-        }, 'GET');
-
-        if (sumRes && sumRes.success && sumRes.data && sumRes.data.length > 0) {
-          const studentSum = sumRes.data.find(r => Number(r.studentId) === targetIdNum);
-          if (studentSum && liveBadge && liveAmountEl) {
-            liveAmountEl.textContent = `${Number(studentSum.netBalance || 0).toLocaleString('en-US')} MMK`;
-            liveBadge.classList.remove('hidden');
-          }
-        } else if (matched.balance === undefined && liveBadge && liveAmountEl) {
-          liveAmountEl.textContent = "0 MMK";
-          liveBadge.classList.remove('hidden');
+        const singleRes = await callApi('lookupStudentById', { studentId: targetIdNum, fy: fyVal }, 'GET');
+        if (singleRes && singleRes.success && singleRes.data) {
+          matched = singleRes.data;
+          actualFyid = applyMatchedStudentUI(matched);
         }
-      } catch (err) { }
+      } catch (e) { }
     }
-  } else {
-    // ၅။ ကျောင်းသား လုံးဝရှာမတွေ့ပါက Not Found အဖြစ် မူရင်းအတိုင်း ပြသခြင်း
-    if (fyidShow) fyidShow.value = "Not Found";
-    if (fyidNameShow) fyidNameShow.value = "ကျောင်းသား ရှာမတွေ့ပါ";
-    if (classEl) classEl.value = "";
-    if (liveBadge) liveBadge.classList.add('hidden');
-  }
+
+    if (matched) {
+      const liveBal = await fetchSingleStudentWalletBalance(fyVal, targetIdNum, actualFyid);
+      if (parseInt(document.getElementById('stm-id-search')?.value.trim() || '0', 10) !== targetIdNum) return;
+
+      if (liveBal !== null && liveBadge && liveAmountEl) {
+        liveAmountEl.textContent = `${Number(liveBal).toLocaleString('en-US')} MMK`;
+        liveBadge.classList.remove('hidden');
+      } else if (matched.balance === undefined && liveBadge && liveAmountEl) {
+        liveAmountEl.textContent = "0 MMK";
+        liveBadge.classList.remove('hidden');
+      }
+    } else {
+      if (fyidShow) fyidShow.value = "Not Found";
+      if (fyidNameShow) fyidNameShow.value = "ကျောင်းသား ရှာမတွေ့ပါ";
+      if (classEl) classEl.value = "";
+      if (liveBadge) liveBadge.classList.add('hidden');
+    }
+  }, 350);
 }
 
-// 🎯 ZERO-FREEZE FORM SUBMISSION
+// 🎯 ZERO-FREEZE FORM SUBMISSION (Conditional PM Cashier Reload + Edit-Safe Overdraft Guard)
 async function saveStudentMoneyForm(e) {
   if (e && e.preventDefault) e.preventDefault();
   if (isSubmitting) return;
+
+  const existingUid = document.getElementById('stm-uniqueId')?.value || '';
+  const isUpdate = Boolean(existingUid);
 
   const entryTypeSelect = document.getElementById('stm-entry-type');
   const entryType = (entryTypeSelect?.value || 'Deposit').trim();
@@ -586,28 +755,30 @@ async function saveStudentMoneyForm(e) {
     debit = 0;
     if (credit <= 0) return showToast("ERROR", "PM Cashier သို့ လွှဲမည့် Credit ငွေပမာဏ ထည့်သွင်းပါ။");
 
-    // 🎯 Fix: HTML ကတ်ပျောက်သွားသော်လည်း Memory Cache ထဲမှ တိကျသော Vault Cash ကို ရယူစစ်ဆေးသည်
-    const availableFinanceCash = Number(gStudentMoneyStats.financeVaultCash || 0);
+    const baseVaultCash = Number(gStudentMoneyStats.financeVaultCash || 0);
+    const effectiveVaultCash = (isUpdate && gEditingStmWasTransfer) ? (baseVaultCash + gEditingStmOriginalCredit) : baseVaultCash;
 
-    if (availableFinanceCash > 0 && credit > availableFinanceCash) {
-      return showToast("ERROR", `Finance Vault တွင် လက်ကျန်ငွေသား (${availableFinanceCash.toLocaleString('en-US')} MMK) သာ ရှိသဖြင့် (${credit.toLocaleString('en-US')} MMK) ပိုမိုလွှဲပြောင်း၍ မရပါ!`);
+    if (effectiveVaultCash > 0 && credit > effectiveVaultCash) {
+      return showToast("ERROR", `Finance Vault တွင် လက်ကျန်ငွေသား (${effectiveVaultCash.toLocaleString('en-US')} MMK) သာ ရှိသဖြင့် (${credit.toLocaleString('en-US')} MMK) ပိုမိုလွှဲပြောင်း၍ မရပါ!`);
     }
-
   } else {
     if (!studentId) return showToast("ERROR", "ကျောင်းသား ID အတိအကျ ထည့်ပါ။");
 
     if (entryType === 'Deposit') {
       credit = 0;
       if (debit <= 0) return showToast("ERROR", "ကျောင်းသား အပ်ငွေ (Deposit) ပမာဏ ထည့်သွင်းပါ။");
-
     } else if (entryType === 'Withdraw') {
       debit = 0;
       if (credit <= 0) return showToast("ERROR", "ကျောင်းသား ထုတ်ယူမည့် (Withdraw) ငွေပမာဏ ထည့်သွင်းပါ။");
 
       const liveBalText = document.getElementById('stm-wallet-live-amount')?.textContent || '0';
       const liveBal = parseFloat(liveBalText.replace(/[^0-9.-]+/g, "")) || 0;
-      if (credit > liveBal) {
-        return showToast("ERROR", `ကျောင်းသားတွင် လက်ရှိမုန့်ဖိုးလက်ကျန် (${liveBal.toLocaleString()} MMK) သာ ရှိသဖြင့် (${credit.toLocaleString()} MMK) ထုတ်ယူခွင့် မပြုပါ!`);
+      const effectiveStuBal = (isUpdate && gEditingStmOriginalStudentId === studentId)
+        ? (liveBal + gEditingStmOriginalCredit)
+        : liveBal;
+
+      if (credit > effectiveStuBal) {
+        return showToast("ERROR", `ကျောင်းသားတွင် လက်ရှိမုန့်ဖိုးလက်ကျန် (${effectiveStuBal.toLocaleString()} MMK) သာ ရှိသဖြင့် (${credit.toLocaleString()} MMK) ထုတ်ယူခွင့် မပြုပါ!`);
       }
     }
   }
@@ -616,10 +787,11 @@ async function saveStudentMoneyForm(e) {
   closeStudentMoneyModal();
   if (typeof toggleLoading === 'function') toggleLoading(true);
 
-  const existingUid = document.getElementById('stm-uniqueId')?.value || '';
+  const shouldReloadCashier = isTransfer || gEditingStmWasTransfer;
+
   const payload = {
     uniqueId: existingUid,
-    isUpdate: Boolean(existingUid),
+    isUpdate: isUpdate,
     date: document.getElementById('stm-date')?.value || getMMTDateString(),
     fy: document.getElementById('stm-fy')?.value || (typeof window.getCurrentAcademicYear === 'function' ? window.getCurrentAcademicYear() : '2026-2027'),
     entryType: isTransfer ? 'Transfer to PM Cashier' : entryType,
@@ -637,9 +809,19 @@ async function saveStudentMoneyForm(e) {
   try {
     const res = await callApi('saveStudentMoneyEntry', payload);
     if (res && res.success) {
-      showToast('SUCCESS', isTransfer ? 'PM Cashier သို့ အရင်းငွေလွှဲပြောင်းပြီးပါပြီ။' : 'ကျောင်းသားငွေစာရင်း မှတ်တမ်းတင်ပြီးပါပြီ။');
-      loadStudentMoneyData(false);
-      loadPmCashierBookData(false);
+      showToast('SUCCESS', isTransfer
+        ? 'PM Cashier သို့ အရင်းငွေလွှဲပြောင်းပြီးပါပြီ။'
+        : (isUpdate ? 'ကျောင်းသားငွေစာရင်း ပြင်ဆင်ပြီးပါပြီ။' : 'ကျောင်းသားငွေစာရင်း မှတ်တမ်းတင်ပြီးပါပြီ။'));
+
+      await loadStudentMoneyData(false, true);
+
+      // 🚀 PHASE 4.1: Transfer ဖြစ်မှသာ PM Cashier Book ကို Reload လုပ်သည် (သာမန် Deposit/Withdraw အတွက် 0 wasted reads)
+      if (shouldReloadCashier) {
+        gLoadedTabs.cashier = false;
+        if (gCurrentStudentMoneyTab === 'cashier') {
+          await loadPmCashierBookData(true, true);
+        }
+      }
     } else {
       showToast('ERROR', res?.message || 'သိမ်းဆည်းမှု မအောင်မြင်ပါ။');
     }
@@ -647,6 +829,9 @@ async function saveStudentMoneyForm(e) {
     showToast('ERROR', err.message);
   } finally {
     isSubmitting = false;
+    gEditingStmOriginalCredit = 0;
+    gEditingStmOriginalStudentId = 0;
+    gEditingStmWasTransfer = false;
     if (typeof toggleLoading === 'function') toggleLoading(false);
   }
 }
@@ -654,12 +839,18 @@ async function saveStudentMoneyForm(e) {
 async function deleteStudentMoneyEntry(uniqueId) {
   if (!confirm("ဤစာရင်းအား ဖျက်ပါက ဆက်စပ်နေသော Cashier / Canteen စာရင်းများပါ အလိုအလျောက် ပယ်ဖျက်သွားပါမည်။ သေချာပါသလား?")) return;
   if (typeof toggleLoading === 'function') toggleLoading(true);
+
+  const targetRow = gStudentMoneyHistoryData.find(r => r.uniqueId === uniqueId);
+  const wasTransfer = !targetRow || !targetRow.studentId || targetRow.fyid === 'TRANSFER' || targetRow.fyid === 'RETURN';
+
   try {
     const res = await callApi('deleteStudentMoneyEntry', { uniqueId });
     if (res && res.success) {
       showToast('SUCCESS', 'စာရင်းအားလုံးမှ ချိတ်ဆက်ဖျက်သိမ်းပြီးပါပြီ။');
-      loadStudentMoneyData(false);
-      loadPmCashierBookData(false);
+      await loadStudentMoneyData(false, true);
+      if (wasTransfer) {
+        gLoadedTabs.cashier = false;
+      }
     } else {
       showToast('ERROR', res?.message || 'ဖျက်သိမ်းမှု မအောင်မြင်ပါ။');
     }
@@ -683,12 +874,12 @@ async function exportToCSVStudentMoney() {
     let totalRows = 0;
     let allRecords = [];
 
-    // 🎯 စာရင်း ၅,၀၀၀ ထက်ကျော်နေလျှင်ပင် အကုန်ရသည်အထိ Page အလိုက် ဆက်တိုက်ဆွဲယူသည်
     while (true) {
       const res = await callApi('getStudentMoneyData', {
         page,
         limit: chunkSize,
         isExport: true,
+        viewMode: gIsDepositorsView ? 'depositors' : '',
         searchVal,
         balanceFilter,
         dateFrom,
@@ -701,32 +892,38 @@ async function exportToCSVStudentMoney() {
       }
 
       const batch = res.data || [];
-      if (page === 1) {
-        totalRows = res.totalRows || batch.length;
-      }
+      if (page === 1) totalRows = res.totalRows || batch.length;
       allRecords = allRecords.concat(batch);
 
-      if (batch.length < chunkSize || allRecords.length >= totalRows) {
-        break;
-      }
+      if (batch.length < chunkSize || allRecords.length >= totalRows) break;
       page++;
     }
 
     if (allRecords.length === 0) return showToast("ERROR", "ထုတ်ယူရန် စာရင်း မရှိပါ။");
 
-    let csv = "NO,DATE,FY,ID,FYID,NAME,CLASS,METHOD,DEBIT,CREDIT,BALANCES,REMARK\n";
     const safeCell = window.safeCsvCell || (s => `"${String(s || '').replace(/"/g, '""')}"`);
-    allRecords.forEach((r, idx) => {
-      const cleanId = typeof window.sanitizeFyidStr === 'function' ? window.sanitizeFyidStr(r.fyid) : (r.fyid || '');
-      const rowNo = r.no || (idx + 1); // Table ရှိ NO အတိုင်း ထုတ်ပေးမည်
-      csv += `${rowNo},${safeCell(r.date || '')},${safeCell(r.fy || '')},${r.studentId || ''},${safeCell(cleanId)},${safeCell(r.fyidName || '')},${safeCell(r.class || '')},${safeCell(r.method || '')},${r.debit || 0},${r.credit || 0},${r.balances || 0},${safeCell(r.remark || '')}\n`;
-    });
+    let csv = '';
+
+    if (gIsDepositorsView) {
+      csv = "NO,FY,ID,FYID,NAME,GRADE,DEBIT,CREDIT,BALANCE\n";
+      allRecords.forEach((r, idx) => {
+        const cleanId = typeof window.sanitizeFyidStr === 'function' ? window.sanitizeFyidStr(r.fyid) : (r.fyid || '');
+        csv += `${idx + 1},${safeCell(r.fy || '')},${r.studentId || ''},${safeCell(cleanId)},${safeCell(r.name || '')},${safeCell(r.grade || r.class || '')},${r.debit || 0},${r.credit || 0},${r.balance || 0}\n`;
+      });
+    } else {
+      csv = "NO,DATE,FY,ID,FYID,NAME,CLASS,METHOD,DEBIT,CREDIT,BALANCES,REMARK\n";
+      allRecords.forEach((r, idx) => {
+        const cleanId = typeof window.sanitizeFyidStr === 'function' ? window.sanitizeFyidStr(r.fyid) : (r.fyid || '');
+        const rowNo = r.no || (idx + 1);
+        csv += `${rowNo},${safeCell(r.date || '')},${safeCell(r.fy || '')},${r.studentId || ''},${safeCell(cleanId)},${safeCell(r.fyidName || '')},${safeCell(r.class || '')},${safeCell(r.method || '')},${r.debit || 0},${r.credit || 0},${r.balances || 0},${safeCell(r.remark || '')}\n`;
+      });
+    }
 
     const blob = new Blob(["\uFEFF" + csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `Student_Money_${getMMTDateString()}.csv`;
+    a.download = `${gIsDepositorsView ? 'Active_Depositors' : 'Student_Money'}_${getMMTDateString()}.csv`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   } catch (e) {
@@ -739,6 +936,7 @@ async function exportToCSVStudentMoney() {
 // ==============================================================================
 // 💡 3. CANTEEN SALES BOOK (ALIGNED 4-KPIs & CLEAN RECEIVABLE RUNNING BALANCE)
 // ==============================================================================
+
 async function loadCanteenBookData(isSilent) {
   try {
     if (!isSilent && typeof toggleLoading === 'function') toggleLoading(true);
@@ -759,10 +957,8 @@ function applyCanteenBookSearchAndRender() {
   const fDate = document.getElementById('canteen-date-from')?.value || '';
   const tDate = document.getElementById('canteen-date-to')?.value || '';
 
-  let todaySales = 0;
-  let todayWallet = 0;
-  let todayCash = 0;
-  const todayStr = getMMTDateString(); // 🕒 Strict MMT Today
+  let todaySales = 0, todayWallet = 0, todayCash = 0;
+  const todayStr = getMMTDateString();
 
   gCanteenBookFilteredData = gCanteenBookData.filter(row => {
     const isPosSale = (row.category === 'POS Sales');
@@ -770,11 +966,8 @@ function applyCanteenBookSearchAndRender() {
 
     if (row.date === todayStr && isPosSale) {
       todaySales += d;
-      if (row.method === 'Transfer') {
-        todayWallet += d;
-      } else {
-        todayCash += d;
-      }
+      if (row.method === 'Transfer') todayWallet += d;
+      else todayCash += d;
     }
 
     if (typeof window.isDateInRange === 'function' && !window.isDateInRange(row.date, fDate, tDate)) return false;
@@ -787,7 +980,6 @@ function applyCanteenBookSearchAndRender() {
     if (r.category === 'POS Sales') filteredSales += Number(r.debit || 0);
   });
 
-  // 🎯 Update Aligned 4-KPIs Grid
   const todaySalesEl = document.getElementById('canteen-today-sales');
   const todayWalletEl = document.getElementById('canteen-today-wallet');
   const todayCashEl = document.getElementById('canteen-today-cash');
@@ -806,8 +998,10 @@ function applyCanteenBookSearchAndRender() {
 
 function setFilterCanteenToday() {
   const t = getMMTDateString();
-  document.getElementById('canteen-date-from').value = t;
-  document.getElementById('canteen-date-to').value = t;
+  const f = document.getElementById('canteen-date-from');
+  const to = document.getElementById('canteen-date-to');
+  if (f) f.value = t;
+  if (to) to.value = t;
   applyCanteenBookSearchAndRender();
 }
 
@@ -822,15 +1016,17 @@ function renderCanteenBookTable() {
 
   if (items.length === 0) {
     tbody.innerHTML = `<tr><td colspan="11" class="text-center py-8 text-slate-500 font-bold">စာရင်း မရှိပါ။</td></tr>`;
-    document.getElementById('canteen-pagination-info').textContent = "Showing 0 entries";
+    const info = document.getElementById('canteen-pagination-info');
+    if (info) info.textContent = "Showing 0 entries";
     return;
   }
 
+  let rowsHtml = '';
   items.forEach((row, idx) => {
     const displayNo = Math.floor(parseFloat(row.no || (total - (start + idx)))) || 1;
     const balStr = Number(row.balances || 0).toLocaleString('en-US', { minimumFractionDigits: 2 });
 
-    tbody.innerHTML += `
+    rowsHtml += `
       <tr class="hover:bg-slate-800/30 text-slate-300 text-xs border-b border-slate-800/40">
         <td class="text-center font-mono py-3 px-2 font-bold text-slate-400">${displayNo}</td>
         <td class="font-mono text-xs py-3 px-2">${esc(row.date)}</td>
@@ -852,7 +1048,10 @@ function renderCanteenBookTable() {
       </tr>
     `;
   });
-  document.getElementById('canteen-pagination-info').textContent = `Showing ${start + 1} to ${Math.min(start + gCanteenLimit, total)} of ${total} entries`;
+  tbody.innerHTML = rowsHtml;
+
+  const info = document.getElementById('canteen-pagination-info');
+  if (info) info.textContent = `Showing ${start + 1} to ${Math.min(start + gCanteenLimit, total)} of ${total} entries`;
 
   const prevBtn = document.getElementById('canteen-btn-prev');
   const nextBtn = document.getElementById('canteen-btn-next');
@@ -860,9 +1059,15 @@ function renderCanteenBookTable() {
   if (nextBtn) nextBtn.disabled = (start + gCanteenLimit >= total);
 }
 
-function onSearchInputCanteenBook() { clearTimeout(searchTimeout); searchTimeout = setTimeout(applyCanteenBookSearchAndRender, 150); }
-function clearDateFilterCanteenBook() { document.getElementById('canteen-date-from').value = ''; document.getElementById('canteen-date-to').value = ''; applyCanteenBookSearchAndRender(); }
-function changePageCanteenBook(delta) { gCanteenPage += delta; renderCanteenBookTable(); }
+function onSearchInputCanteenBook() { clearTimeout(searchTimeout); searchTimeout = setTimeout(applyCanteenBookSearchAndRender, 250); }
+function clearDateFilterCanteenBook() {
+  const f = document.getElementById('canteen-date-from');
+  const t = document.getElementById('canteen-date-to');
+  if (f) f.value = '';
+  if (t) t.value = '';
+  applyCanteenBookSearchAndRender();
+}
+function changePageCanteenBook(delta) { gCanteenPage = Math.max(1, gCanteenPage + delta); renderCanteenBookTable(); }
 
 async function deleteCanteenBookEntry(uniqueId) {
   if (!confirm("ဖျက်မည်မှာ သေချာပါသလား?")) return;
@@ -888,10 +1093,9 @@ function exportToCSVCanteenBook() {
 }
 
 // ==============================================================================
-// 💡 4. CANTEEN EVENING SETTLEMENT (NEW TAB 3 - 20-ROW D1 QUOTA PAGINATED)
+// 💡 4. CANTEEN EVENING SETTLEMENT (20-ROW D1 QUOTA PAGINATED)
 // ==============================================================================
 
-// 🎯 ရွေးချယ်ထားသော ရက်စွဲအတွက် နေ့စဉ်အရောင်း အကျဉ်းချုပ် ရယူခြင်း[cite: 15]
 async function loadAdminSettlementDailyStats(dateOverride) {
   let dateVal = dateOverride || document.getElementById('adm-settle-date')?.value || getMMTDateString();
   const targetDateEl = document.getElementById('adm-settle-date');
@@ -913,7 +1117,6 @@ async function loadAdminSettlementDailyStats(dateOverride) {
       if (elPocket) elPocket.textContent = `${Number(dt.pocketMoneyShare || 0).toLocaleString('en-US')} MMK`;
       if (elPayout) elPayout.value = dt.pocketMoneyShare || 0;
 
-      // 🎯 Fix: HTML ပေါ်ရှိ KPI 4 နှင့် Modal Preview ကတ်များဆီသို့ တန်ဖိုးများ အပြည့်အစုံ ထည့်သွင်းပေးခြင်း
       const elPayoutDisplay = document.getElementById('adm-set-payout-display');
       const elPocketPrev = document.getElementById('adm-set-pocket-preview');
       const elCashPrev = document.getElementById('adm-set-cash-preview');
@@ -921,7 +1124,6 @@ async function loadAdminSettlementDailyStats(dateOverride) {
       if (elPocketPrev) elPocketPrev.textContent = `${Number(dt.pocketMoneyShare || 0).toLocaleString('en-US')} MMK`;
       if (elCashPrev) elCashPrev.textContent = `${Number(dt.cashSalesShare || 0).toLocaleString('en-US')} MMK`;
 
-      // 🌙 Unsettled Past Shift Radar Banner[cite: 15]
       const banner = document.getElementById('adm-set-unsettled-banner');
       const label = document.getElementById('adm-set-unsettled-date-label');
       if (banner && label) {
@@ -937,7 +1139,6 @@ async function loadAdminSettlementDailyStats(dateOverride) {
       const badge = document.getElementById('adm-set-status-badge');
       const btnConfirm = document.getElementById('btn-adm-confirm-settle');
 
-      // 🔒 CLOSURE & SETTLEMENT INTERLOCK (Border မပါဘဲ လှပစွာ ပြသသည်)
       if (dt.isSettled) {
         if (badge) {
           badge.style.border = "none";
@@ -978,7 +1179,6 @@ async function loadAdminSettlementDailyStats(dateOverride) {
   }
 }
 
-// 🎯 Smart Banner မှတစ်ဆင့် ရက်စွဲ ၁ ချက်နှိပ် ရွေးချယ်ခြင်း[cite: 15]
 async function selectAdminSettlementDate(date) {
   if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date.trim())) return;
   const target = date.trim();
@@ -987,7 +1187,6 @@ async function selectAdminSettlementDate(date) {
   await loadAdminSettlementDailyStats(target);
 }
 
-// 🎯 D1 Quota-Shield: ၂၀ စောင်စီ Paginated Settlement History ဆွဲယူခြင်း[cite: 12, 15]
 async function loadAdminSettlementHistory(isSilent = false, forceRefresh = false) {
   try {
     if (!isSilent && typeof toggleLoading === 'function') toggleLoading(true);
@@ -996,7 +1195,6 @@ async function loadAdminSettlementHistory(isSilent = false, forceRefresh = false
     const dateFrom = document.getElementById('settle-history-date-from')?.value || '';
     const dateTo = document.getElementById('settle-history-date-to')?.value || '';
 
-    // 🎯 forceRefresh ကို dynamic ပြောင်းထားသဖြင့် Cache ရှိပါက D1 သို့ မခေါ်ပါ
     const res = await callApi('getCanteenSettlements', {
       page: gSettlePage,
       limit: gSettleLimit,
@@ -1006,54 +1204,16 @@ async function loadAdminSettlementHistory(isSilent = false, forceRefresh = false
       forceRefresh: forceRefresh
     }, 'GET');
 
-    const tbody = document.getElementById('adm-settle-history-body');
-    if (!tbody) return;
-    tbody.innerHTML = '';
-
     if (res && res.success) {
       gSettleHistoryData = res.data || [];
       gSettleTotalRows = res.totalRows || 0;
       gCanteenSettlementsData = gSettleHistoryData;
-      gLoadedTabs.settlement = true; // 🎯 Loaded အဖြစ် သတ်မှတ်သည်
-
-      if (gSettleHistoryData.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="9" class="text-center py-6 text-slate-500 font-bold">ရှင်းလင်းပြီး မှတ်တမ်း မရှိသေးပါ။</td></tr>`;
-        const info = document.getElementById('settle-pagination-info');
-        if (info) info.textContent = "Showing 0 entries";
-      } else {
-        gSettleHistoryData.forEach((r, idx) => {
-          const displayNo = gSettleTotalRows - ((gSettlePage - 1) * gSettleLimit + idx);
-          tbody.innerHTML += `
-            <tr class="hover:bg-slate-800/30 text-xs border-b border-slate-800/40">
-              <td class="text-center font-mono py-2.5 px-3 text-slate-400">${displayNo}</td>
-              <td class="font-mono py-2.5 px-3 text-slate-300">${esc(r.date)}</td>
-              <td class="font-mono font-bold text-sky-400 py-2.5 px-3">${esc(r.settlementNo)}</td>
-              <td class="text-right font-mono text-slate-300 py-2.5 px-3">${Number(r.totalSalesAmount || 0).toLocaleString('en-US')} MMK</td>
-              <td class="text-right font-mono text-emerald-400 py-2.5 px-3">${Number(r.cashSalesShare || 0).toLocaleString('en-US')} MMK</td>
-              <td class="text-right font-mono font-bold text-amber-400 py-2.5 px-3">${Number(r.pocketMoneyShare || 0).toLocaleString('en-US')} MMK</td>
-              <td class="py-2.5 px-3 text-slate-400 truncate max-w-xs">${esc(r.handedOverBy || '-')}</td>
-              <td class="py-2.5 px-3 text-slate-300 font-bold truncate max-w-xs">${esc(r.receivedBy || '-')}</td>
-              <td class="text-center py-2.5 px-3 right-0 sticky bg-[#0c1322] border-l border-slate-800 shadow-lg">
-                <button onclick="printCanteenSettlementVoucher('${escAttr(r.settlementNo)}')" class="p-1.5 text-sky-400 hover:text-sky-300 transition" title="ပြေစာထုတ်မည်">
-                  <i class="fa-solid fa-print"></i>
-                </button>
-              </td>
-            </tr>
-          `;
-        });
-
-        const start = (gSettlePage - 1) * gSettleLimit + 1;
-        const end = Math.min(start + gSettleLimit - 1, gSettleTotalRows);
-        const info = document.getElementById('settle-pagination-info');
-        if (info) info.textContent = gSettleTotalRows === 0 ? "Showing 0 entries" : `Showing ${start} to ${end} of ${gSettleTotalRows} entries`;
-
-        const prevBtn = document.getElementById('settle-btn-prev');
-        const nextBtn = document.getElementById('settle-btn-next');
-        if (prevBtn) prevBtn.disabled = (gSettlePage <= 1);
-        if (nextBtn) nextBtn.disabled = (end >= gSettleTotalRows);
-      }
+      gLoadedTabs.settlement = true;
+      renderAdminSettlementHistoryTable();
     } else {
-      tbody.innerHTML = `<tr><td colspan="9" class="text-center py-6 text-slate-500 font-bold">ရှင်းလင်းပြီး မှတ်တမ်း မရှိသေးပါ။</td></tr>`;
+      gSettleHistoryData = [];
+      gSettleTotalRows = 0;
+      renderAdminSettlementHistoryTable();
     }
   } catch (err) {
     console.error("Settlement History Load Error:", err);
@@ -1062,9 +1222,6 @@ async function loadAdminSettlementHistory(isSilent = false, forceRefresh = false
   }
 }
 
-/**
- * 💡 Render Admin Settlement Table from Memory Data (0 D1 Quota, 0ms)
- */
 function renderAdminSettlementHistoryTable() {
   const tbody = document.getElementById('adm-settle-history-body');
   if (!tbody) return;
@@ -1074,12 +1231,17 @@ function renderAdminSettlementHistoryTable() {
     tbody.innerHTML = `<tr><td colspan="9" class="text-center py-6 text-slate-500 font-bold">ရှင်းလင်းပြီး မှတ်တမ်း မရှိသေးပါ။</td></tr>`;
     const info = document.getElementById('settle-pagination-info');
     if (info) info.textContent = "Showing 0 entries";
+    const prevBtn = document.getElementById('settle-btn-prev');
+    const nextBtn = document.getElementById('settle-btn-next');
+    if (prevBtn) prevBtn.disabled = true;
+    if (nextBtn) nextBtn.disabled = true;
     return;
   }
 
+  let rowsHtml = '';
   gSettleHistoryData.forEach((r, idx) => {
     const displayNo = gSettleTotalRows - ((gSettlePage - 1) * gSettleLimit + idx);
-    tbody.innerHTML += `
+    rowsHtml += `
       <tr class="hover:bg-slate-800/30 text-xs border-b border-slate-800/40">
         <td class="text-center font-mono py-2.5 px-3 text-slate-400">${displayNo}</td>
         <td class="font-mono py-2.5 px-3 text-slate-300">${esc(r.date)}</td>
@@ -1097,6 +1259,7 @@ function renderAdminSettlementHistoryTable() {
       </tr>
     `;
   });
+  tbody.innerHTML = rowsHtml;
 
   const start = (gSettlePage - 1) * gSettleLimit + 1;
   const end = Math.min(start + gSettleLimit - 1, gSettleTotalRows);
@@ -1113,8 +1276,8 @@ function onSearchInputSettlement() {
   clearTimeout(settleSearchTimeout);
   settleSearchTimeout = setTimeout(() => {
     gSettlePage = 1;
-    loadAdminSettlementHistory(true);
-  }, 250);
+    loadAdminSettlementHistory(true, false);
+  }, 450);
 }
 
 function clearDateFilterSettlement() {
@@ -1123,12 +1286,12 @@ function clearDateFilterSettlement() {
   if (dFrom) dFrom.value = '';
   if (dTo) dTo.value = '';
   gSettlePage = 1;
-  loadAdminSettlementHistory(false);
+  loadAdminSettlementHistory(false, false);
 }
 
 function changePageSettlement(delta) {
-  gSettlePage += delta;
-  loadAdminSettlementHistory(false);
+  gSettlePage = Math.max(1, gSettlePage + delta);
+  loadAdminSettlementHistory(false, false);
 }
 
 async function exportToCSVSettlements() {
@@ -1167,9 +1330,6 @@ async function exportToCSVSettlements() {
   }
 }
 
-/**
- * 💡 Open / Close Evening Settlement Execution Modal
- */
 function openSettlementActionModal() {
   const modal = document.getElementById('settlement-action-modal');
   if (modal) {
@@ -1185,7 +1345,6 @@ function closeSettlementActionModal() {
   if (modal) modal.classList.add('hidden');
 }
 
-// 🎯 Finance မှ Canteen သို့ ငွေထုတ်ပေးရှင်းလင်းမှု အတည်ပြုခြင်း[cite: 12, 15]
 async function submitAdminSettlement() {
   const dateVal = document.getElementById('adm-settle-date')?.value || getMMTDateString();
   const payout = parseFloat(document.getElementById('adm-set-payout-input')?.value || 0);
@@ -1213,10 +1372,10 @@ async function submitAdminSettlement() {
     const res = await callApi('saveCanteenSettlement', payload);
     if (res && res.success) {
       showToast("SUCCESS", `ရက်စွဲ (${dateVal}) အတွက် Canteen ငွေရှင်းလင်းမှု မှတ်တမ်းတင်ပြီးပါပြီ (${res.settlementNo})`);
-      closeSettlementActionModal(); // 🎯 အတည်ပြုပြီးပါက Modal အား ချက်ချင်း အလိုအလျောက် ပိတ်ပေးသည်
+      closeSettlementActionModal();
       await loadAdminSettlementDailyStats(dateVal);
       gSettlePage = 1;
-      await loadAdminSettlementHistory(false);
+      await loadAdminSettlementHistory(false, true);
       printCanteenSettlementVoucher(res.settlementNo);
     } else {
       showToast("ERROR", res?.message || "မအောင်မြင်ပါ။");
@@ -1228,7 +1387,6 @@ async function submitAdminSettlement() {
   }
 }
 
-// 🖨️ A4 Dual-Copy Settlement Voucher Generator[cite: 12, 15]
 function printCanteenSettlementVoucher(settlementNo) {
   let record = gCanteenSettlementsData.find(r => r.settlementNo === settlementNo);
 
@@ -1329,67 +1487,92 @@ function printCanteenSettlementVoucher(settlementNo) {
 }
 
 // ==============================================================================
-// 💡 5. PM CASHIER BOOK[cite: 12]
+// 💡 5. PM CASHIER BOOK (PHASE 4.1: TRUE SERVER-SIDE 20-ROW PAGINATION)
 // ==============================================================================
+
+function renderPmCashierKPIs(stats = {}, rows = []) {
+  const c1Obj = stats.cashier1 || null;
+  const c2Obj = stats.cashier2 || null;
+
+  let totDeb = Number(stats.allTotalIn ?? stats.totalIn ?? 0);
+  let totCred = Number(stats.allTotalOut ?? stats.totalOut ?? 0);
+  let totBal = Number(stats.allBalance ?? stats.balance ?? (totDeb - totCred));
+  let totalRows = Number(stats.allEntriesCount ?? stats.totalRows ?? rows.length);
+
+  let c1Bal = c1Obj ? c1Obj.balance : stats.c1Balance;
+  let c1In = c1Obj ? c1Obj.totalIn : (stats.c1In ?? 0);
+  let c1Out = c1Obj ? c1Obj.totalOut : (stats.c1Out ?? 0);
+  let c2Bal = c2Obj ? c2Obj.balance : stats.c2Balance;
+  let c2In = c2Obj ? c2Obj.totalIn : (stats.c2In ?? 0);
+  let c2Out = c2Obj ? c2Obj.totalOut : (stats.c2Out ?? 0);
+
+  if (c1Bal === undefined || c2Bal === undefined) {
+    let fC1Deb = 0, fC1Cred = 0, fC2Deb = 0, fC2Cred = 0;
+    rows.forEach(r => {
+      const d = Number(r.debit || 0);
+      const c = Number(r.credit || 0);
+      const resp = String(r.responsibility_person || '').trim().toLowerCase();
+      if (resp.includes('1') || resp.includes('၁')) { fC1Deb += d; fC1Cred += c; }
+      else if (resp.includes('2') || resp.includes('၂')) { fC2Deb += d; fC2Cred += c; }
+    });
+    c1In = fC1Deb; c1Out = fC1Cred; c1Bal = fC1Deb - fC1Cred;
+    c2In = fC2Deb; c2Out = fC2Cred; c2Bal = fC2Deb - fC2Cred;
+  }
+
+  const c1BalEl = document.getElementById('pm-c1-balance');
+  const c1InEl = document.getElementById('pm-c1-in');
+  const c1OutEl = document.getElementById('pm-c1-out');
+  if (c1BalEl) c1BalEl.textContent = `${Number(c1Bal || 0).toLocaleString('en-US')} MMK`;
+  if (c1InEl) c1InEl.textContent = Number(c1In || 0).toLocaleString('en-US');
+  if (c1OutEl) c1OutEl.textContent = Number(c1Out || 0).toLocaleString('en-US');
+
+  const c2BalEl = document.getElementById('pm-c2-balance');
+  const c2InEl = document.getElementById('pm-c2-in');
+  const c2OutEl = document.getElementById('pm-c2-out');
+  if (c2BalEl) c2BalEl.textContent = `${Number(c2Bal || 0).toLocaleString('en-US')} MMK`;
+  if (c2InEl) c2InEl.textContent = Number(c2In || 0).toLocaleString('en-US');
+  if (c2OutEl) c2OutEl.textContent = Number(c2Out || 0).toLocaleString('en-US');
+
+  const totHandCashEl = document.getElementById('pm-total-hand-cash');
+  const totInEl = document.getElementById('pm-total-in');
+  const totOutEl = document.getElementById('pm-total-out');
+  if (totHandCashEl) totHandCashEl.textContent = `${Number(totBal || 0).toLocaleString('en-US')} MMK`;
+  if (totInEl) totInEl.textContent = Number(totDeb || 0).toLocaleString('en-US');
+  if (totOutEl) totOutEl.textContent = Number(totCred || 0).toLocaleString('en-US');
+
+  const entriesEl = document.getElementById('pm-cashier-entries-count');
+  if (entriesEl) entriesEl.textContent = Number(totalRows || 0).toLocaleString('en-US');
+}
+
 async function loadPmCashierBookData(isSilent = false, forceRefresh = false) {
   try {
     if (!isSilent && typeof toggleLoading === 'function') toggleLoading(true);
 
-    // 🎯 forceRefresh: forceRefresh ဖြင့် ပြင်ဆင်သည်
-    const res = await callApi('getPmCashierBookData', { forceRefresh: forceRefresh }, 'GET');
+    const searchVal = (document.getElementById('pm-cashier-search')?.value || '').trim();
+    const dateFrom = document.getElementById('pm-cashier-date-from')?.value || '';
+    const dateTo = document.getElementById('pm-cashier-date-to')?.value || '';
+    const responsibilityPerson = document.getElementById('pm-cashier-resp-filter')?.value || '';
+
+    // 🚀 PHASE 4.1: Server-Side 20-Row Pagination (No more LIMIT 5000 on page load)
+    const res = await callApi('getPmCashierBookData', {
+      page: gPmCashierPage,
+      limit: gPmCashierLimit,
+      searchVal,
+      dateFrom,
+      dateTo,
+      responsibilityPerson,
+      forceRefresh: forceRefresh
+    }, 'GET');
+
     if (res && res.success) {
       gPmCashierBookData = res.data || [];
-      gLoadedTabs.cashier = true; // 🎯 Loaded အဖြစ် သတ်မှတ်သည်
+      gPmCashierBookFilteredData = gPmCashierBookData;
+      gPmCashierStats = res.stats || {};
+      gPmCashierTotalRows = Number(res.totalRows ?? gPmCashierStats.totalRows ?? gPmCashierBookData.length);
+      gLoadedTabs.cashier = true;
 
-      let totDeb = 0, totCred = 0;
-      let c1Deb = 0, c1Cred = 0;
-      let c2Deb = 0, c2Cred = 0;
-
-      gPmCashierBookData.forEach(r => {
-        const d = Number(r.debit || 0);
-        const c = Number(r.credit || 0);
-        totDeb += d;
-        totCred += c;
-
-        const resp = String(r.responsibility_person || '').trim().toLowerCase();
-        if (resp.includes('1') || resp.includes('၁')) {
-          c1Deb += d;
-          c1Cred += c;
-        } else if (resp.includes('2') || resp.includes('၂')) {
-          c2Deb += d;
-          c2Cred += c;
-        }
-      });
-
-      const totBal = totDeb - totCred;
-      const c1Bal = c1Deb - c1Cred;
-      const c2Bal = c2Deb - c2Cred;
-
-      const c1BalEl = document.getElementById('pm-c1-balance');
-      const c1InEl = document.getElementById('pm-c1-in');
-      const c1OutEl = document.getElementById('pm-c1-out');
-      if (c1BalEl) c1BalEl.textContent = `${c1Bal.toLocaleString('en-US')} MMK`;
-      if (c1InEl) c1InEl.textContent = c1Deb.toLocaleString('en-US');
-      if (c1OutEl) c1OutEl.textContent = c1Cred.toLocaleString('en-US');
-
-      const c2BalEl = document.getElementById('pm-c2-balance');
-      const c2InEl = document.getElementById('pm-c2-in');
-      const c2OutEl = document.getElementById('pm-c2-out');
-      if (c2BalEl) c2BalEl.textContent = `${c2Bal.toLocaleString('en-US')} MMK`;
-      if (c2InEl) c2InEl.textContent = c2Deb.toLocaleString('en-US');
-      if (c2OutEl) c2OutEl.textContent = c2Cred.toLocaleString('en-US');
-
-      const totHandCashEl = document.getElementById('pm-total-hand-cash');
-      const totInEl = document.getElementById('pm-total-in');
-      const totOutEl = document.getElementById('pm-total-out');
-      if (totHandCashEl) totHandCashEl.textContent = `${totBal.toLocaleString('en-US')} MMK`;
-      if (totInEl) totInEl.textContent = totDeb.toLocaleString('en-US');
-      if (totOutEl) totOutEl.textContent = totCred.toLocaleString('en-US');
-
-      const entriesEl = document.getElementById('pm-cashier-entries-count');
-      if (entriesEl) entriesEl.textContent = Number(gPmCashierBookData.length).toLocaleString('en-US');
-
-      applyPmCashierBookSearchAndRender();
+      renderPmCashierKPIs(gPmCashierStats, gPmCashierBookData);
+      renderPmCashierBookTable();
     }
   } catch (err) {
     console.error("PM Cashier Load Error:", err);
@@ -1399,22 +1582,8 @@ async function loadPmCashierBookData(isSilent = false, forceRefresh = false) {
 }
 
 function applyPmCashierBookSearchAndRender() {
-  const query = (document.getElementById('pm-cashier-search')?.value || '').trim().toLowerCase();
-  const fDate = document.getElementById('pm-cashier-date-from')?.value || '';
-  const tDate = document.getElementById('pm-cashier-date-to')?.value || '';
-  const respFilter = document.getElementById('pm-cashier-resp-filter')?.value || '';
-
-  gPmCashierBookFilteredData = gPmCashierBookData.filter(row => {
-    if (typeof window.isDateInRange === 'function' && !window.isDateInRange(row.date, fDate, tDate)) return false;
-    if (respFilter && row.responsibility_person !== respFilter) return false;
-    if (!query) return true;
-    return String(row.description || '').toLowerCase().includes(query) ||
-      String(row.vrNo || '').toLowerCase().includes(query) ||
-      String(row.responsibility_person || '').toLowerCase().includes(query);
-  });
-
   gPmCashierPage = 1;
-  renderPmCashierBookTable();
+  loadPmCashierBookData(true, false);
 }
 
 function renderPmCashierBookTable() {
@@ -1422,35 +1591,37 @@ function renderPmCashierBookTable() {
   if (!tbody) return;
   tbody.innerHTML = '';
 
-  const total = gPmCashierBookFilteredData.length;
+  const items = gPmCashierBookData || [];
+  const total = gPmCashierTotalRows || items.length;
   const start = (gPmCashierPage - 1) * gPmCashierLimit;
-  const items = gPmCashierBookFilteredData.slice(start, start + gPmCashierLimit);
 
   if (items.length === 0) {
     tbody.innerHTML = `<tr><td colspan="12" class="text-center py-8 text-slate-500 font-bold">စာရင်း မရှိပါ။</td></tr>`;
     const info = document.getElementById('pm-cashier-pagination-info');
     if (info) info.textContent = "Showing 0 entries";
+    const prevBtn = document.getElementById('pm-cashier-btn-prev');
+    const nextBtn = document.getElementById('pm-cashier-btn-next');
+    if (prevBtn) prevBtn.disabled = true;
+    if (nextBtn) nextBtn.disabled = true;
     return;
   }
 
+  const userRole = localStorage.getItem('golden_user_role') || '';
+  const activeEditStyle = "color: #818cf8; cursor: pointer;";
+  const disabledEditStyle = "color: #475569; opacity: 0.2; cursor: not-allowed; pointer-events: none;";
+  const activeDelStyle = "color: #fb7185; cursor: pointer;";
+  const disabledDelStyle = "color: #475569; opacity: 0.2; cursor: not-allowed; pointer-events: none;";
+
+  let rowsHtml = '';
   items.forEach((row, idx) => {
     const displayNo = Math.floor(parseFloat(row.no || (total - (start + idx)))) || 1;
     const balStr = Number(row.balances || 0).toLocaleString('en-US', { minimumFractionDigits: 2 });
-    const isXfer = row.category === 'Float Receive' || row.category === 'Return to Finance';
 
-    // 🎯 Role စစ်ဆေးချက်: PM Cashier ကိုယ်တိုင်မှလွဲ၍ ကျန်သူများ (Admin အပါအဝင်) အားလုံး မှိန်နေမည်
-    const userRole = localStorage.getItem('golden_user_role') || '';
     const isOwnerCashier1 = (userRole === 'pm_cashier1' && row.responsibility_person === 'Cashier 1');
     const isOwnerCashier2 = (userRole === 'pm_cashier2' && row.responsibility_person === 'Cashier 2');
-    const isOwnerCashier = isOwnerCashier1 || isOwnerCashier2;
+    const isOwnerCashier = (isOwnerCashier1 || isOwnerCashier2) && row.category !== 'Float Receive';
 
-    const activeEditStyle = "color: #818cf8; cursor: pointer;";
-    const disabledEditStyle = "color: #475569; opacity: 0.2; cursor: not-allowed; pointer-events: none;";
-
-    const activeDelStyle = "color: #fb7185; cursor: pointer;";
-    const disabledDelStyle = "color: #475569; opacity: 0.2; cursor: not-allowed; pointer-events: none;";
-
-    tbody.innerHTML += `
+    rowsHtml += `
       <tr class="hover:bg-slate-800/30 text-slate-300 text-xs border-b border-slate-800/40">
         <td class="text-center font-mono py-3 px-2 font-bold text-slate-400">${displayNo}</td>
         <td class="font-mono text-xs py-3 px-2">${esc(row.date)}</td>
@@ -1461,23 +1632,23 @@ function renderPmCashierBookTable() {
         <td class="text-right font-mono text-emerald-400 py-3 px-2">${row.debit > 0 ? Number(row.debit).toLocaleString('en-US') : '-'}</td>
         <td class="text-right font-mono text-rose-400 py-3 px-2">${row.credit > 0 ? Number(row.credit).toLocaleString('en-US') : '-'}</td>
         <td class="text-right font-mono text-indigo-400 font-bold py-3 px-2">${balStr}</td>
-        <td class="font-mono text-slate-500 py-3 px-2">${esc(row.vrNo || '-')}</td>
+        <td class="font-mono text-slate-500 py-3 px-2">${esc(row.vrNo || row.vr_no || '-')}</td>
         <td class="font-mono text-slate-500 py-3 px-2">${esc(row.fy)}</td>
         <td class="text-center right-0 sticky bg-[#0c1322] border-l border-slate-800 py-3 px-2">
           <div class="flex justify-center items-center gap-2">
             <button onclick="printRowTransferVoucher('${escAttr(row.uniqueId)}', 'cashier')" class="p-1 text-sky-400 hover:text-sky-300 transition" title="Print Voucher"><i class="fa-solid fa-print"></i></button>
-            
-            <button onclick="editPmCashierBookEntry('${escAttr(row.uniqueId)}')" 
-                    style="${isOwnerCashier ? activeEditStyle : disabledEditStyle}" 
-                    class="p-1 transition" 
+
+            <button onclick="editPmCashierBookEntry('${escAttr(row.uniqueId)}')"
+                    style="${isOwnerCashier ? activeEditStyle : disabledEditStyle}"
+                    class="p-1 transition"
                     title="${isOwnerCashier ? 'Edit' : 'လုပ်ပိုင်ခွင့် မရှိပါ'}"
                     ${isOwnerCashier ? '' : 'disabled'}>
               <i class="fa-solid fa-pen-to-square"></i>
             </button>
-            
-            <button onclick="deletePmCashierBookEntry('${escAttr(row.uniqueId)}')" 
-                    style="${isOwnerCashier ? activeDelStyle : disabledDelStyle}" 
-                    class="p-1 transition" 
+
+            <button onclick="deletePmCashierBookEntry('${escAttr(row.uniqueId)}')"
+                    style="${isOwnerCashier ? activeDelStyle : disabledDelStyle}"
+                    class="p-1 transition"
                     title="${isOwnerCashier ? 'Delete' : 'လုပ်ပိုင်ခွင့် မရှိပါ'}"
                     ${isOwnerCashier ? '' : 'disabled'}>
               <i class="fa-solid fa-trash"></i>
@@ -1487,22 +1658,49 @@ function renderPmCashierBookTable() {
       </tr>
     `;
   });
+  tbody.innerHTML = rowsHtml;
 
+  const end = Math.min(start + gPmCashierLimit, total);
   const info = document.getElementById('pm-cashier-pagination-info');
-  if (info) info.textContent = `Showing ${start + 1} to ${Math.min(start + gPmCashierLimit, total)} of ${total} entries`;
+  if (info) info.textContent = `Showing ${start + 1} to ${end} of ${total} entries`;
 
   const prevBtn = document.getElementById('pm-cashier-btn-prev');
   const nextBtn = document.getElementById('pm-cashier-btn-next');
   if (prevBtn) prevBtn.disabled = (gPmCashierPage <= 1);
-  if (nextBtn) nextBtn.disabled = (start + gPmCashierLimit >= total);
+  if (nextBtn) nextBtn.disabled = (end >= total);
 }
 
-function onSearchInputPmCashierBook() { clearTimeout(searchTimeout); searchTimeout = setTimeout(applyPmCashierBookSearchAndRender, 150); }
-function onPmCashierFilterChange() { applyPmCashierBookSearchAndRender(); }
-function clearDateFilterPmCashierBook() { document.getElementById('pm-cashier-date-from').value = ''; document.getElementById('pm-cashier-date-to').value = ''; applyPmCashierBookSearchAndRender(); }
-function changePagePmCashierBook(delta) { gPmCashierPage += delta; renderPmCashierBookTable(); }
+// 🚀 PHASE 4.1: 450ms Debounce + Server-Side Filter/Pagination
+function onSearchInputPmCashierBook() {
+  clearTimeout(pmSearchTimeout);
+  pmSearchTimeout = setTimeout(() => {
+    gPmCashierPage = 1;
+    loadPmCashierBookData(true, false);
+  }, 450);
+}
+
+function onPmCashierFilterChange() {
+  gPmCashierPage = 1;
+  loadPmCashierBookData(false, false);
+}
+
+function clearDateFilterPmCashierBook() {
+  const f = document.getElementById('pm-cashier-date-from');
+  const t = document.getElementById('pm-cashier-date-to');
+  if (f) f.value = '';
+  if (t) t.value = '';
+  gPmCashierPage = 1;
+  loadPmCashierBookData(false, false);
+}
+
+function changePagePmCashierBook(delta) {
+  gPmCashierPage = Math.max(1, gPmCashierPage + delta);
+  loadPmCashierBookData(false, false);
+}
 
 function openAddModalPmCashierBook() {
+  gEditingPmOriginalCredit = 0;
+
   const form = document.getElementById('pm-cashier-form');
   if (form) form.reset();
 
@@ -1530,13 +1728,16 @@ function onPmCashierCategoryChange() {
 
   if (cat === 'Return to Finance') {
     if (stuBox) stuBox.classList.add('hidden');
-    if (desc) desc.value = "PM Cashier မှ Finance သို့ လက်ကျန်ငွေ ပြန်လည်အပ်နှံခြင်း";
+    if (desc && !desc.value) desc.value = "PM Cashier မှ Finance သို့ လက်ကျန်ငွေ ပြန်လည်အပ်နှံခြင်း";
   } else {
     if (stuBox) stuBox.classList.remove('hidden');
-    if (desc) desc.value = "";
+    if (desc && desc.value === "PM Cashier မှ Finance သို့ လက်ကျန်ငွေ ပြန်လည်အပ်နှံခြင်း") desc.value = "";
   }
 }
 
+/**
+ * 💡 PM Cashier Student Lookup (Instant Cache + Debounced 1-Row Wallet Balance)
+ */
 async function onPmStudentLookup() {
   const idVal = document.getElementById('pm-student-id-search')?.value.trim();
   const fyidShow = document.getElementById('pm-student-fyid');
@@ -1545,6 +1746,8 @@ async function onPmStudentLookup() {
   const badge = document.getElementById('pm-student-wallet-badge');
   const balEl = document.getElementById('pm-student-wallet-bal');
   const desc = document.getElementById('pm-cashier-description');
+
+  clearTimeout(pmLookupTimer);
 
   if (!idVal) {
     if (fyidShow) fyidShow.value = '';
@@ -1555,61 +1758,72 @@ async function onPmStudentLookup() {
   }
 
   const targetId = parseInt(idVal, 10);
+  if (isNaN(targetId) || targetId <= 0) return;
+
   const fyVal = typeof window.getCurrentAcademicYear === 'function' ? window.getCurrentAcademicYear() : '2026-2027';
 
-  if (!gStudentCacheForMoney[fyVal]) {
+  if (!window.gStudentCacheForMoney) window.gStudentCacheForMoney = {};
+  if (!gStudentCacheForMoney[fyVal] || gStudentCacheForMoney[fyVal].length === 0) {
     try {
-      const res = await callApi('getStudentData', { fy: fyVal, limit: 5000 }, 'GET');
-      if (res && res.success) gStudentCacheForMoney[fyVal] = res.data || [];
+      const localMaster = localStorage.getItem(`golden_master_students_${fyVal}`);
+      if (localMaster) gStudentCacheForMoney[fyVal] = JSON.parse(localMaster);
     } catch (e) { }
   }
 
   const list = gStudentCacheForMoney[fyVal] || [];
   let matched = list.find(s => parseInt(s.studentId || s.student_id || s.id, 10) === targetId);
 
-  if (!matched) {
-    try {
-      const singleRes = await callApi('lookupStudentById', { studentId: targetId, fy: fyVal }, 'GET');
-      if (singleRes && singleRes.success && singleRes.data) matched = singleRes.data;
-    } catch (e) { }
-  }
-
-  if (matched) {
-    const cleanFyid = typeof window.sanitizeFyidStr === 'function' ? window.sanitizeFyidStr(matched.fyid || '') : (matched.fyid || '');
-    const actualName = matched.name || matched.fyidName || '';
+  const applyPmMatchedUI = (stu) => {
+    const cleanFyid = typeof window.sanitizeFyidStr === 'function' ? window.sanitizeFyidStr(stu.fyid || '') : (stu.fyid || '');
+    const actualName = String(stu.name || stu.fyidName || '').replace(/^(\[[^\]]+\]\s*)+/, '').trim();
 
     if (fyidShow) fyidShow.value = cleanFyid;
     if (nameShow) nameShow.value = actualName;
-    if (classShow) classShow.value = matched.class || '';
+    if (classShow) classShow.value = stu.class || '';
     if (desc && !desc.value) desc.value = `[${cleanFyid}] ${actualName} - မုန့်ဖိုးထုတ်ပေးငွေ`;
+    return cleanFyid;
+  };
 
-    try {
-      const sumRes = await callApi('getStudentMoneySummary', { fy: fyVal, searchVal: cleanFyid }, 'GET');
-      if (sumRes && sumRes.success && sumRes.data && sumRes.data.length > 0) {
-        const stu = sumRes.data.find(r => r.studentId === targetId);
-        if (stu && balEl && badge) {
-          balEl.textContent = `${Number(stu.netBalance || 0).toLocaleString('en-US')} MMK`;
-          badge.classList.remove('hidden');
+  let cleanFyid = matched ? applyPmMatchedUI(matched) : '';
+
+  pmLookupTimer = setTimeout(async () => {
+    const currentTypedId = parseInt(document.getElementById('pm-student-id-search')?.value.trim() || '0', 10);
+    if (currentTypedId !== targetId) return;
+
+    if (!matched && navigator.onLine) {
+      try {
+        const singleRes = await callApi('lookupStudentById', { studentId: targetId, fy: fyVal }, 'GET');
+        if (singleRes && singleRes.success && singleRes.data) {
+          matched = singleRes.data;
+          cleanFyid = applyPmMatchedUI(matched);
         }
-      } else {
-        if (balEl && badge) {
-          balEl.textContent = "0 MMK";
-          badge.classList.remove('hidden');
-        }
+      } catch (e) { }
+    }
+
+    if (matched) {
+      const liveBal = await fetchSingleStudentWalletBalance(fyVal, targetId, cleanFyid);
+      if (parseInt(document.getElementById('pm-student-id-search')?.value.trim() || '0', 10) !== targetId) return;
+
+      if (balEl && badge) {
+        balEl.textContent = `${Number(liveBal ?? 0).toLocaleString('en-US')} MMK`;
+        badge.classList.remove('hidden');
       }
-    } catch (e) { }
-  } else {
-    if (fyidShow) fyidShow.value = "Not Found";
-    if (nameShow) nameShow.value = "ကျောင်းသား ရှာမတွေ့ပါ";
-    if (classShow) classShow.value = "";
-    if (badge) badge.classList.add('hidden');
-  }
+    } else {
+      if (fyidShow) fyidShow.value = "Not Found";
+      if (nameShow) nameShow.value = "ကျောင်းသား ရှာမတွေ့ပါ";
+      if (classShow) classShow.value = "";
+      if (badge) badge.classList.add('hidden');
+    }
+  }, 350);
 }
 
-// 🎯 ZERO-FREEZE PM CASHIER FORM SUBMISSION
+// 🎯 ZERO-FREEZE PM CASHIER FORM SUBMISSION (Supports both Create & Edit)
 async function savePmCashierBookForm(e) {
   if (e && e.preventDefault) e.preventDefault();
   if (isSubmitting) return;
+
+  const existingPmUid = document.getElementById('pm-cashier-uniqueId')?.value || '';
+  const isUpdate = Boolean(existingPmUid);
 
   const category = document.getElementById('pm-cashier-category')?.value || 'PM Withdraw';
   const credit = parseFloat(document.getElementById('pm-cashier-credit')?.value || 0);
@@ -1628,17 +1842,19 @@ async function savePmCashierBookForm(e) {
   const c2Text = document.getElementById('pm-c2-balance')?.textContent || '0';
   const c1Bal = parseFloat(c1Text.replace(/[^0-9.-]+/g, "")) || 0;
   const c2Bal = parseFloat(c2Text.replace(/[^0-9.-]+/g, "")) || 0;
-  const targetBal = (respPerson === 'Cashier 1') ? c1Bal : c2Bal;
+  const baseTargetBal = (respPerson === 'Cashier 1') ? c1Bal : c2Bal;
+  const effectiveTargetBal = isUpdate ? (baseTargetBal + gEditingPmOriginalCredit) : baseTargetBal;
 
-  if (credit > targetBal) {
-    return showToast("ERROR", `${respPerson} တွင် လက်ကျန်ငွေ (${targetBal.toLocaleString()} MMK) သာ ရှိသဖြင့် (${credit.toLocaleString()} MMK) ထုတ်ယူ/ပြန်လွှဲခွင့် မပြုပါ!`);
+  if (credit > effectiveTargetBal) {
+    return showToast("ERROR", `${respPerson} တွင် လက်ကျန်ငွေ (${effectiveTargetBal.toLocaleString()} MMK) သာ ရှိသဖြင့် (${credit.toLocaleString()} MMK) ထုတ်ယူ/ပြန်လွှဲခွင့် မပြုပါ!`);
   }
 
   if (category === 'PM Withdraw') {
     const stuBalText = document.getElementById('pm-student-wallet-bal')?.textContent || '0';
     const stuBal = parseFloat(stuBalText.replace(/[^0-9.-]+/g, "")) || 0;
-    if (credit > stuBal) {
-      return showToast("ERROR", `ကျောင်းသားတွင် လက်ရှိမုန့်ဖိုးလက်ကျန် (${stuBal.toLocaleString()} MMK) သာ ရှိသဖြင့် (${credit.toLocaleString()} MMK) ထုတ်ပေးခွင့် မပြုပါ!`);
+    const effectiveStuBal = isUpdate ? (stuBal + gEditingPmOriginalCredit) : stuBal;
+    if (credit > effectiveStuBal) {
+      return showToast("ERROR", `ကျောင်းသားတွင် လက်ရှိမုန့်ဖိုးလက်ကျန် (${effectiveStuBal.toLocaleString()} MMK) သာ ရှိသဖြင့် (${credit.toLocaleString()} MMK) ထုတ်ပေးခွင့် မပြုပါ!`);
     }
   }
 
@@ -1647,6 +1863,8 @@ async function savePmCashierBookForm(e) {
   if (typeof toggleLoading === 'function') toggleLoading(true);
 
   const payload = {
+    uniqueId: existingPmUid,
+    isUpdate: isUpdate,
     date: document.getElementById('pm-cashier-date')?.value || getMMTDateString(),
     category: category,
     studentId: category === 'PM Withdraw' ? studentId : null,
@@ -1665,9 +1883,9 @@ async function savePmCashierBookForm(e) {
     if (res && res.success) {
       showToast('SUCCESS', category === 'Return to Finance'
         ? 'Finance သို့ လက်ကျန်ငွေ ပြန်လည်အပ်နှံပြီးပါပြီ။'
-        : 'မုန့်ဖိုးထုတ်ပေးပြီးပါပြီ။');
-      loadPmCashierBookData(false);
-      loadStudentMoneyData(false);
+        : (isUpdate ? 'PM Cashier စာရင်း ပြင်ဆင်ပြီးပါပြီ။' : 'မုန့်ဖိုးထုတ်ပေးပြီးပါပြီ။'));
+      await loadPmCashierBookData(false, true);
+      gLoadedTabs.main = false;
     } else {
       showToast('ERROR', res?.message || 'သိမ်းဆည်းမှု မအောင်မြင်ပါ။');
     }
@@ -1675,6 +1893,7 @@ async function savePmCashierBookForm(e) {
     showToast('ERROR', err.message);
   } finally {
     isSubmitting = false;
+    gEditingPmOriginalCredit = 0;
     if (typeof toggleLoading === 'function') toggleLoading(false);
   }
 }
@@ -1686,8 +1905,8 @@ async function deletePmCashierBookEntry(uniqueId) {
     const res = await callApi('deletePmCashierBookEntry', { uniqueId });
     if (res && res.success) {
       showToast('SUCCESS', 'စာရင်းအားလုံးမှ ချိတ်ဆက်ဖျက်သိမ်းပြီးပါပြီ။');
-      loadPmCashierBookData(false);
-      loadStudentMoneyData(false);
+      await loadPmCashierBookData(false, true);
+      gLoadedTabs.main = false;
     } else {
       showToast('ERROR', res?.message || 'ဖျက်သိမ်းမှု မအောင်မြင်ပါ။');
     }
@@ -1698,32 +1917,60 @@ async function deletePmCashierBookEntry(uniqueId) {
   }
 }
 
-function exportToCSVPmCashierBook() {
-  if (!gPmCashierBookData || gPmCashierBookData.length === 0) return showToast("ERROR", "ထုတ်ယူရန် စာရင်း မရှိပါ။");
-  let csv = "NO,DATE,RESPONSIBILITY_PERSON,CATEGORY,DESCRIPTION,METHOD,DEBIT,CREDIT,BALANCES,VR_NO,FY\n";
-  const safeCell = window.safeCsvCell || (s => `"${String(s || '').replace(/"/g, '""')}"`);
-  gPmCashierBookData.forEach((r, idx) => {
-    csv += `${idx + 1},${safeCell(r.date || '')},${safeCell(r.responsibility_person || '')},${safeCell(r.category || '')},${safeCell(r.description || '')},${safeCell(r.method || '')},${r.debit || 0},${r.credit || 0},${r.balances || 0},${safeCell(r.vrNo || '')},${safeCell(r.fy || '')}\n`;
-  });
-  const blob = new Blob(["\uFEFF" + csv], { type: 'text/csv;charset=utf-8;' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = `PM_Cashier_Book_${getMMTDateString()}.csv`;
-  a.click();
+async function exportToCSVPmCashierBook() {
+  try {
+    if (typeof toggleLoading === 'function') toggleLoading(true);
+    const searchVal = (document.getElementById('pm-cashier-search')?.value || '').trim();
+    const dateFrom = document.getElementById('pm-cashier-date-from')?.value || '';
+    const dateTo = document.getElementById('pm-cashier-date-to')?.value || '';
+    const responsibilityPerson = document.getElementById('pm-cashier-resp-filter')?.value || '';
+
+    const res = await callApi('getPmCashierBookData', {
+      page: 1,
+      limit: 5000,
+      isExport: true,
+      searchVal,
+      dateFrom,
+      dateTo,
+      responsibilityPerson,
+      forceRefresh: true
+    }, 'GET');
+
+    const records = (res && res.success && res.data) ? res.data : gPmCashierBookData;
+    if (!records || records.length === 0) return showToast("ERROR", "ထုတ်ယူရန် စာရင်း မရှိပါ။");
+
+    let csv = "NO,DATE,RESPONSIBILITY_PERSON,CATEGORY,DESCRIPTION,METHOD,DEBIT,CREDIT,BALANCES,VR_NO,FY\n";
+    const safeCell = window.safeCsvCell || (s => `"${String(s || '').replace(/"/g, '""')}"`);
+    records.forEach((r, idx) => {
+      csv += `${r.no || (idx + 1)},${safeCell(r.date || '')},${safeCell(r.responsibility_person || '')},${safeCell(r.category || '')},${safeCell(r.description || '')},${safeCell(r.method || '')},${r.debit || 0},${r.credit || 0},${r.balances || 0},${safeCell(r.vrNo || r.vr_no || '')},${safeCell(r.fy || '')}\n`;
+    });
+
+    const blob = new Blob(["\uFEFF" + csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `PM_Cashier_Book_${getMMTDateString()}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (e) {
+    showToast("ERROR", "CSV Export မအောင်မြင်ပါ။");
+  } finally {
+    if (typeof toggleLoading === 'function') toggleLoading(false);
+  }
 }
 
 // ==============================================================================
-// 💡 6. RECONCILIATION AUDIT CONTROLLER[cite: 12]
+// 💡 6. RECONCILIATION AUDIT CONTROLLER
 // ==============================================================================
+
 async function loadSpmmsReconciliationData(isSilent = false, forceRefresh = false) {
   try {
-    // 🎯 isSilent မဟုတ်မှသာ toggleLoading ပြုလုပ်မည်
     if (!isSilent && typeof toggleLoading === 'function') toggleLoading(true);
 
     const res = await callApi('getSpmmsReconciliation', { forceRefresh: forceRefresh }, 'GET');
     if (res && res.success) {
       const data = res.data;
-      gLoadedTabs.reconcile = true; // 🎯 Loaded အဖြစ် သတ်မှတ်သည်
+      gLoadedTabs.reconcile = true;
 
       document.getElementById('rec-total-virtual').textContent = `${Number(data.totalVirtual).toLocaleString('en-US', { minimumFractionDigits: 2 })} MMK`;
       document.getElementById('rec-total-physical').textContent = `${Number(data.totalPhysicalCash).toLocaleString('en-US', { minimumFractionDigits: 2 })} MMK`;
@@ -1763,8 +2010,9 @@ async function loadSpmmsReconciliationData(isSilent = false, forceRefresh = fals
 }
 
 // ==============================================================================
-// 💡 7. STATEMENT TIMELINE MODAL (SERVER-SIDE PAGINATION)[cite: 12]
+// 💡 7. STATEMENT TIMELINE MODAL (SERVER-SIDE PAGINATION)
 // ==============================================================================
+
 async function openStudentStatementModal(studentId) {
   if (!studentId) return;
   gStmtStudentId = studentId;
@@ -1790,7 +2038,6 @@ async function loadStudentStatementData() {
   try {
     if (typeof toggleLoading === 'function') toggleLoading(true);
 
-    // 🎯 studentId အား integer အဖြစ် သီးသန့် ပေးပို့ပြီး searchVal ကို empty string သတ်မှတ်သည်
     const res = await callApi('getStudentMoneyData', {
       studentId: parseInt(gStmtStudentId, 10),
       searchVal: '',
@@ -1829,13 +2076,9 @@ async function loadStudentStatementData() {
       const withEl = document.getElementById('stm-stmt-total-withdraw');
       const balEl = document.getElementById('stm-stmt-current-balance');
 
-      const periodIncome = Number(stats.totalIncome || 0);
-      const periodExpense = Number(stats.totalExpense || 0);
-      const allTimeBal = Number(stats.balance || 0);
-
-      if (depEl) depEl.textContent = `${periodIncome.toLocaleString('en-US')} MMK`;
-      if (withEl) withEl.textContent = `${periodExpense.toLocaleString('en-US')} MMK`;
-      if (balEl) balEl.textContent = `${allTimeBal.toLocaleString('en-US')} MMK`;
+      if (depEl) depEl.textContent = `${Number(stats.totalIncome || 0).toLocaleString('en-US')} MMK`;
+      if (withEl) withEl.textContent = `${Number(stats.totalExpense || 0).toLocaleString('en-US')} MMK`;
+      if (balEl) balEl.textContent = `${Number(stats.balance || 0).toLocaleString('en-US')} MMK`;
 
       const tbody = document.getElementById('stm-stmt-table-body');
       if (tbody) {
@@ -1850,26 +2093,26 @@ async function loadStudentStatementData() {
             </tr>
           `;
         } else {
-          const safeEsc = window.escapeHtml || (s => s ? String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])) : '');
-
+          let rowsHtml = '';
           records.forEach((r, idx) => {
             const displayNo = gStmtTotalRows - ((gStmtPage - 1) * gStmtLimit + idx);
             const balStr = Number(r.balances || 0).toLocaleString('en-US', { minimumFractionDigits: 2 });
             const deb = Number(r.debit || 0);
             const cred = Number(r.credit || 0);
 
-            tbody.innerHTML += `
+            rowsHtml += `
               <tr class="hover:bg-slate-800/30 text-xs border-b border-slate-800/30 transition-colors">
                 <td class="text-center font-mono py-2.5 px-3 font-bold text-slate-400">${displayNo}</td>
-                <td class="font-mono py-2.5 px-3 text-slate-300">${safeEsc(r.date)}</td>
-                <td class="py-2.5 px-3 font-semibold text-slate-300">${safeEsc(r.method || 'Cash')}</td>
+                <td class="font-mono py-2.5 px-3 text-slate-300">${esc(r.date)}</td>
+                <td class="py-2.5 px-3 font-semibold text-slate-300">${esc(r.method || 'Cash')}</td>
                 <td class="text-right font-mono font-bold text-emerald-400 py-2.5 px-3">${deb > 0 ? deb.toLocaleString('en-US') : '-'}</td>
                 <td class="text-right font-mono font-bold text-rose-400 py-2.5 px-3">${cred > 0 ? cred.toLocaleString('en-US') : '-'}</td>
                 <td class="text-right font-mono font-bold text-indigo-400 py-2.5 px-3">${balStr}</td>
-                <td class="py-2.5 px-3 text-slate-400 truncate max-w-xs" title="${safeEsc(r.remark)}">${safeEsc(r.remark || '-')}</td>
+                <td class="py-2.5 px-3 text-slate-400 truncate max-w-xs" title="${esc(r.remark)}">${esc(r.remark || '-')}</td>
               </tr>
             `;
           });
+          tbody.innerHTML = rowsHtml;
         }
       }
 
@@ -1897,19 +2140,22 @@ function updateStmtPaginationControls() {
   if (nextBtn) nextBtn.disabled = (end >= gStmtTotalRows);
 }
 
-function changeStmtPage(delta) { gStmtPage += delta; loadStudentStatementData(); }
+function changeStmtPage(delta) { gStmtPage = Math.max(1, gStmtPage + delta); loadStudentStatementData(); }
 function onStmtDateFilterChange() { gStmtPage = 1; loadStudentStatementData(); }
 function clearStmtDateFilter() {
-  document.getElementById('stm-stmt-date-from').value = '';
-  document.getElementById('stm-stmt-date-to').value = '';
+  const f = document.getElementById('stm-stmt-date-from');
+  const t = document.getElementById('stm-stmt-date-to');
+  if (f) f.value = '';
+  if (t) t.value = '';
   gStmtPage = 1;
   loadStudentStatementData();
 }
 function closeStudentStatementModal() { document.getElementById('stm-statement-modal')?.classList.add('hidden'); }
 
 // ==============================================================================
-// 💡 8. PRINT VOUCHER ENGINE (A4 DUAL COPIES WITH CUT LINE)[cite: 12]
+// 💡 8. PRINT VOUCHER ENGINE (A4 DUAL COPIES WITH CUT LINE)
 // ==============================================================================
+
 function printRowTransferVoucher(uniqueId, source) {
   let row = null;
   let isFromFinance = false;
@@ -1925,17 +2171,17 @@ function printRowTransferVoucher(uniqueId, source) {
   if (!row) return showToast("ERROR", "ပြေစာထုတ်ရန် အချက်အလက် မတွေ့ပါ။");
 
   const amount = (row.credit > 0 ? row.credit : row.debit) || 0;
-  const vrNo = row.vrNo || 'TRF-' + String(row.date || '').replace(/-/g, '') + '-' + (row.no || '01');
+  const vrNo = row.vrNo || row.vr_no || ('TRF-' + String(row.date || '').replace(/-/g, '') + '-' + (row.no || '01'));
   const dateStr = row.date || getMMTDateString();
   const respPerson = row.responsibility_person || (row.remark?.includes('Cashier 2') ? 'Cashier 2' : 'Cashier 1');
   const method = row.method || 'Cash';
   const remark = row.remark || row.description || 'Internal Cash Transfer';
-  const fyStr = row.fy || window.getCurrentAcademicYear();
+  const fyStr = row.fy || (typeof window.getCurrentAcademicYear === 'function' ? window.getCurrentAcademicYear() : '2026-2027');
 
-  let topCopyTitle = isFromFinance ? "FINANCE COPY (ဗဟိုဘဏ္ဍာသိမ်းဆည်းရန်ပြေစာ)" : "FINANCE COPY (ဗဟိုဘဏ္ဍာလက်ခံပြေစာ)";
-  let btmCopyTitle = isFromFinance ? "CASHIER COPY (ငွေကိုင်လက်ခံပြေစာ)" : "CASHIER COPY (ငွေကိုင်သိမ်းဆည်းရန်ပြေစာ)";
-  let senderRole = isFromFinance ? "Finance Vault (ဗဟိုဘဏ္ဍာ)" : `${respPerson} (မုန့်ဖိုးငွေကိုင်)`;
-  let receiverRole = isFromFinance ? `${respPerson} (မုန့်ဖိုးငွေကိုင်)` : "Finance Vault (ဗဟိုဘဏ္ဍာ)";
+  const topCopyTitle = isFromFinance ? "FINANCE COPY (ဗဟိုဘဏ္ဍာသိမ်းဆည်းရန်ပြေစာ)" : "FINANCE COPY (ဗဟိုဘဏ္ဍာလက်ခံပြေစာ)";
+  const btmCopyTitle = isFromFinance ? "CASHIER COPY (ငွေကိုင်လက်ခံပြေစာ)" : "CASHIER COPY (ငွေကိုင်သိမ်းဆည်းရန်ပြေစာ)";
+  const senderRole = isFromFinance ? "Finance Vault (ဗဟိုဘဏ္ဍာ)" : `${respPerson} (မုန့်ဖိုးငွေကိုင်)`;
+  const receiverRole = isFromFinance ? `${respPerson} (မုန့်ဖိုးငွေကိုင်)` : "Finance Vault (ဗဟိုဘဏ္ဍာ)";
 
   const renderSingleSlip = (copyTitle) => `
     <div style="border: 1.5px solid #1e293b; border-radius: 6px; padding: 18px 24px; background: #fff; color: #0f172a; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; box-sizing: border-box;">
@@ -2028,6 +2274,7 @@ function printRowTransferVoucher(uniqueId, source) {
 // ==============================================================================
 // 💡 9. HIGH-CONTRAST TOAST NOTIFICATION (SCREEN CENTER)
 // ==============================================================================
+
 window.showToast = function (type, message) {
   const oldToast = document.getElementById('global-center-toast-wrapper');
   if (oldToast) oldToast.remove();
@@ -2084,7 +2331,7 @@ window.dismissCenterToast = function () {
   setTimeout(() => wrapper.remove(), 250);
 };
 
-// 🎯 Backward-Compatible Helper: Modal အစား Tab 3 (Settlement) သို့ အလိုအလျောက် ပြောင်းပေးခြင်း
+// 🎯 Backward-Compatible Settlement Modal Redirect
 function openAdminSettlementModal(dateInput) {
   switchStudentMoneySubTab('settlement');
   if (dateInput && typeof selectAdminSettlementDate === 'function') {
@@ -2097,17 +2344,39 @@ function closeAdminSettlementModal() {
   switchStudentMoneySubTab('settlement');
 }
 
-/**
- * 💡 EDIT ENTRY: Student Money
- */
+// ==============================================================================
+// 💡 10. EDIT ENTRY CONTROLLERS (STUDENT MONEY & PM CASHIER)
+// ==============================================================================
+
 function editStudentMoneyEntry(uniqueId) {
+  if (gIsDepositorsView) return;
   const row = gStudentMoneyHistoryData.find(r => r.uniqueId === uniqueId);
   if (!row) return showToast("ERROR", "မူရင်း အချက်အလက် ရှာမတွေ့ပါ။");
 
-  openAddModalStudentMoney(); // Modal ဖွင့်သည်
+  openAddModalStudentMoney();
+
+  // Save original context for edit-safe overdraft & cashier reload logic
+  gEditingStmOriginalCredit = Number(row.credit || 0);
+  gEditingStmOriginalStudentId = Number(row.studentId || 0);
+  gEditingStmWasTransfer = !row.studentId || row.fyid === 'TRANSFER';
+
+  const titleEl = document.getElementById('stm-form-title');
+  if (titleEl) titleEl.textContent = "Edit Student Money / Transfer";
 
   document.getElementById('stm-uniqueId').value = row.uniqueId || '';
   document.getElementById('stm-date').value = row.date || getMMTDateString();
+
+  const fySelect = document.getElementById('stm-fy');
+  if (fySelect && row.fy) {
+    const cleanRowFy = String(row.fy).replace(/^FY\s*/i, '');
+    if (!Array.from(fySelect.options).some(opt => opt.value === cleanRowFy)) {
+      const opt = document.createElement('option');
+      opt.value = cleanRowFy;
+      opt.textContent = cleanRowFy;
+      fySelect.appendChild(opt);
+    }
+    fySelect.value = cleanRowFy;
+  }
 
   if (row.studentId) {
     document.getElementById('stm-entry-type').value = (row.credit > 0) ? 'Withdraw' : 'Deposit';
@@ -2115,6 +2384,11 @@ function editStudentMoneyEntry(uniqueId) {
     onStudentIdOrFYChangeMoney();
   } else {
     document.getElementById('stm-entry-type').value = 'Transfer to PM Cashier';
+    const respSelect = document.getElementById('stm-responsibility-person');
+    if (respSelect) {
+      const hint = `${row.fyidName || ''} ${row.remark || ''}`;
+      respSelect.value = hint.includes('Cashier 2') ? 'Cashier 2' : 'Cashier 1';
+    }
   }
 
   onStudentMoneyEntryTypeChange();
@@ -2124,22 +2398,25 @@ function editStudentMoneyEntry(uniqueId) {
   document.getElementById('stm-remark').value = row.remark || '';
 }
 
-/**
- * 💡 EDIT ENTRY: PM Cashier
- */
 function editPmCashierBookEntry(uniqueId) {
   const row = gPmCashierBookData.find(r => r.uniqueId === uniqueId);
   if (!row) return showToast("ERROR", "မူရင်း အချက်အလက် ရှာမတွေ့ပါ။");
 
-  openAddModalPmCashierBook(); // Modal ဖွင့်သည်
+  openAddModalPmCashierBook();
+  gEditingPmOriginalCredit = Number(row.credit || 0);
 
   document.getElementById('pm-cashier-uniqueId').value = row.uniqueId || '';
   document.getElementById('pm-cashier-date').value = row.date || getMMTDateString();
   document.getElementById('pm-cashier-category').value = row.category || 'PM Withdraw';
   onPmCashierCategoryChange();
 
+  const respSelect = document.getElementById('pm-cashier-responsibility-person');
+  if (respSelect && row.responsibility_person) {
+    respSelect.value = row.responsibility_person;
+  }
+
   if (row.category === 'PM Withdraw') {
-    const match = String(row.description || '').match(/ID\s*[-:\s]*\d{2}-\d{2}\s*(\d+)/i);
+    const match = String(row.description || '').match(/(?:STU-|ID\s*[-:\s]*)0*(\d+)/i);
     if (match) {
       document.getElementById('pm-student-id-search').value = parseInt(match[1], 10);
       onPmStudentLookup();
@@ -2151,14 +2428,12 @@ function editPmCashierBookEntry(uniqueId) {
   document.getElementById('pm-cashier-description').value = row.description || '';
 }
 
-window.editStudentMoneyEntry = editStudentMoneyEntry;
-window.editPmCashierBookEntry = editPmCashierBookEntry;
-
 // ==============================================================================
 // 💡 GLOBAL EXPORTS (CLEAN & NON-DUPLICATE)
 // ==============================================================================
 window.switchStudentMoneySubTab = switchStudentMoneySubTab;
 window.loadStudentMoneyData = loadStudentMoneyData;
+window.toggleDepositorsViewStudentMoney = toggleDepositorsViewStudentMoney;
 window.onSearchInputStudentMoney = onSearchInputStudentMoney;
 window.clearDateFilterStudentMoney = clearDateFilterStudentMoney;
 window.changePageStudentMoney = changePageStudentMoney;
@@ -2167,6 +2442,7 @@ window.closeStudentMoneyModal = closeStudentMoneyModal;
 window.onStudentMoneyEntryTypeChange = onStudentMoneyEntryTypeChange;
 window.onStudentIdOrFYChangeMoney = onStudentIdOrFYChangeMoney;
 window.saveStudentMoneyForm = saveStudentMoneyForm;
+window.editStudentMoneyEntry = editStudentMoneyEntry;
 window.deleteStudentMoneyEntry = deleteStudentMoneyEntry;
 window.exportToCSVStudentMoney = exportToCSVStudentMoney;
 
@@ -2188,6 +2464,7 @@ window.closePmCashierBookModal = closePmCashierBookModal;
 window.onPmCashierCategoryChange = onPmCashierCategoryChange;
 window.onPmStudentLookup = onPmStudentLookup;
 window.savePmCashierBookForm = savePmCashierBookForm;
+window.editPmCashierBookEntry = editPmCashierBookEntry;
 window.deletePmCashierBookEntry = deletePmCashierBookEntry;
 window.exportToCSVPmCashierBook = exportToCSVPmCashierBook;
 
@@ -2214,7 +2491,6 @@ window.onSearchInputSettlement = onSearchInputSettlement;
 window.clearDateFilterSettlement = clearDateFilterSettlement;
 window.changePageSettlement = changePageSettlement;
 window.exportToCSVSettlements = exportToCSVSettlements;
-window.getMMTDateString = getMMTDateString;
 
 window.openSettlementActionModal = openSettlementActionModal;
 window.closeSettlementActionModal = closeSettlementActionModal;

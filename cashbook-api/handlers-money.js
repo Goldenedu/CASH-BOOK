@@ -1,16 +1,14 @@
 /**
  * ==============================================================================
- * GOLDEN ERP SYSTEM - SPMMS HANDLERS (CLOUDFLARE D1 ENTERPRISE V9.6 FULL)
+ * GOLDEN ERP SYSTEM - SPMMS HANDLERS (CLOUDFLARE D1 QUOTA-SHIELD V10.2 FULL)
  * File: handlers-money.js (Location: cashbook-api/handlers-money.js)
- * 
+ *
  * 💡 Features:
- *   1. ⚡ ULTRA QUOTA-SHIELD: Zero Full-Table-Scans (Index-Only Equality Lookups)
- *   2. ⚖️ ACCOUNTING ACCURACY: Strict Balance Sheet Liability vs Filtered Period Separation
- *   3. 🎯 WALLET BALANCE FILTER: Instant filtering for students with remaining wallet balance (> 0)
- *   4. 📅 CASHIER DAILY OPERATIONAL METRICS: Real-time MMT Today's In & Out aggregates
- *   5. 🛡️ ZERO-OVERDRAFT GUARDS: Real-time concurrency validation
- *   6. 🔒 SECURITY & NUMERICAL INTEGRITY: Strict NaN defense & 2-decimal floating safe
- *   7. 🔄 ATOMIC CASCADE: Non-blocking deterministic cleanup across all 3 ledgers + Settlement Sync
+ *   1. ⚡ 1-ROW WALLET LOOKUP: `getStudentWalletBalance` via `student_wallet_balances`
+ *   2. 📊 2-ROW META STATS: `ledger_meta_stats` for Student Money, Vault Cash & PM Cashiers
+ *   3. 👥 INDEXED ACTIVE DEPOSITORS: Instant FY, ID, Name, Grade, Debit, Credit, Balance view
+ *   4. 📄 TRUE SERVER-SIDE PAGINATION: Both Student Money & PM Cashier Books (with CSV Export)
+ *   5. 🛡️ ATOMIC EDIT & DELETE: Validates overdraft BEFORE mutation; recalculates `no` & `balances`
  * ==============================================================================
  */
 
@@ -28,24 +26,240 @@ function computeAcademicFy(dateStr) {
   return `${year}-${year + 1}`;
 }
 
-// 🛡️ Fail-safe Number Sanitizer (အနုတ်လက္ခဏာနှင့် NaN အား လုံးဝ အဝင်မခံပါ)
 function safeAmount(val) {
   const num = Number(val);
   return (Number.isFinite(num) && num > 0) ? Math.round(num * 100) / 100 : 0;
 }
 
 // ==============================================================================
-// 💡 1. STUDENT MONEY (MAIN FINANCE & VIRTUAL WALLETS)
+// 🚀 INTERNAL SUMMARY-TABLE HELPERS (O(1) Reads with Automatic Fallback)
+// ==============================================================================
+
+async function readLedgerMetaRow(db, tableName, fy) {
+  try {
+    const row = await db.prepare(
+      `SELECT total_rows, total_debit, total_credit FROM ledger_meta_stats WHERE table_name = ? AND fy = ?`
+    ).bind(tableName, fy).first();
+    if (row) {
+      return {
+        found: true,
+        totalRows: parseInt(row.total_rows || 0, 10),
+        totalDebit: parseFloat(row.total_debit || 0),
+        totalCredit: parseFloat(row.total_credit || 0)
+      };
+    }
+    const existsCheck = await db.prepare(`SELECT 1 as ok FROM ledger_meta_stats LIMIT 1`).first();
+    if (existsCheck) {
+      return { found: true, totalRows: 0, totalDebit: 0, totalCredit: 0 };
+    }
+  } catch (e) { }
+  return { found: false };
+}
+
+async function readStudentWalletRow(db, cleanFy, studentId) {
+  try {
+    const row = await db.prepare(`
+      SELECT fy, student_id, fyid, fyid_name, class, total_deposit, total_withdraw, net_balance, tx_count
+      FROM student_wallet_balances
+      WHERE fy = ? AND student_id = ?
+    `).bind(cleanFy, studentId).first();
+    if (row) {
+      return {
+        found: true,
+        fy: row.fy,
+        studentId: parseInt(row.student_id, 10),
+        fyid: sanitizeFyidStr(row.fyid || ''),
+        fyidName: row.fyid_name || '',
+        class: row.class || '',
+        totalDeposit: parseFloat(row.total_deposit || 0),
+        totalWithdraw: parseFloat(row.total_withdraw || 0),
+        netBalance: parseFloat(row.net_balance || 0),
+        txCount: parseInt(row.tx_count || 0, 10)
+      };
+    }
+    const tableExists = await db.prepare(`SELECT 1 as ok FROM student_wallet_balances LIMIT 1`).first();
+    if (tableExists) {
+      return {
+        found: true, fy: cleanFy, studentId, fyid: '', fyidName: '', class: '',
+        totalDeposit: 0, totalWithdraw: 0, netBalance: 0, txCount: 0
+      };
+    }
+  } catch (e) { }
+  return { found: false };
+}
+
+async function readPmCashierMetaBundle(db, pmFy) {
+  try {
+    const res = await db.prepare(`
+      SELECT table_name, total_rows, total_debit, total_credit
+      FROM ledger_meta_stats
+      WHERE fy = ? AND table_name IN ('pm_cashier_book', 'pm_cashier_book:Cashier 1', 'pm_cashier_book:Cashier 2')
+    `).bind(pmFy).all();
+    const rows = res?.results || [];
+    if (rows.length > 0) {
+      const map = new Map(rows.map(r => [r.table_name, r]));
+      const pick = (key) => {
+        const r = map.get(key);
+        const totalIn = parseFloat(r?.total_debit || 0);
+        const totalOut = parseFloat(r?.total_credit || 0);
+        return {
+          totalRows: parseInt(r?.total_rows || 0, 10),
+          totalIn,
+          totalOut,
+          balance: Math.round((totalIn - totalOut) * 100) / 100
+        };
+      };
+      return {
+        found: true,
+        all: pick('pm_cashier_book'),
+        cashier1: pick('pm_cashier_book:Cashier 1'),
+        cashier2: pick('pm_cashier_book:Cashier 2')
+      };
+    }
+    const tableExists = await db.prepare(`SELECT 1 as ok FROM ledger_meta_stats WHERE table_name LIKE 'pm_cashier_book%' LIMIT 1`).first();
+    if (tableExists) {
+      const zero = { totalRows: 0, totalIn: 0, totalOut: 0, balance: 0 };
+      return { found: true, all: { ...zero }, cashier1: { ...zero }, cashier2: { ...zero } };
+    }
+  } catch (e) { }
+  return { found: false };
+}
+
+async function getSchoolAndPmBalancesFast(db, cleanFy) {
+  const pmFy = `FY ${cleanFy}`;
+  try {
+    const res = await db.prepare(`
+      SELECT table_name, total_rows, total_debit, total_credit
+      FROM ledger_meta_stats
+      WHERE (table_name = 'student_money' AND fy = ?)
+         OR (table_name = 'pm_cashier_book' AND fy = ?)
+    `).bind(cleanFy, pmFy).all();
+
+    const rows = res?.results || [];
+    if (rows.length > 0) {
+      const sm = rows.find(r => r.table_name === 'student_money');
+      const pm = rows.find(r => r.table_name === 'pm_cashier_book');
+      const schoolDeposit = parseFloat(sm?.total_debit || 0);
+      const schoolWithdraw = parseFloat(sm?.total_credit || 0);
+      const schoolTrustBal = Math.round((schoolDeposit - schoolWithdraw) * 100) / 100;
+      const pmCashierCash = Math.round((parseFloat(pm?.total_debit || 0) - parseFloat(pm?.total_credit || 0)) * 100) / 100;
+      return {
+        found: true,
+        totalRows: parseInt(sm?.total_rows || 0, 10),
+        schoolDeposit,
+        schoolWithdraw,
+        schoolTrustBal,
+        pmCashierCash
+      };
+    }
+  } catch (e) { }
+
+  // Fail-Safe Fallback
+  const [stuRes, pmRes] = await db.batch([
+    db.prepare(`
+      SELECT COUNT(id) as cnt,
+             COALESCE(SUM(CASE WHEN student_id > 0 THEN debit ELSE 0 END), 0) as d,
+             COALESCE(SUM(CASE WHEN student_id > 0 THEN credit ELSE 0 END), 0) as c
+      FROM student_money WHERE fy = ?
+    `).bind(cleanFy),
+    db.prepare(`SELECT COALESCE(SUM(debit - credit), 0) as bal FROM pm_cashier_book WHERE fy = ?`).bind(pmFy)
+  ]);
+
+  const sRow = stuRes?.results?.[0] || {};
+  const schoolDeposit = parseFloat(sRow.d || 0);
+  const schoolWithdraw = parseFloat(sRow.c || 0);
+  const schoolTrustBal = Math.round((schoolDeposit - schoolWithdraw) * 100) / 100;
+  const pmCashierCash = parseFloat(pmRes?.results?.[0]?.bal || 0);
+  return {
+    found: false,
+    totalRows: parseInt(sRow.cnt || 0, 10),
+    schoolDeposit,
+    schoolWithdraw,
+    schoolTrustBal,
+    pmCashierCash
+  };
+}
+
+// ==============================================================================
+// 💡 0. NEW LIGHTWEIGHT ENDPOINT: 1-ROW STUDENT WALLET BALANCE LOOKUP
+// ==============================================================================
+
+export async function getStudentWalletBalance(db, body) {
+  try {
+    const cleanFy = normalizeFyStr(body.fy || getCurrentAcademicYear()).replace(/^FY\s*/i, '');
+    const studentId = parseInt(body.studentId || body.id, 10) || 0;
+
+    if (studentId <= 0) {
+      return { success: false, message: "ကျောင်းသား ID မမှန်ကန်ပါ။" };
+    }
+
+    const wallet = await readStudentWalletRow(db, cleanFy, studentId);
+    if (wallet.found) {
+      return {
+        success: true,
+        data: {
+          fy: wallet.fy,
+          studentId: wallet.studentId,
+          fyid: wallet.fyid,
+          fyidName: wallet.fyidName,
+          class: wallet.class,
+          totalDeposit: wallet.totalDeposit,
+          totalWithdraw: wallet.totalWithdraw,
+          netBalance: wallet.netBalance,
+          balance: wallet.netBalance,
+          txCount: wallet.txCount
+        }
+      };
+    }
+
+    // Fail-Safe Fallback (Uses idx_sm_fy_student)
+    const row = await db.prepare(`
+      SELECT
+        MAX(fyid) as fyid,
+        MAX(fyid_name) as fyid_name,
+        MAX(class) as class,
+        ROUND(COALESCE(SUM(debit), 0), 2) as total_deposit,
+        ROUND(COALESCE(SUM(credit), 0), 2) as total_withdraw,
+        ROUND(COALESCE(SUM(debit - credit), 0), 2) as net_balance,
+        COUNT(id) as tx_count
+      FROM student_money
+      WHERE fy = ? AND student_id = ?
+    `).bind(cleanFy, studentId).first();
+
+    const netBalance = parseFloat(row?.net_balance || 0);
+    return {
+      success: true,
+      data: {
+        fy: cleanFy,
+        studentId,
+        fyid: sanitizeFyidStr(row?.fyid || ''),
+        fyidName: row?.fyid_name || '',
+        class: row?.class || '',
+        totalDeposit: parseFloat(row?.total_deposit || 0),
+        totalWithdraw: parseFloat(row?.total_withdraw || 0),
+        netBalance,
+        balance: netBalance,
+        txCount: parseInt(row?.tx_count || 0, 10)
+      }
+    };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+}
+
+// ==============================================================================
+// 💡 1. STUDENT MONEY (MAIN FINANCE, ACTIVE DEPOSITORS & VIRTUAL WALLETS)
 // ==============================================================================
 
 export async function getStudentMoneyData(db, body) {
   try {
     const fy = normalizeFyStr(body.fy || getCurrentAcademicYear()).replace(/^FY\s*/i, '');
+    const pmFy = `FY ${fy}`;
     const searchVal = String(body.searchVal || "").trim();
     const studentIdFilter = parseInt(body.studentId, 10) || 0;
     const balanceFilter = String(body.balanceFilter || "").trim(); // 'has_balance' | 'zero_balance'
+    const viewMode = String(body.viewMode || "").trim().toLowerCase(); // 'depositors' | ''
 
-    // 🎯 CSV Export ဖြစ်ပါက ၁ ကြိမ်လျှင် 5000 အထိ ခွင့်ပြုပြီး UI ပုံမှန်ကြည့်ချိန်တွင် 100 ဖြင့် ထိန်းချုပ်မည်
     const isExport = body.isExport === true || body.isExport === 'true';
     const page = Math.max(1, parseInt(body.page || 1, 10));
     const maxLimit = isExport ? 5000 : 100;
@@ -55,17 +269,222 @@ export async function getStudentMoneyData(db, body) {
     const dateFrom = String(body.dateFrom || body.fromDate || "").trim();
     const dateTo = String(body.dateTo || body.toDate || "").trim();
 
-    // 1. Base Filters (FY + Student ID + Search + Balance Filter)
-    let baseWhereClauses = [`fy IN (?, ?)`];
-    let baseParams = [fy, `FY ${fy}`];
+    // =========================================================================
+    // 👥 ACTIVE DEPOSITORS VIEW MODE (Powered by `student_wallet_balances` Index)
+    // =========================================================================
+    if (viewMode === 'depositors') {
+      let swbWhere = [`fy = ?`, `net_balance > 0`];
+      let swbParams = [fy];
 
-    // 🎯 FIX 1: ကျောင်းသားတစ်ဦးချင်း စစ်ဆေးရာတွင် Primary Key (id) နှင့် မရောထွေးစေဘဲ student_id သီးသန့်သာ စစ်သည်
+      if (searchVal) {
+        const numMatch = searchVal.match(/^\s*(?:ID\s*[-:\s]*)?(\d+)\s*$/i);
+        if (numMatch) {
+          const sid = parseInt(numMatch[1], 10);
+          const pad4 = String(sid).padStart(4, '0');
+          swbWhere.push(`(student_id = ? OR fyid LIKE ? OR fyid_name LIKE ?)`);
+          swbParams.push(sid, `%${pad4}%`, `%${pad4}%`);
+        } else {
+          const p = `%${searchVal}%`;
+          swbWhere.push(`(fyid_name LIKE ? OR fyid LIKE ? OR class LIKE ?)`);
+          swbParams.push(p, p, p);
+        }
+      }
+
+      const swbWhereSql = `WHERE ${swbWhere.join(' AND ')}`;
+
+      try {
+        const [aggRes, listRes, pmMeta] = await Promise.all([
+          db.prepare(`
+            SELECT
+              COUNT(*) as active_depositors,
+              ROUND(COALESCE(SUM(total_deposit), 0), 2) as sum_debit,
+              ROUND(COALESCE(SUM(total_withdraw), 0), 2) as sum_credit,
+              ROUND(COALESCE(SUM(net_balance), 0), 2) as sum_balance
+            FROM student_wallet_balances
+            ${swbWhereSql}
+          `).bind(...swbParams).first(),
+          db.prepare(`
+            SELECT fy, student_id as studentId, fyid, fyid_name as fyidName, class,
+                   total_deposit as debit, total_withdraw as credit, net_balance as balance
+            FROM student_wallet_balances
+            ${swbWhereSql}
+            ORDER BY net_balance DESC, student_id ASC
+            LIMIT ? OFFSET ?
+          `).bind(...swbParams, limit, offset).all(),
+          readLedgerMetaRow(db, 'pm_cashier_book', pmFy)
+        ]);
+
+        const totalDepositors = parseInt(aggRes?.active_depositors || 0, 10);
+        const sumDebit = parseFloat(aggRes?.sum_debit || 0);
+        const sumCredit = parseFloat(aggRes?.sum_credit || 0);
+        const sumBalance = parseFloat(aggRes?.sum_balance || 0);
+        const pmCashierCash = pmMeta.found ? (pmMeta.totalDebit - pmMeta.totalCredit) : 0;
+
+        const formattedDepositors = (listRes?.results || []).map((r, idx) => {
+          const cleanFyid = sanitizeFyidStr(r.fyid || '');
+          const rawName = String(r.fyidName || '').trim();
+          const cleanName = rawName.replace(/^(\[[^\]]+\]\s*)+/, '').trim() || rawName || `Student #${r.studentId}`;
+          return {
+            no: offset + idx + 1,
+            fy: String(r.fy || fy).replace(/^FY\s*/i, ''),
+            studentId: parseInt(r.studentId, 10),
+            fyid: cleanFyid,
+            name: cleanName,
+            fyidName: rawName,
+            grade: r.class || '-',
+            class: r.class || '-',
+            debit: parseFloat(r.debit || 0),
+            credit: parseFloat(r.credit || 0),
+            balance: parseFloat(r.balance || 0),
+            balances: parseFloat(r.balance || 0)
+          };
+        });
+
+        return {
+          success: true,
+          viewMode: 'depositors',
+          data: formattedDepositors,
+          totalRows: totalDepositors,
+          page,
+          limit,
+          stats: {
+            totalIncome: sumDebit,
+            totalExpense: sumCredit,
+            balance: sumBalance,
+            activeDepositors: totalDepositors,
+            pmCashierCash,
+            financeVaultCash: sumBalance - pmCashierCash,
+            filteredBalance: sumBalance
+          }
+        };
+      } catch (swbErr) {
+        // Fallback to student_money GROUP BY if student_wallet_balances hasn't been created yet
+        let fbWhere = [`fy = ?`, `student_id > 0`];
+        let fbParams = [fy];
+        if (searchVal) {
+          const p = `%${searchVal}%`;
+          fbWhere.push(`(fyid_name LIKE ? OR fyid LIKE ? OR class LIKE ? OR CAST(student_id AS TEXT) LIKE ?)`);
+          fbParams.push(p, p, p, p);
+        }
+        const fbWhereSql = `WHERE ${fbWhere.join(' AND ')}`;
+        const [aggRes, listRes] = await db.batch([
+          db.prepare(`
+            SELECT COUNT(*) as active_depositors, ROUND(COALESCE(SUM(d),0),2) as sum_debit,
+                   ROUND(COALESCE(SUM(c),0),2) as sum_credit, ROUND(COALESCE(SUM(b),0),2) as sum_balance
+            FROM (
+              SELECT student_id, SUM(debit) as d, SUM(credit) as c, ROUND(SUM(debit - credit), 2) as b
+              FROM student_money ${fbWhereSql} GROUP BY student_id HAVING ROUND(SUM(debit - credit), 2) > 0
+            )
+          `).bind(...fbParams),
+          db.prepare(`
+            SELECT MAX(fy) as fy, student_id as studentId, MAX(fyid) as fyid, MAX(fyid_name) as fyidName, MAX(class) as class,
+                   ROUND(COALESCE(SUM(debit), 0), 2) as debit, ROUND(COALESCE(SUM(credit), 0), 2) as credit,
+                   ROUND(COALESCE(SUM(debit - credit), 0), 2) as balance
+            FROM student_money ${fbWhereSql}
+            GROUP BY student_id HAVING ROUND(SUM(debit - credit), 2) > 0
+            ORDER BY balance DESC, student_id ASC LIMIT ? OFFSET ?
+          `).bind(...fbParams, limit, offset)
+        ]);
+        const agg = aggRes?.results?.[0] || {};
+        const totalDepositors = parseInt(agg.active_depositors || 0, 10);
+        const formatted = (listRes?.results || []).map((r, idx) => {
+          const cleanFyid = sanitizeFyidStr(r.fyid || '');
+          const rawName = String(r.fyidName || '').trim();
+          return {
+            no: offset + idx + 1,
+            fy: String(r.fy || fy).replace(/^FY\s*/i, ''),
+            studentId: parseInt(r.studentId, 10),
+            fyid: cleanFyid,
+            name: rawName.replace(/^(\[[^\]]+\]\s*)+/, '').trim() || rawName || `Student #${r.studentId}`,
+            fyidName: rawName,
+            grade: r.class || '-',
+            class: r.class || '-',
+            debit: parseFloat(r.debit || 0),
+            credit: parseFloat(r.credit || 0),
+            balance: parseFloat(r.balance || 0),
+            balances: parseFloat(r.balance || 0)
+          };
+        });
+        return {
+          success: true,
+          viewMode: 'depositors',
+          data: formatted,
+          totalRows: totalDepositors,
+          page,
+          limit,
+          stats: {
+            totalIncome: parseFloat(agg.sum_debit || 0),
+            totalExpense: parseFloat(agg.sum_credit || 0),
+            balance: parseFloat(agg.sum_balance || 0),
+            activeDepositors: totalDepositors,
+            pmCashierCash: 0,
+            financeVaultCash: parseFloat(agg.sum_balance || 0),
+            filteredBalance: parseFloat(agg.sum_balance || 0)
+          }
+        };
+      }
+    }
+
+    // =========================================================================
+    // 🚀 ULTRA-FAST PATH: UNFILTERED MAIN PAGE LOAD & PAGINATION (~23 rows read!)
+    // =========================================================================
+    const hasSearchOrBalFilter = Boolean(searchVal || balanceFilter);
+    const hasDateFilter = Boolean(dateFrom || dateTo);
+
+    if (!isExport && studentIdFilter === 0 && !hasSearchOrBalFilter && !hasDateFilter) {
+      const [metaBundle, rowsRes, activeDepRes] = await Promise.all([
+        getSchoolAndPmBalancesFast(db, fy),
+        db.prepare(`
+          SELECT id, no, date, fy, student_id, fyid, fyid_name, class, method, debit, credit, balances, remark, uniqueid
+          FROM student_money
+          WHERE fy = ?
+          ORDER BY no DESC, id DESC
+          LIMIT ? OFFSET ?
+        `).bind(fy, limit, offset).all(),
+        db.prepare(`SELECT COUNT(*) as cnt FROM student_wallet_balances WHERE fy = ? AND net_balance > 0`).bind(fy).first()
+          .catch(() => db.prepare(`
+            SELECT COUNT(*) as cnt FROM (
+              SELECT student_id FROM student_money WHERE fy = ? AND student_id > 0
+              GROUP BY student_id HAVING ROUND(SUM(debit - credit), 2) > 0
+            )
+          `).bind(fy).first())
+      ]);
+
+      const rawRows = rowsRes?.results || [];
+      const activeDepositors = parseInt(activeDepRes?.cnt || 0, 10);
+      const financeVaultCash = Math.round((metaBundle.schoolTrustBal - metaBundle.pmCashierCash) * 100) / 100;
+
+      return {
+        success: true,
+        data: rawRows.map(r => ({
+          ...r, studentId: r.student_id, fyidName: r.fyid_name, uniqueId: r.uniqueid
+        })),
+        totalRows: metaBundle.totalRows,
+        page,
+        limit,
+        stats: {
+          totalIncome: metaBundle.schoolDeposit,
+          totalExpense: metaBundle.schoolWithdraw,
+          balance: metaBundle.schoolTrustBal,
+          activeDepositors,
+          pmCashierCash: metaBundle.pmCashierCash,
+          financeVaultCash,
+          filteredBalance: metaBundle.schoolTrustBal
+        }
+      };
+    }
+
+    // =========================================================================
+    // 📋 FILTERED / STATEMENT MODAL / CSV EXPORT PATH
+    // =========================================================================
+    let baseWhereClauses = [`fy = ?`];
+    let baseParams = [fy];
+
     if (studentIdFilter > 0) {
       baseWhereClauses.push(`student_id = ?`);
       baseParams.push(studentIdFilter);
     }
 
-    // 🎯 FIX 2: ရှာဖွေရာတွင် ဂဏန်းဖြစ်ပါက တိတိကျကျ 4-Digit (ID#### ဥပမာ - 0076) ဖြင့်သာ စစ်ဆေးသည်
     if (searchVal) {
       const numMatch = searchVal.match(/^\s*(?:ID\s*[-:\s]*)?(\d+)\s*$/i);
       if (numMatch) {
@@ -74,34 +493,20 @@ export async function getStudentMoneyData(db, body) {
         baseWhereClauses.push(`(student_id = ? OR fyid LIKE ? OR fyid_name LIKE ?)`);
         baseParams.push(studentIdNum, `%${padded4Digit}%`, `%${padded4Digit}%`);
       } else {
-        baseWhereClauses.push(`(fyid_name LIKE ? OR fyid LIKE ? OR remark LIKE ?)`);
+        baseWhereClauses.push(`(fyid_name LIKE ? OR fyid LIKE ? OR class LIKE ? OR remark LIKE ?)`);
         const p = `%${searchVal}%`;
-        baseParams.push(p, p, p);
+        baseParams.push(p, p, p, p);
       }
     }
 
-    // 🎯 FEATURE: ငွေလက်ကျန်ရှိသော / မရှိသော ကျောင်းသားများအား သီးသန့် စစ်ထုတ်ခြင်း
     if (balanceFilter === 'has_balance') {
-      baseWhereClauses.push(`student_id IN (
-        SELECT student_id
-        FROM student_money
-        WHERE fy IN (?, ?) AND student_id > 0
-        GROUP BY student_id
-        HAVING ROUND(SUM(debit - credit), 2) > 0
-      )`);
-      baseParams.push(fy, `FY ${fy}`);
+      baseWhereClauses.push(`student_id IN (SELECT student_id FROM student_wallet_balances WHERE fy = ? AND net_balance > 0)`);
+      baseParams.push(fy);
     } else if (balanceFilter === 'zero_balance') {
-      baseWhereClauses.push(`student_id IN (
-        SELECT student_id
-        FROM student_money
-        WHERE fy IN (?, ?) AND student_id > 0
-        GROUP BY student_id
-        HAVING ROUND(SUM(debit - credit), 2) <= 0
-      )`);
-      baseParams.push(fy, `FY ${fy}`);
+      baseWhereClauses.push(`student_id IN (SELECT student_id FROM student_wallet_balances WHERE fy = ? AND net_balance <= 0)`);
+      baseParams.push(fy);
     }
 
-    // 2. Full Filters (Base Filters + Date Range)
     let whereClauses = [...baseWhereClauses];
     let params = [...baseParams];
 
@@ -124,17 +529,12 @@ export async function getStudentMoneyData(db, body) {
       LIMIT ? OFFSET ?
     `;
 
-    // =========================================================================
-    // 🚀 FAST PATH FOR CSV EXPORT (KPI / Vault SUM Query များကို Skip လုပ်သည်)
-    // =========================================================================
+    // 🚀 CSV EXPORT FAST PATH
     if (isExport) {
-      const exportBatch = [
-        db.prepare(dataQuery).bind(...params, limit, offset)
-      ];
+      const exportBatch = [db.prepare(dataQuery).bind(...params, limit, offset)];
       if (page === 1) {
         exportBatch.push(db.prepare(`SELECT COUNT(id) as c FROM student_money ${whereSql}`).bind(...params));
       }
-
       const exportRes = await db.batch(exportBatch);
       const rawRows = exportRes[0]?.results || [];
       const totalRows = (page === 1) ? (exportRes[1]?.results[0]?.c || 0) : 0;
@@ -151,108 +551,85 @@ export async function getStudentMoneyData(db, body) {
       };
     }
 
-    // =========================================================================
-    // 🚀 NORMAL UI & STATEMENT MODAL PATH (Single D1 Batch Round-Trip)
-    // =========================================================================
-    const hasSearchOrBalFilter = Boolean(searchVal || balanceFilter);
-    const hasDateFilter = Boolean(dateFrom || dateTo);
-
-    const batchQueries = [
-      // [0] Pagination အတွက် Filtered Count
-      db.prepare(`SELECT COUNT(id) as c FROM student_money ${whereSql}`).bind(...params),
-
-      // [1] Filtered Deposit & Withdraw (student_id > 0 ဖြစ်မှသာ ကျောင်းသားငွေသွင်း/ထုတ်အဖြစ် တွက်မည်)
-      db.prepare(`
-        SELECT
-          COALESCE(SUM(CASE WHEN student_id > 0 THEN debit ELSE 0 END), 0) as d,
-          COALESCE(SUM(CASE WHEN student_id > 0 THEN credit ELSE 0 END), 0) as c
-        FROM student_money ${whereSql}
-      `).bind(...params),
-
-      // [2] Table Data Rows
-      db.prepare(dataQuery).bind(...params, limit, offset)
-    ];
-
+    // 🎯 STATEMENT MODAL PATH (Uses 1-Row `student_wallet_balances` + `idx_sm_fy_stu_no_desc`)
     if (studentIdFilter > 0) {
-      // [3] Statement Modal: ကျောင်းသားတစ်ဦးတည်း၏ FY တစ်ခုလုံးစာ All-Time Current Balance
-      batchQueries.push(
+      const [statsRowRes, rowsRes, walletRow] = await Promise.all([
         db.prepare(`
-          SELECT
-            COALESCE(SUM(debit), 0) as cum_d,
-            COALESCE(SUM(credit), 0) as cum_c
-          FROM student_money
-          WHERE student_id = ? AND fy IN (?, ?)
-        `).bind(studentIdFilter, fy, `FY ${fy}`)
-      );
-    } else {
-      // [3] Active Depositors: လက်ရှိ မုန့်ဖိုးလက်ကျန် (> 0 MMK) အမှန်တကယ် ရှိနေသေးသော ကျောင်းသားဦးရေ
-      batchQueries.push(
-        db.prepare(`
-          SELECT COUNT(*) as active_depositors FROM (
-            SELECT student_id
-            FROM student_money
-            ${baseWhereSql} AND student_id > 0
-            GROUP BY student_id
-            HAVING ROUND(SUM(debit - credit), 2) > 0
-          )
-        `).bind(...baseParams),
+          SELECT COUNT(id) as c,
+                 COALESCE(SUM(debit), 0) as d,
+                 COALESCE(SUM(credit), 0) as cred
+          FROM student_money ${whereSql}
+        `).bind(...params).first(),
+        db.prepare(dataQuery).bind(...params, limit, offset).all(),
+        readStudentWalletRow(db, fy, studentIdFilter)
+      ]);
 
-        // [4] PM Cashier Counter Cash Balance
-        db.prepare(`
-          SELECT COALESCE(SUM(debit - credit), 0) as pm_bal
-          FROM pm_cashier_book
-          WHERE fy IN (?, ?)
-        `).bind(fy, `FY ${fy}`)
-      );
+      const totalRows = parseInt(statsRowRes?.c || 0, 10);
+      const totalIncome = parseFloat(statsRowRes?.d || 0);
+      const totalExpense = parseFloat(statsRowRes?.cred || 0);
+      const filteredBalance = totalIncome - totalExpense;
 
-      // [5] Search သို့မဟုတ် Date Filter သုံးထားလျှင်လည်း Transfer Modal အတွက် တစ်ကျောင်းလုံး၏ Vault Cash အမှန်ကို သီးသန့်ယူထားမည်
-      if (hasSearchOrBalFilter || hasDateFilter) {
-        batchQueries.push(
-          db.prepare(`
-            SELECT
-              COALESCE(SUM(CASE WHEN student_id > 0 THEN debit ELSE 0 END), 0) as school_d,
-              COALESCE(SUM(CASE WHEN student_id > 0 THEN credit ELSE 0 END), 0) as school_c
-            FROM student_money
-            WHERE fy IN (?, ?)
-          `).bind(fy, `FY ${fy}`)
-        );
+      let studentAllTimeBal = filteredBalance;
+      if (walletRow.found) {
+        studentAllTimeBal = walletRow.netBalance;
+      } else if (hasDateFilter) {
+        const cumRow = await db.prepare(
+          `SELECT COALESCE(SUM(debit - credit), 0) as bal FROM student_money WHERE fy = ? AND student_id = ?`
+        ).bind(fy, studentIdFilter).first();
+        studentAllTimeBal = parseFloat(cumRow?.bal || 0);
       }
+
+      return {
+        success: true,
+        data: (rowsRes?.results || []).map(r => ({
+          ...r, studentId: r.student_id, fyidName: r.fyid_name, uniqueId: r.uniqueid
+        })),
+        totalRows,
+        page,
+        limit,
+        stats: {
+          totalIncome,
+          totalExpense,
+          balance: studentAllTimeBal,
+          activeDepositors: studentAllTimeBal > 0 ? 1 : 0,
+          pmCashierCash: 0,
+          financeVaultCash: 0,
+          filteredBalance
+        }
+      };
     }
 
-    const batchResults = await db.batch(batchQueries);
-    const totalRows = batchResults[0]?.results[0]?.c || 0;
-    const stats = batchResults[1]?.results[0] || { d: 0, c: 0 };
-    const rawRows = batchResults[2]?.results || [];
+    // 🎯 FILTERED MAIN TABLE PATH (Search or Date Range active; Vault Cash still comes from 2-row Meta Stats!)
+    const [statsRes, rowsRes, activeDepRes, metaBundle] = await Promise.all([
+      db.prepare(`
+        SELECT COUNT(id) as c,
+               COALESCE(SUM(CASE WHEN student_id > 0 THEN debit ELSE 0 END), 0) as d,
+               COALESCE(SUM(CASE WHEN student_id > 0 THEN credit ELSE 0 END), 0) as cred
+        FROM student_money ${whereSql}
+      `).bind(...params).first(),
+      db.prepare(dataQuery).bind(...params, limit, offset).all(),
+      db.prepare(`
+        SELECT COUNT(*) as active_depositors FROM (
+          SELECT student_id
+          FROM student_money
+          ${baseWhereSql} AND student_id > 0
+          GROUP BY student_id
+          HAVING ROUND(SUM(debit - credit), 2) > 0
+        )
+      `).bind(...baseParams).first(),
+      getSchoolAndPmBalancesFast(db, fy)
+    ]);
 
-    const totalIncome = parseFloat(stats.d || 0);
-    const totalExpense = parseFloat(stats.c || 0);
-    const filteredBalance = totalIncome - totalExpense;
-
-    let displayBalance = filteredBalance;
-    let activeDepositors = 0;
-    let pmCashierCash = 0;
-    let financeVaultCash = 0;
-
-    if (studentIdFilter > 0) {
-      const cumStats = batchResults[3]?.results[0] || { cum_d: 0, cum_c: 0 };
-      const studentAllTimeBal = parseFloat(cumStats.cum_d || 0) - parseFloat(cumStats.cum_c || 0);
-      displayBalance = studentAllTimeBal;
-      activeDepositors = studentAllTimeBal > 0 ? 1 : 0;
-    } else {
-      activeDepositors = parseInt(batchResults[3]?.results[0]?.active_depositors || 0, 10);
-      pmCashierCash = parseFloat(batchResults[4]?.results[0]?.pm_bal || 0);
-
-      const schoolTrustBal = (hasSearchOrBalFilter || hasDateFilter)
-        ? (parseFloat(batchResults[5]?.results[0]?.school_d || 0) - parseFloat(batchResults[5]?.results[0]?.school_c || 0))
-        : filteredBalance;
-
-      financeVaultCash = schoolTrustBal - pmCashierCash;
-      displayBalance = filteredBalance;
-    }
+    const totalRows = parseInt(statsRes?.c || 0, 10);
+    const totalIncome = parseFloat(statsRes?.d || 0);
+    const totalExpense = parseFloat(statsRes?.cred || 0);
+    const filteredBalance = Math.round((totalIncome - totalExpense) * 100) / 100;
+    const activeDepositors = parseInt(activeDepRes?.active_depositors || 0, 10);
+    const financeVaultCash = Math.round((metaBundle.schoolTrustBal - metaBundle.pmCashierCash) * 100) / 100;
 
     return {
       success: true,
-      data: rawRows.map(r => ({
+      data: (rowsRes?.results || []).map(r => ({
         ...r, studentId: r.student_id, fyidName: r.fyid_name, uniqueId: r.uniqueid
       })),
       totalRows,
@@ -261,9 +638,9 @@ export async function getStudentMoneyData(db, body) {
       stats: {
         totalIncome,
         totalExpense,
-        balance: displayBalance,
+        balance: filteredBalance,
         activeDepositors,
-        pmCashierCash,
+        pmCashierCash: metaBundle.pmCashierCash,
         financeVaultCash,
         filteredBalance
       }
@@ -281,8 +658,62 @@ export async function getStudentMoneySummary(db, body) {
     const studentIdFilter = parseInt(body.studentId, 10) || 0;
     const balanceFilter = String(body.balanceFilter || "").trim();
 
-    let whereClauses = [`(sm.fy IN (?, ?)) AND sm.student_id IS NOT NULL`];
-    let params = [targetDateStr, fy, `FY ${fy}`];
+    // 🚀 Fast Path via `student_wallet_balances` (Zero Full-Table GROUP BY!)
+    try {
+      let swbWhere = [`swb.fy = ?`];
+      let swbParams = [targetDateStr, fy];
+
+      if (studentIdFilter > 0) {
+        swbWhere.push(`swb.student_id = ?`);
+        swbParams.push(studentIdFilter);
+      } else if (searchVal) {
+        const p = `%${searchVal}%`;
+        swbWhere.push(`(swb.fyid_name LIKE ? OR swb.fyid LIKE ? OR CAST(swb.student_id AS TEXT) LIKE ?)`);
+        swbParams.push(p, p, p);
+      }
+
+      if (balanceFilter === 'has_balance') swbWhere.push(`swb.net_balance > 0`);
+      else if (balanceFilter === 'zero_balance') swbWhere.push(`swb.net_balance <= 0`);
+
+      const fastQuery = `
+        SELECT swb.student_id as studentId, swb.fyid, swb.fyid_name as fyidName, swb.class,
+               swb.total_deposit as totalDeposit, swb.total_withdraw as totalWithdraw,
+               swb.net_balance as netBalance, swb.tx_count as transactionCount,
+               COALESCE(today_orders.todaySpent, 0) as todaySpent
+        FROM student_wallet_balances swb
+        LEFT JOIN (
+          SELECT student_id, SUM(total_amount) as todaySpent
+          FROM pos_sales_orders
+          WHERE date = ? AND payment_method = 'Student Pocket Money'
+          GROUP BY student_id
+        ) today_orders ON today_orders.student_id = swb.student_id
+        WHERE ${swbWhere.join(' AND ')}
+        ORDER BY swb.net_balance DESC
+      `;
+
+      const rowsRes = await db.prepare(fastQuery).bind(...swbParams).all();
+      const formatted = (rowsRes.results || []).map((r, i) => ({
+        no: i + 1,
+        ...r,
+        totalDeposit: parseFloat(r.totalDeposit || 0),
+        totalWithdraw: parseFloat(r.totalWithdraw || 0),
+        netBalance: parseFloat(r.netBalance || 0),
+        todaySpent: parseFloat(r.todaySpent || 0)
+      }));
+
+      let tD = 0, tW = 0, tB = 0;
+      formatted.forEach(r => { tD += r.totalDeposit; tW += r.totalWithdraw; tB += r.netBalance; });
+
+      return {
+        success: true, data: formatted,
+        stats: { totalDeposited: tD, totalWithdrawn: tW, totalBalance: tB, studentCount: formatted.length }
+      };
+    } catch (swbErr) {
+      // Fallback to original query if table isn't migrated yet
+    }
+
+    let whereClauses = [`sm.fy = ? AND sm.student_id IS NOT NULL`];
+    let params = [targetDateStr, fy];
 
     if (studentIdFilter > 0) {
       whereClauses.push(`sm.student_id = ?`);
@@ -294,11 +725,8 @@ export async function getStudentMoneySummary(db, body) {
     }
 
     let havingClause = '';
-    if (balanceFilter === 'has_balance') {
-      havingClause = 'HAVING (SUM(sm.debit) - SUM(sm.credit)) > 0';
-    } else if (balanceFilter === 'zero_balance') {
-      havingClause = 'HAVING (SUM(sm.debit) - SUM(sm.credit)) <= 0';
-    }
+    if (balanceFilter === 'has_balance') havingClause = 'HAVING (SUM(sm.debit) - SUM(sm.credit)) > 0';
+    else if (balanceFilter === 'zero_balance') havingClause = 'HAVING (SUM(sm.debit) - SUM(sm.credit)) <= 0';
 
     const query = `
       SELECT sm.student_id as studentId, MAX(sm.fyid) as fyid, MAX(sm.fyid_name) as fyidName, MAX(sm.class) as class,
@@ -307,13 +735,13 @@ export async function getStudentMoneySummary(db, body) {
              COALESCE(today_orders.todaySpent, 0) as todaySpent
       FROM student_money sm
       LEFT JOIN (
-        SELECT student_id, SUM(total_amount) as todaySpent 
-        FROM pos_sales_orders 
+        SELECT student_id, SUM(total_amount) as todaySpent
+        FROM pos_sales_orders
         WHERE date = ? AND payment_method = 'Student Pocket Money'
         GROUP BY student_id
       ) today_orders ON today_orders.student_id = sm.student_id
       WHERE ${whereClauses.join(' AND ')}
-      GROUP BY sm.student_id 
+      GROUP BY sm.student_id
       ${havingClause}
       ORDER BY netBalance DESC
     `;
@@ -335,7 +763,9 @@ export async function getStudentMoneySummary(db, body) {
   } catch (err) { return { success: false, message: err.message }; }
 }
 
-// 2. saveStudentMoneyEntry အား အောက်ပါအတိုင်း အစားထိုးရန်
+/**
+ * 💡 Save / Update Student Money Entry (100% Atomic Validation-First Batch + Full Recalc)
+ */
 export async function saveStudentMoneyEntry(db, session, body) {
   try {
     const entryDate = getMyanmarDateString(body.date);
@@ -349,11 +779,27 @@ export async function saveStudentMoneyEntry(db, session, body) {
     const stmUniqueId = `STM_${rawCore}`;
     const pmcUniqueId = `PMC_${rawCore}`;
 
-    // 🛡️ IDEMPOTENCY GUARD & UPDATE CLEANUP (Preserves `no` & `vr_no`)
-    const existingStm = await db.prepare("SELECT id, no, fy, date FROM student_money WHERE uniqueid = ?").bind(stmUniqueId).first();
+    // 🛡️ 1. IDEMPOTENCY GUARD & FETCH EXISTING RECORD (No Delete Yet — Zero Data Loss on Validation Failure!)
+    const existingStm = await db.prepare(
+      "SELECT id, no, fy, date, student_id, debit, credit FROM student_money WHERE uniqueid = ?"
+    ).bind(stmUniqueId).first();
+
     let preservedStmNo = null;
     let preservedPmcNo = null;
     let preservedPmcVrNo = null;
+
+    let oldStmDate = null;
+    let oldStmCleanFy = null;
+    let oldStmNo = null;
+    let oldStudentId = null;
+    let oldStmDebit = 0;
+    let oldStmCredit = 0;
+
+    let hadOldPmc = false;
+    let oldPmcDate = null;
+    let oldPmcFy = null;
+    let oldPmcNo = null;
+    let oldPmcDebit = 0;
 
     if (existingStm) {
       if (!body.isUpdate) {
@@ -366,28 +812,37 @@ export async function saveStudentMoneyEntry(db, session, body) {
       const policy = verifyRecordMutationPolicy(session, existingStm.date);
       if (!policy.allowed) return { success: false, message: policy.message };
 
-      const exStmCleanFy = existingStm.fy ? String(existingStm.fy).replace(/^FY\s*/i, '') : cleanFy;
-      if (exStmCleanFy === cleanFy && existingStm.no) {
-        preservedStmNo = parseInt(existingStm.no, 10);
+      oldStmDate = existingStm.date || entryDate;
+      oldStmCleanFy = existingStm.fy ? String(existingStm.fy).replace(/^FY\s*/i, '') : cleanFy;
+      oldStmNo = existingStm.no ? parseInt(existingStm.no, 10) : null;
+      oldStudentId = existingStm.student_id ? parseInt(existingStm.student_id, 10) : null;
+      oldStmDebit = parseFloat(existingStm.debit || 0);
+      oldStmCredit = parseFloat(existingStm.credit || 0);
+
+      if (oldStmCleanFy === cleanFy && oldStmNo) {
+        preservedStmNo = oldStmNo;
       }
 
-      const existingPmc = await db.prepare("SELECT id, no, vr_no, fy FROM pm_cashier_book WHERE uniqueid IN (?, ?)").bind(pmcUniqueId, stmUniqueId).first();
+      const existingPmc = await db.prepare(
+        "SELECT id, no, vr_no, fy, date, debit FROM pm_cashier_book WHERE uniqueid IN (?, ?)"
+      ).bind(pmcUniqueId, stmUniqueId).first();
+
       if (existingPmc) {
-        const exPmcCleanFy = existingPmc.fy ? String(existingPmc.fy).replace(/^FY\s*/i, '') : cleanFy;
-        if (exPmcCleanFy === cleanFy && existingPmc.no) {
-          preservedPmcNo = parseInt(existingPmc.no, 10);
+        hadOldPmc = true;
+        oldPmcDate = existingPmc.date || oldStmDate;
+        oldPmcFy = existingPmc.fy ? normalizeFyStr(existingPmc.fy) : fy;
+        oldPmcNo = existingPmc.no ? parseInt(existingPmc.no, 10) : null;
+        oldPmcDebit = parseFloat(existingPmc.debit || 0);
+
+        const exPmcCleanFy = oldPmcFy.replace(/^FY\s*/i, '');
+        if (exPmcCleanFy === cleanFy && oldPmcNo) {
+          preservedPmcNo = oldPmcNo;
         }
         preservedPmcVrNo = existingPmc.vr_no || null;
       }
-
-      await db.batch([
-        db.prepare("DELETE FROM student_money WHERE uniqueid IN (?, ?)").bind(stmUniqueId, pmcUniqueId),
-        db.prepare("DELETE FROM pm_cashier_book WHERE uniqueid IN (?, ?)").bind(pmcUniqueId, stmUniqueId)
-      ]);
     }
 
     const rawType = String(body.entryType || 'Deposit').trim();
-
     let debit = safeAmount(body.debit);
     let credit = safeAmount(body.credit);
     const studentId = parseInt(body.studentId, 10) || null;
@@ -398,18 +853,29 @@ export async function saveStudentMoneyEntry(db, session, body) {
       rawType.toLowerCase().includes('အရင်းလွှဲ');
 
     const batchStatements = [];
+    if (existingStm) {
+      batchStatements.push(
+        db.prepare("DELETE FROM student_money WHERE uniqueid IN (?, ?)").bind(stmUniqueId, pmcUniqueId),
+        db.prepare("DELETE FROM pm_cashier_book WHERE uniqueid IN (?, ?)").bind(pmcUniqueId, stmUniqueId)
+      );
+    }
+
     let generatedVrNo = null;
 
+    // 🛡️ 2. VALIDATE BEFORE ANY MUTATION (Powered by O(1) Summary Tables)
     if (isTransfer) {
       if (credit <= 0) return { success: false, message: "PM Cashier သို့ လွှဲမည့် Credit ငွေပမာဏကို အတိအကျ ထည့်သွင်းပါ။" };
 
-      const [stuRes, pmRes] = await db.batch([
-        db.prepare("SELECT COALESCE(SUM(debit - credit), 0) as bal FROM student_money WHERE fy IN (?, ?) AND student_id IS NOT NULL").bind(cleanFy, `FY ${cleanFy}`),
-        db.prepare("SELECT COALESCE(SUM(debit - credit), 0) as bal FROM pm_cashier_book WHERE fy IN (?, ?)").bind(cleanFy, `FY ${cleanFy}`)
-      ]);
-      const availableFinanceCash = parseFloat(stuRes.results[0]?.bal || 0) - parseFloat(pmRes.results[0]?.bal || 0);
+      const metaBundle = await getSchoolAndPmBalancesFast(db, cleanFy);
+      let availableFinanceCash = metaBundle.schoolTrustBal - metaBundle.pmCashierCash;
 
-      if (credit > availableFinanceCash) {
+      // Edit ဖြစ်ပါက မူလ Row ၏ သက်ရောက်မှုကို ပြန်နှုတ်/ပေါင်း၍ အမှန်တကယ် Available Cash တွက်သည်
+      if (existingStm && oldStmCleanFy === cleanFy) {
+        if (hadOldPmc && oldPmcFy === fy) availableFinanceCash += oldPmcDebit;
+        if (oldStudentId) availableFinanceCash -= (oldStmDebit - oldStmCredit);
+      }
+
+      if (credit > Math.round(availableFinanceCash * 100) / 100) {
         return {
           success: false,
           message: `ငွေလွှဲခွင့် မပြုပါ! Finance Vault တွင် လက်ရှိငွေသားလက်ကျန် (${availableFinanceCash.toLocaleString('en-US')} MMK) သာ ရှိသဖြင့် (${credit.toLocaleString('en-US')} MMK) ပိုမိုလွှဲပြောင်း၍ မရပါ။`
@@ -440,12 +906,15 @@ export async function saveStudentMoneyEntry(db, session, body) {
         debit = 0;
         if (credit <= 0) return { success: false, message: "ထုတ်ယူမည့်ငွေ (Withdraw) ပမာဏ ထည့်သွင်းပေးပါ။" };
 
-        const stuBalRow = await db.prepare(
-          "SELECT COALESCE(SUM(debit - credit), 0) as bal FROM student_money WHERE fy IN (?, ?) AND student_id = ?"
-        ).bind(cleanFy, `FY ${cleanFy}`, studentId).first();
+        const walletRes = await getStudentWalletBalance(db, { fy: cleanFy, studentId });
+        let curStuBal = parseFloat(walletRes?.data?.netBalance || 0);
 
-        const curStuBal = parseFloat(stuBalRow?.bal || 0);
-        if (credit > curStuBal) {
+        // Edit ဖြစ်ပြီး တူညီသော ကျောင်းသား/FY ဖြစ်ပါက မူလ Row ၏ သက်ရောက်မှုကို ပြန်ညှိစစ်သည်
+        if (existingStm && oldStmCleanFy === cleanFy && oldStudentId === studentId) {
+          curStuBal = curStuBal - oldStmDebit + oldStmCredit;
+        }
+
+        if (credit > Math.round(curStuBal * 100) / 100) {
           return {
             success: false,
             message: `ငွေထုတ်ယူခွင့် မပြုပါ! ကျောင်းသားတွင် လက်ရှိမုန့်ဖိုးလက်ကျန် (${curStuBal.toLocaleString('en-US')} MMK) သာ ရှိသဖြင့် (${credit.toLocaleString('en-US')} MMK) ပိုမိုထုတ်ယူခွင့် မရှိပါ။`
@@ -468,20 +937,46 @@ export async function saveStudentMoneyEntry(db, session, body) {
       );
     }
 
+    // 🛡️ 3. EXECUTE ATOMIC BATCH (Delete old + Insert new in single transaction)
     await db.batch(batchStatements);
 
+    // ⚡ 4. RECALCULATE `no` GAPS & RUNNING `balances` ACROSS ALL AFFECTED SCOPES
+    const minStmDate = (oldStmDate && oldStmDate < entryDate) ? oldStmDate : entryDate;
+
+    if (oldStmCleanFy && oldStmCleanFy !== cleanFy) {
+      if (oldStudentId) {
+        await recalculateLedgerBalances(db, 'student_money', oldStmCleanFy, oldStmDate, {
+          studentId: oldStudentId,
+          ...(oldStmNo ? { fromNo: oldStmNo + 1 } : {})
+        });
+      } else if (oldStmNo) {
+        await recalculateLedgerBalances(db, 'student_money', oldStmCleanFy, null, { fromNo: oldStmNo + 1 });
+      }
+    }
+
+    if (oldStudentId && oldStmCleanFy === cleanFy && oldStudentId !== studentId) {
+      await recalculateLedgerBalances(db, 'student_money', cleanFy, minStmDate, { studentId: oldStudentId });
+    }
+
     if (!isTransfer && studentId !== null) {
-      await recalculateLedgerBalances(db, 'student_money', cleanFy, entryDate, { studentId });
+      await recalculateLedgerBalances(db, 'student_money', cleanFy, minStmDate, { studentId });
+    }
+
+    if (hadOldPmc && oldPmcFy && oldPmcFy !== fy) {
+      await recalculateLedgerBalances(db, 'pm_cashier_book', oldPmcFy, oldPmcDate, oldPmcNo ? { fromNo: oldPmcNo + 1 } : {});
     }
     if (isTransfer) {
-      await recalculateLedgerBalances(db, 'pm_cashier_book', fy, entryDate);
+      const minPmcDate = (hadOldPmc && oldPmcDate && oldPmcDate < entryDate) ? oldPmcDate : entryDate;
+      await recalculateLedgerBalances(db, 'pm_cashier_book', fy, minPmcDate, insertedPmNo ? { fromNo: insertedPmNo } : {});
+    } else if (hadOldPmc && oldPmcFy === fy) {
+      await recalculateLedgerBalances(db, 'pm_cashier_book', fy, oldPmcDate, oldPmcNo ? { fromNo: oldPmcNo + 1 } : {});
     }
 
     return { success: true, uniqueId: stmUniqueId, vrNo: generatedVrNo };
   } catch (err) { return { success: false, message: err.message }; }
 }
 
-// 🎯 ULTRA QUOTA-SHIELD DELETE: No Full Table Scans (O(1) Exact Index Matching)
+// 🎯 ULTRA QUOTA-SHIELD DELETE: Exact Index Matching + `no` Gap-Closing + Balance Recalc
 export async function deleteStudentMoneyEntry(db, session, body) {
   try {
     const uid = body.uniqueId;
@@ -492,16 +987,16 @@ export async function deleteStudentMoneyEntry(db, session, body) {
     ).bind(uid).first();
     if (!existing) return { success: false, message: "ဖျက်မည့် စာရင်း ရှာမတွေ့ပါ။" };
 
-    // 🎯 Phase 2: Mutation Policy Check
     const policy = verifyRecordMutationPolicy(session, existing.date);
     if (!policy.allowed) {
       return { success: false, message: policy.message };
     }
 
-    // 🎯 BULLETPROOF SECURITY: PM Cashier မှ သွင်းထားသော စာရင်းများ ဖြစ်ပါက Student Money စာအုပ်မှ ဖျက်ခွင့် မပြုပါ
-    // (မှတ်ချက်: Finance Transfer ကို Admin မှ ဖျက်ခွင့်ပြုလိုပါက `includes('[PM Cashier')` ဟု ပြောင်းနိုင်သည်)
-    const isPmCashierTransaction = (existing.remark && existing.remark.includes('PM Cashier')) ||
-      (existing.created_by && existing.created_by.includes('PM Cashier'));
+    const isFinanceTransfer = String(existing.remark || '').startsWith('[Finance Transfer]');
+    const isPmCashierTransaction = !isFinanceTransfer && (
+      String(existing.remark || '').includes('[PM Cashier') ||
+      String(existing.created_by || '').includes('PM Cashier')
+    );
 
     if (isPmCashierTransaction) {
       return {
@@ -515,7 +1010,6 @@ export async function deleteStudentMoneyEntry(db, session, body) {
     const exactKeys = [uid, coreId, `STM_${coreId}`, `PMC_${coreId}`, `CAN_${coreId}`, `POS_${coreId}`, `OFF_${coreId}`];
     const placeholders = exactKeys.map(() => '?').join(',');
 
-    // 🛡️ Linked Books (`pm_cashier_book`, `canteen_book`) တွင် အမှန်တကယ်ရှိနေသော row ၏ `no` ကို မဖျက်မီ ကြိုစစ်သည်
     const [pmCheckRes, canCheckRes] = await db.batch([
       db.prepare(`SELECT MIN(no) as minNo FROM pm_cashier_book WHERE uniqueid IN (${placeholders})`).bind(...exactKeys),
       db.prepare(`SELECT MIN(no) as minNo FROM canteen_book WHERE uniqueid IN (${placeholders})`).bind(...exactKeys)
@@ -523,16 +1017,13 @@ export async function deleteStudentMoneyEntry(db, session, body) {
     const pmMinNo = pmCheckRes?.results?.[0]?.minNo ? parseInt(pmCheckRes.results[0].minNo, 10) : null;
     const canMinNo = canCheckRes?.results?.[0]?.minNo ? parseInt(canCheckRes.results[0].minNo, 10) : null;
 
-    const batchStatements = [
+    await db.batch([
       db.prepare(`DELETE FROM student_money WHERE uniqueid IN (${placeholders})`).bind(...exactKeys),
       db.prepare(`DELETE FROM pm_cashier_book WHERE uniqueid IN (${placeholders})`).bind(...exactKeys),
       db.prepare(`DELETE FROM canteen_book WHERE uniqueid IN (${placeholders})`).bind(...exactKeys),
       db.prepare(`DELETE FROM pos_sales_orders WHERE uniqueid IN (${placeholders})`).bind(...exactKeys)
-    ];
+    ]);
 
-    await db.batch(batchStatements);
-
-    // ⚡ 1. student_money: Transfer (student_id === null) ဖြစ်စေ Student Entry ဖြစ်စေ `no` gap ပြန်ပိတ်ပေးမည်
     const nextNo = (existing.no && parseInt(existing.no, 10) > 0) ? parseInt(existing.no, 10) + 1 : null;
     if (existing.student_id !== null) {
       await recalculateLedgerBalances(db, 'student_money', cleanFy, existing.date, {
@@ -540,11 +1031,9 @@ export async function deleteStudentMoneyEntry(db, session, body) {
         ...(nextNo ? { fromNo: nextNo } : {})
       });
     } else if (nextNo) {
-      // Transfer row ဖြစ်သဖြင့် ကျောင်းသား Balance မတွက်ဘဲ `no` နံပါတ်စဉ်သီးသန့် ပြန်ပိတ်ပေးမည် (0 wasted reads)
       await recalculateLedgerBalances(db, 'student_money', cleanFy, null, { fromNo: nextNo });
     }
 
-    // ⚡ 2. Linked Books များတွင် အမှန်တကယ် ဖျက်လိုက်ရမှသာ Recalculate လုပ်မည်
     if (pmMinNo) {
       await recalculateLedgerBalances(db, 'pm_cashier_book', `FY ${cleanFy}`, existing.date, { fromNo: pmMinNo + 1 });
     }
@@ -559,115 +1048,169 @@ export async function deleteStudentMoneyEntry(db, session, body) {
 }
 
 // ==============================================================================
-// 💡 2. PM CASHIER BOOK (WITH ROLE-BASED ANTI-IMPERSONATION, TODAY METRICS & SCOPED QUERIES)
+// 💡 2. PM CASHIER BOOK (SERVER-SIDE PAGINATION + 3-ROW META STATS + CSV EXPORT)
 // ==============================================================================
 
 export async function getPmCashierBookData(db, body, session) {
   try {
-    const fy = normalizeFyStr(body.fy || getCurrentAcademicYear()).replace(/^FY\s*/i, '');
+    const cleanFy = normalizeFyStr(body.fy || getCurrentAcademicYear()).replace(/^FY\s*/i, '');
+    const pmFy = `FY ${cleanFy}`;
     const todayStr = getMyanmarDateString(body.date);
     const role = session?.role || '';
 
-    const isPaginated = Boolean(body.page || body.limit);
+    const isExport = body.isExport === true || body.isExport === 'true';
     const page = Math.max(1, parseInt(body.page || 1, 10));
-    const limit = Math.min(100, Math.max(1, parseInt(body.limit || 20, 10)));
+    const maxLimit = isExport ? 5000 : 100;
+    const defaultLimit = isExport ? 5000 : 20;
+    const limit = Math.min(maxLimit, Math.max(1, parseInt(body.limit || defaultLimit, 10)));
     const offset = (page - 1) * limit;
 
-    let whereClauses = [`fy IN (?, ?)`];
-    let params = [fy, `FY ${fy}`];
+    const searchVal = String(body.searchVal || "").trim();
+    const dateFrom = String(body.dateFrom || body.fromDate || "").trim();
+    const dateTo = String(body.dateTo || body.toDate || "").trim();
 
-    if (role === 'pm_cashier1') {
-      whereClauses.push(`responsibility_person = 'Cashier 1'`);
-    } else if (role === 'pm_cashier2') {
-      whereClauses.push(`responsibility_person = 'Cashier 2'`);
-    } else if (body.responsibilityPerson) {
+    let respFilter = '';
+    if (role === 'pm_cashier1') respFilter = 'Cashier 1';
+    else if (role === 'pm_cashier2') respFilter = 'Cashier 2';
+    else if (body.responsibilityPerson) respFilter = String(body.responsibilityPerson).trim();
+
+    let whereClauses = [`fy = ?`];
+    let params = [pmFy];
+
+    if (respFilter) {
       whereClauses.push(`responsibility_person = ?`);
-      params.push(body.responsibilityPerson);
+      params.push(respFilter);
+    }
+    if (dateFrom) {
+      whereClauses.push(`date >= ?`);
+      params.push(dateFrom);
+    }
+    if (dateTo) {
+      whereClauses.push(`date <= ?`);
+      params.push(dateTo);
+    }
+    if (searchVal) {
+      const p = `%${searchVal}%`;
+      whereClauses.push(`(description LIKE ? OR vr_no LIKE ? OR responsibility_person LIKE ? OR category LIKE ?)`);
+      params.push(p, p, p, p);
     }
 
     const whereSql = `WHERE ${whereClauses.join(' AND ')}`;
+    const selectCols = `id, no, date, responsibility_person, category, description, method, debit, credit, balances, vr_no, my, fy, created_by, created_at, uniqueid, is_locked`;
+    const dataQuery = `
+      SELECT ${selectCols}
+      FROM pm_cashier_book
+      ${whereSql}
+      ORDER BY no DESC, id DESC
+      LIMIT ? OFFSET ?
+    `;
 
-    // 🚀 D1 BATCH OPTIMIZATION: All-Time Stats + Today's Metrics (todayIn, todayOut) in 1 Round-Trip!
-    if (isPaginated) {
-      const [statsRes, rowsRes] = await db.batch([
-        db.prepare(`
-          SELECT 
-            COUNT(id) as totalRows,
-            COALESCE(SUM(debit), 0) as totalIn,
-            COALESCE(SUM(credit), 0) as totalOut,
-            COALESCE(SUM(CASE WHEN date = ? THEN debit ELSE 0 END), 0) as todayIn,
-            COALESCE(SUM(CASE WHEN date = ? THEN credit ELSE 0 END), 0) as todayOut
-          FROM pm_cashier_book ${whereSql}
-        `).bind(todayStr, todayStr, ...params),
-        db.prepare(`
-          SELECT * FROM pm_cashier_book 
-          ${whereSql} 
-          ORDER BY CAST(no AS INTEGER) DESC, id DESC
-          LIMIT ? OFFSET ?
-        `).bind(...params, limit, offset)
-      ]);
-
-      const stats = statsRes.results[0] || { totalRows: 0, totalIn: 0, totalOut: 0, todayIn: 0, todayOut: 0 };
-      const totalIn = parseFloat(stats.totalIn || 0);
-      const totalOut = parseFloat(stats.totalOut || 0);
-      const balance = totalIn - totalOut;
-      const todayIn = parseFloat(stats.todayIn || 0);
-      const todayOut = parseFloat(stats.todayOut || 0);
-      const todayBalance = todayIn - todayOut;
-      const totalRows = parseInt(stats.totalRows || 0, 10);
-
+    // 🚀 CSV EXPORT FAST PATH
+    if (isExport) {
+      const exportBatch = [db.prepare(dataQuery).bind(...params, limit, offset)];
+      if (page === 1) {
+        exportBatch.push(db.prepare(`SELECT COUNT(id) as c FROM pm_cashier_book ${whereSql}`).bind(...params));
+      }
+      const expRes = await db.batch(exportBatch);
+      const rows = expRes[0]?.results || [];
+      const totalRows = (page === 1) ? (expRes[1]?.results[0]?.c || 0) : 0;
       return {
         success: true,
-        data: (rowsRes.results || []).map(r => ({ ...r, uniqueId: r.uniqueid })),
-        stats: {
-          totalIn,
-          totalOut,
-          balance,
-          totalRows,
-          todayIn,
-          todayOut,
-          todayBalance,
-          todayDate: todayStr
-        },
+        data: rows.map(r => ({ ...r, vrNo: r.vr_no || '', uniqueId: r.uniqueid })),
+        totalRows,
         page,
-        limit
-      };
-    } else {
-      const [statsRes, rowsRes] = await db.batch([
-        db.prepare(`
-          SELECT 
-            COUNT(id) as totalRows,
-            COALESCE(SUM(debit), 0) as totalIn,
-            COALESCE(SUM(credit), 0) as totalOut,
-            COALESCE(SUM(CASE WHEN date = ? THEN debit ELSE 0 END), 0) as todayIn,
-            COALESCE(SUM(CASE WHEN date = ? THEN credit ELSE 0 END), 0) as todayOut
-          FROM pm_cashier_book ${whereSql}
-        `).bind(todayStr, todayStr, ...params),
-        db.prepare(`SELECT * FROM pm_cashier_book ${whereSql} ORDER BY CAST(no AS INTEGER) DESC, id DESC LIMIT 5000`).bind(...params)
-      ]);
-
-      const stats = statsRes.results[0] || { totalRows: 0, totalIn: 0, totalOut: 0, todayIn: 0, todayOut: 0 };
-      const totalIn = parseFloat(stats.totalIn || 0);
-      const totalOut = parseFloat(stats.totalOut || 0);
-      const balance = totalIn - totalOut;
-      const todayIn = parseFloat(stats.todayIn || 0);
-      const todayOut = parseFloat(stats.todayOut || 0);
-      const totalRows = parseInt(stats.totalRows || 0, 10);
-
-      return {
-        success: true,
-        data: (rowsRes.results || []).map(r => ({ ...r, uniqueId: r.uniqueid })),
-        stats: {
-          totalIn,
-          totalOut,
-          balance,
-          totalRows,
-          todayIn,
-          todayOut,
-          todayDate: todayStr
-        }
+        limit,
+        stats: {}
       };
     }
+
+    const hasFilter = Boolean(searchVal || dateFrom || dateTo);
+
+    // 🚀 1. Read All-Time & Per-Cashier KPI Totals from `ledger_meta_stats` (3 rows read!)
+    const metaBundle = await readPmCashierMetaBundle(db, pmFy);
+
+    // 🚀 2. Today's In/Out (uses idx_pm_cashier_fy_date -> reads ONLY today's rows!)
+    const todayWhere = respFilter ? `WHERE fy = ? AND date = ? AND responsibility_person = ?` : `WHERE fy = ? AND date = ?`;
+    const todayParams = respFilter ? [pmFy, todayStr, respFilter] : [pmFy, todayStr];
+
+    const concurrentTasks = [
+      db.prepare(dataQuery).bind(...params, limit, offset).all(),
+      db.prepare(`
+        SELECT COALESCE(SUM(debit), 0) as todayIn, COALESCE(SUM(credit), 0) as todayOut
+        FROM pm_cashier_book ${todayWhere}
+      `).bind(...todayParams).first()
+    ];
+
+    // Need filtered COUNT only when search/date filter is active OR meta table isn't migrated yet
+    if (hasFilter || !metaBundle.found) {
+      concurrentTasks.push(
+        db.prepare(`SELECT COUNT(id) as c FROM pm_cashier_book ${whereSql}`).bind(...params).first()
+      );
+    }
+
+    const [rowsRes, todayRes, countRes] = await Promise.all(concurrentTasks);
+    const rawRows = rowsRes?.results || [];
+    const todayIn = parseFloat(todayRes?.todayIn || 0);
+    const todayOut = parseFloat(todayRes?.todayOut || 0);
+    const todayBalance = Math.round((todayIn - todayOut) * 100) / 100;
+
+    let allStats, c1Stats, c2Stats;
+
+    if (metaBundle.found) {
+      allStats = metaBundle.all;
+      c1Stats = metaBundle.cashier1;
+      c2Stats = metaBundle.cashier2;
+    } else {
+      // Fail-Safe Fallback if ledger_meta_stats isn't created yet
+      const fbRes = await db.prepare(`
+        SELECT
+          COUNT(id) as totalRows,
+          COALESCE(SUM(debit), 0) as totalIn,
+          COALESCE(SUM(credit), 0) as totalOut,
+          COALESCE(SUM(CASE WHEN responsibility_person = 'Cashier 1' THEN debit ELSE 0 END), 0) as c1In,
+          COALESCE(SUM(CASE WHEN responsibility_person = 'Cashier 1' THEN credit ELSE 0 END), 0) as c1Out,
+          COALESCE(SUM(CASE WHEN responsibility_person = 'Cashier 2' THEN debit ELSE 0 END), 0) as c2In,
+          COALESCE(SUM(CASE WHEN responsibility_person = 'Cashier 2' THEN credit ELSE 0 END), 0) as c2Out
+        FROM pm_cashier_book WHERE fy = ?
+      `).bind(pmFy).first() || {};
+
+      const totIn = parseFloat(fbRes.totalIn || 0), totOut = parseFloat(fbRes.totalOut || 0);
+      const c1In = parseFloat(fbRes.c1In || 0), c1Out = parseFloat(fbRes.c1Out || 0);
+      const c2In = parseFloat(fbRes.c2In || 0), c2Out = parseFloat(fbRes.c2Out || 0);
+
+      allStats = { totalRows: parseInt(fbRes.totalRows || 0, 10), totalIn: totIn, totalOut: totOut, balance: totIn - totOut };
+      c1Stats = { totalRows: 0, totalIn: c1In, totalOut: c1Out, balance: c1In - c1Out };
+      c2Stats = { totalRows: 0, totalIn: c2In, totalOut: c2Out, balance: c2In - c2Out };
+    }
+
+    const activeScopeStats = respFilter === 'Cashier 1' ? c1Stats : (respFilter === 'Cashier 2' ? c2Stats : allStats);
+    const totalRows = (hasFilter || !metaBundle.found)
+      ? parseInt(countRes?.c || 0, 10)
+      : activeScopeStats.totalRows;
+
+    return {
+      success: true,
+      data: rawRows.map(r => ({ ...r, vrNo: r.vr_no || '', uniqueId: r.uniqueid })),
+      totalRows,
+      page,
+      limit,
+      stats: {
+        totalIn: activeScopeStats.totalIn,
+        totalOut: activeScopeStats.totalOut,
+        balance: activeScopeStats.balance,
+        totalRows,
+        allTotalIn: allStats.totalIn,
+        allTotalOut: allStats.totalOut,
+        allBalance: allStats.balance,
+        allEntriesCount: allStats.totalRows,
+        cashier1: c1Stats,
+        cashier2: c2Stats,
+        todayIn,
+        todayOut,
+        todayBalance,
+        todayDate: todayStr
+      }
+    };
   } catch (err) {
     return { success: false, message: err.message };
   }
@@ -685,15 +1228,68 @@ export async function savePmCashierBookEntry(db, session, body) {
     const pmcUniqueId = `PMC_${rawCore}`;
     const stmUniqueId = `STM_${rawCore}`;
 
-    // 🛡️ IDEMPOTENCY GUARD: ဤ uniqueid ဖြင့် D1 တွင် စာရင်း ရှိနှင့်ပြီးသားဖြစ်ပါက Duplicate (၂ ကြောင်း) မဖြစ်စေရန် Return ပေးသည်
-    const existingPmc = await db.prepare("SELECT id, vr_no FROM pm_cashier_book WHERE uniqueid = ?").bind(pmcUniqueId).first();
-    if (existingPmc && !body.isUpdate) {
-      return {
-        success: true,
-        message: "ဤစာရင်းသည် D1 Database ထဲတွင် ရှိနှင့်ပြီးသား ဖြစ်ပါသည်။ (Duplicate Prevented)",
-        uniqueId: pmcUniqueId,
-        vrNo: existingPmc.vr_no || body.vrNo || ''
-      };
+    // 🛡️ 1. IDEMPOTENCY GUARD & FETCH EXISTING (Validate BEFORE Delete!)
+    const existingPmc = await db.prepare(
+      "SELECT id, no, vr_no, fy, date, category, responsibility_person, debit, credit FROM pm_cashier_book WHERE uniqueid = ?"
+    ).bind(pmcUniqueId).first();
+
+    let preservedPmcNo = null;
+    let preservedPmcVrNo = null;
+    let preservedStmNo = null;
+
+    let oldPmcDate = null;
+    let oldPmcFy = null;
+    let oldPmcNo = null;
+    let oldPmcResp = null;
+    let oldPmcCredit = 0;
+    let oldPmcDebit = 0;
+
+    let oldStudentId = null;
+    let oldStmNo = null;
+    let oldStmDate = null;
+    let oldStmCredit = 0;
+
+    if (existingPmc) {
+      if (!body.isUpdate) {
+        return {
+          success: true,
+          message: "ဤစာရင်းသည် D1 Database ထဲတွင် ရှိနှင့်ပြီးသား ဖြစ်ပါသည်။ (Duplicate Prevented)",
+          uniqueId: pmcUniqueId,
+          vrNo: existingPmc.vr_no || body.vrNo || ''
+        };
+      }
+
+      const role = session?.role || '';
+      const isCashierRole = (role === 'pm_cashier1' || role === 'pm_cashier2');
+      const todayStr = getMyanmarDateString();
+      if (!isCashierRole || existingPmc.date !== todayStr || existingPmc.category === 'Float Receive') {
+        return {
+          success: false,
+          message: "ပြင်ဆင်ခွင့် မရှိပါ! ယနေ့ရက်စွဲအတွင်း သက်ဆိုင်ရာ PM Cashier ကိုယ်တိုင်သာ ပြင်ဆင်ခွင့်ရှိပါသည်။"
+        };
+      }
+
+      oldPmcDate = existingPmc.date || entryDate;
+      oldPmcFy = existingPmc.fy ? normalizeFyStr(existingPmc.fy) : fy;
+      oldPmcNo = existingPmc.no ? parseInt(existingPmc.no, 10) : null;
+      oldPmcResp = existingPmc.responsibility_person || '';
+      oldPmcDebit = parseFloat(existingPmc.debit || 0);
+      oldPmcCredit = parseFloat(existingPmc.credit || 0);
+      if (oldPmcFy === fy && oldPmcNo) preservedPmcNo = oldPmcNo;
+      preservedPmcVrNo = existingPmc.vr_no || null;
+
+      const existingStm = await db.prepare(
+        "SELECT id, no, fy, date, student_id, credit FROM student_money WHERE uniqueid IN (?, ?)"
+      ).bind(stmUniqueId, pmcUniqueId).first();
+
+      if (existingStm) {
+        oldStmDate = existingStm.date || oldPmcDate;
+        oldStmNo = existingStm.no ? parseInt(existingStm.no, 10) : null;
+        oldStudentId = existingStm.student_id ? parseInt(existingStm.student_id, 10) : null;
+        oldStmCredit = parseFloat(existingStm.credit || 0);
+        const exStmCleanFy = existingStm.fy ? String(existingStm.fy).replace(/^FY\s*/i, '') : cleanFy;
+        if (exStmCleanFy === cleanFy && oldStmNo) preservedStmNo = oldStmNo;
+      }
     }
 
     const category = body.category || 'PM Withdraw';
@@ -720,41 +1316,36 @@ export async function savePmCashierBookEntry(db, session, body) {
       }
     }
 
-    // 🚀 BATCH VERIFICATION (Cashier Float & Student Overdraft Lookups)
-    const verifyQueries = [
-      db.prepare("SELECT COALESCE(SUM(debit - credit), 0) as bal FROM pm_cashier_book WHERE fy IN (?, ?) AND responsibility_person = ?").bind(cleanFy, `FY ${cleanFy}`, respPerson)
-    ];
-
-    if (category === 'PM Withdraw' && (studentId > 0 || stuFyid)) {
-      verifyQueries.push(
-        db.prepare(`
-          SELECT COALESCE(SUM(debit - credit), 0) as bal 
-          FROM student_money 
-          WHERE fy IN (?, ?) 
-            AND (
-              student_id = ? 
-              OR CAST(student_id AS TEXT) = ? 
-              OR (fyid IS NOT NULL AND fyid != '' AND fyid = ?)
-            )
-        `).bind(cleanFy, `FY ${cleanFy}`, studentId || 0, String(studentId || 0), stuFyid)
-      );
+    // 🚀 2. O(1) OVERDRAFT VERIFICATION (Uses `ledger_meta_stats` + `student_wallet_balances`)
+    const cashierMeta = await readLedgerMetaRow(db, `pm_cashier_book:${respPerson}`, fy);
+    let curCashierBal = 0;
+    if (cashierMeta.found) {
+      curCashierBal = cashierMeta.totalDebit - cashierMeta.totalCredit;
+    } else {
+      const fallbackPm = await db.prepare(
+        `SELECT COALESCE(SUM(debit - credit), 0) as bal FROM pm_cashier_book WHERE fy = ? AND responsibility_person = ?`
+      ).bind(fy, respPerson).first();
+      curCashierBal = parseFloat(fallbackPm?.bal || 0);
     }
 
-    const verifyRes = await db.batch(verifyQueries);
-    const curCashierBal = parseFloat(verifyRes[0]?.results[0]?.bal || 0);
+    if (existingPmc && oldPmcFy === fy && oldPmcResp === respPerson) {
+      curCashierBal = curCashierBal - oldPmcDebit + oldPmcCredit;
+    }
 
-    // 🛡️ CASHIER FLOAT OVERDRAFT GUARD
-    if (credit > 0 && credit > curCashierBal) {
+    if (credit > 0 && credit > Math.round(curCashierBal * 100) / 100) {
       return {
         success: false,
         message: `${respPerson} တွင် ငွေသားလက်ကျန် (${curCashierBal.toLocaleString('en-US')} MMK) သာ ရှိသဖြင့် (${credit.toLocaleString('en-US')} MMK) ထုတ်ပေး/ပြန်လွှဲခွင့် မပြုပါ!`
       };
     }
 
-    // 🛡️ STUDENT WALLET OVERDRAFT GUARD
-    if (category === 'PM Withdraw' && (studentId > 0 || stuFyid) && credit > 0) {
-      const curStuBal = parseFloat(verifyRes[1]?.results[0]?.bal || 0);
-      if (credit > curStuBal) {
+    if (category === 'PM Withdraw' && studentId > 0 && credit > 0) {
+      const walletRes = await getStudentWalletBalance(db, { fy: cleanFy, studentId });
+      let curStuBal = parseFloat(walletRes?.data?.netBalance || 0);
+      if (existingPmc && oldStudentId === studentId) {
+        curStuBal += oldStmCredit;
+      }
+      if (credit > Math.round(curStuBal * 100) / 100) {
         return {
           success: false,
           message: `မုန့်ဖိုးထုတ်ပေးခွင့် မပြုပါ! ကျောင်းသားတွင် လက်ရှိမုန့်ဖိုးလက်ကျန် (${curStuBal.toLocaleString('en-US')} MMK) သာ ရှိသဖြင့် (${credit.toLocaleString('en-US')} MMK) ပိုမိုထုတ်ယူခွင့် မရှိပါ။`
@@ -762,9 +1353,17 @@ export async function savePmCashierBookEntry(db, session, body) {
       }
     }
 
-    const noPm = await generateFyNo(db, 'pm_cashier_book', fy);
-    const vrPm = body.vrNo || await generateVoucherNo(db, 'pm_cashier_book', 'PMC', entryDate);
+    const noPm = preservedPmcNo || await generateFyNo(db, 'pm_cashier_book', fy);
+    const vrPm = preservedPmcVrNo || body.vrNo || await generateVoucherNo(db, 'pm_cashier_book', 'PMC', entryDate);
+
+    // 🛡️ 3. ATOMIC BATCH (Delete old + Insert new)
     const batchStatements = [];
+    if (existingPmc) {
+      batchStatements.push(
+        db.prepare("DELETE FROM pm_cashier_book WHERE uniqueid IN (?, ?)").bind(pmcUniqueId, stmUniqueId),
+        db.prepare("DELETE FROM student_money WHERE uniqueid IN (?, ?)").bind(stmUniqueId, pmcUniqueId)
+      );
+    }
 
     batchStatements.push(
       db.prepare(`INSERT INTO pm_cashier_book (no, date, responsibility_person, category, description, method, debit, credit, balances, vr_no, my, fy, created_by, uniqueid) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`)
@@ -772,7 +1371,7 @@ export async function savePmCashierBookEntry(db, session, body) {
     );
 
     if (category === 'PM Withdraw' && studentId > 0 && credit > 0) {
-      const noStu = await generateFyNo(db, 'student_money', cleanFy);
+      const noStu = preservedStmNo || await generateFyNo(db, 'student_money', cleanFy);
       const stuName = body.studentName ? `[${stuFyid}] ${body.studentName}` : `[ID ${studentId}]`;
       const desc = `[PM Cashier - ${respPerson}] Withdraw: ${finalDescription}`.trim();
 
@@ -781,7 +1380,7 @@ export async function savePmCashierBookEntry(db, session, body) {
           .bind(noStu, entryDate, cleanFy, studentId, stuFyid, stuName, body.studentClass || '', body.method || 'Cash', credit, desc, session?.name || 'PM Cashier', stmUniqueId)
       );
     } else if (category === 'Return to Finance' && credit > 0) {
-      const noStu = await generateFyNo(db, 'student_money', cleanFy);
+      const noStu = preservedStmNo || await generateFyNo(db, 'student_money', cleanFy);
       const desc = `[PM Cashier] Return Cash from ${respPerson}: ${body.description || ''}`.trim();
 
       batchStatements.push(
@@ -792,9 +1391,19 @@ export async function savePmCashierBookEntry(db, session, body) {
 
     await db.batch(batchStatements);
 
-    await recalculateLedgerBalances(db, 'pm_cashier_book', fy, entryDate);
-    if (category === 'PM Withdraw') {
-      await recalculateLedgerBalances(db, 'student_money', cleanFy, entryDate, { studentId });
+    // ⚡ 4. INCREMENTAL RECALC
+    if (oldPmcFy && oldPmcFy !== fy) {
+      await recalculateLedgerBalances(db, 'pm_cashier_book', oldPmcFy, oldPmcDate, oldPmcNo ? { fromNo: oldPmcNo + 1 } : {});
+    }
+    const minPmcDate = (oldPmcDate && oldPmcDate < entryDate) ? oldPmcDate : entryDate;
+    await recalculateLedgerBalances(db, 'pm_cashier_book', fy, minPmcDate, { fromNo: noPm });
+
+    if (oldStudentId && oldStudentId !== studentId) {
+      await recalculateLedgerBalances(db, 'student_money', cleanFy, oldStmDate || entryDate, { studentId: oldStudentId });
+    }
+    if (category === 'PM Withdraw' && studentId > 0) {
+      const minStmDate = (oldStmDate && oldStmDate < entryDate) ? oldStmDate : entryDate;
+      await recalculateLedgerBalances(db, 'student_money', cleanFy, minStmDate, { studentId });
     }
 
     return { success: true, uniqueId: pmcUniqueId, vrNo: vrPm };
@@ -806,13 +1415,13 @@ export async function deletePmCashierBookEntry(db, session, body) {
     const uid = body.uniqueId;
     if (!uid) return { success: false, message: "Unique ID မပါဝင်ပါ။" };
 
-    const existing = await db.prepare("SELECT fy, date, category, responsibility_person, uniqueid FROM pm_cashier_book WHERE uniqueid = ?").bind(uid).first();
+    const existing = await db.prepare(
+      "SELECT no, fy, date, category, responsibility_person, uniqueid FROM pm_cashier_book WHERE uniqueid = ?"
+    ).bind(uid).first();
     if (!existing) return { success: false, message: "ဖျက်မည့် စာရင်း ရှာမတွေ့ပါ။" };
 
     const role = session?.role || '';
     const isCashierRole = (role === 'pm_cashier1' || role === 'pm_cashier2');
-
-    // 🎯 FEATURE: pm_cashier သာလျှင် မြန်မာစံတော်ချိန် ည ၁၂ နာရီမကျော်မီ (Today) ဖျက်ခွင့်ရှိမည်။ Admin အပါအဝင် အခြားမည်သူမျှ ဖျက်ခွင့် မရှိပါ။
     const todayStr = getMyanmarDateString();
 
     if (!isCashierRole) {
@@ -821,21 +1430,18 @@ export async function deletePmCashierBookEntry(db, session, body) {
         message: "ဖျက်ခွင့် မရှိပါ! ဤစာရင်းအား သက်ဆိုင်ရာ PM Cashier ကိုယ်တိုင်မှလွဲ၍ မည်သူမျှ (Admin အပါအဝင်) ဖျက်ခွင့် မရှိပါ။"
       };
     }
-
     if (existing.date !== todayStr) {
       return {
         success: false,
         message: "ဖျက်ခွင့် မရှိပါ! နေ့စဥ်စာရင်းချုပ်ပြီး နောက်နေ့သို့ ကူးပြောင်းသွားသော စာရင်းဟောင်းများကို မည်သူမှ ဖျက်ပိုင်ခွင့် မရှိတော့ပါ။"
       };
     }
-
     if (existing.category === 'Float Receive') {
       return {
         success: false,
         message: "ငွေလွှဲခွင့် မပြုပါ! Finance မှ လွှဲပေးထားသော အရင်းငွေစာရင်း (Float Receive) ကို ငွေကိုင်မှ ဖျက်ပိုင်ခွင့် လုံးဝမရှိပါ။ Finance သို့ ဆက်သွယ်ပါ။"
       };
     }
-
     if (role === 'pm_cashier1' && existing.responsibility_person !== 'Cashier 1') {
       return { success: false, message: "Cashier 1 ၏ စာရင်း မဟုတ်သဖြင့် ဖျက်ခွင့်မရှိပါ။" };
     }
@@ -845,17 +1451,32 @@ export async function deletePmCashierBookEntry(db, session, body) {
 
     const coreId = uid.replace(/^(STM_|PMC_|CAN_|POS_|SETTLE_)+/i, '');
     const exactKeys = [uid, coreId, `STM_${coreId}`, `PMC_${coreId}`, `STM_PMC_${coreId}`, `PMC_STM_${coreId}`];
+    const placeholders = exactKeys.map(() => '?').join(',');
 
-    const batchStatements = [
-      db.prepare(`DELETE FROM pm_cashier_book WHERE uniqueid IN (${exactKeys.map(() => '?').join(',')})`).bind(...exactKeys),
-      db.prepare(`DELETE FROM student_money WHERE uniqueid IN (${exactKeys.map(() => '?').join(',')})`).bind(...exactKeys)
-    ];
+    const linkedStm = await db.prepare(
+      `SELECT no, student_id FROM student_money WHERE uniqueid IN (${placeholders}) LIMIT 1`
+    ).bind(...exactKeys).first();
 
-    await db.batch(batchStatements);
+    await db.batch([
+      db.prepare(`DELETE FROM pm_cashier_book WHERE uniqueid IN (${placeholders})`).bind(...exactKeys),
+      db.prepare(`DELETE FROM student_money WHERE uniqueid IN (${placeholders})`).bind(...exactKeys)
+    ]);
 
-    const cleanFy = existing.fy ? existing.fy.replace(/^FY\s*/i, '') : '';
-    await recalculateLedgerBalances(db, 'pm_cashier_book', `FY ${cleanFy}`, existing.date);
-    await recalculateLedgerBalances(db, 'student_money', cleanFy, existing.date);
+    const cleanFy = existing.fy ? existing.fy.replace(/^FY\s*/i, '') : getCurrentAcademicYear();
+    const pmNextNo = (existing.no && parseInt(existing.no, 10) > 0) ? parseInt(existing.no, 10) + 1 : null;
+    await recalculateLedgerBalances(db, 'pm_cashier_book', `FY ${cleanFy}`, existing.date, pmNextNo ? { fromNo: pmNextNo } : {});
+
+    if (linkedStm) {
+      const stmNextNo = (linkedStm.no && parseInt(linkedStm.no, 10) > 0) ? parseInt(linkedStm.no, 10) + 1 : null;
+      if (linkedStm.student_id !== null) {
+        await recalculateLedgerBalances(db, 'student_money', cleanFy, existing.date, {
+          studentId: linkedStm.student_id,
+          ...(stmNextNo ? { fromNo: stmNextNo } : {})
+        });
+      } else if (stmNextNo) {
+        await recalculateLedgerBalances(db, 'student_money', cleanFy, null, { fromNo: stmNextNo });
+      }
+    }
 
     return { success: true };
   } catch (err) {
@@ -864,15 +1485,18 @@ export async function deletePmCashierBookEntry(db, session, body) {
 }
 
 // ==============================================================================
-// 💡 3. CANTEEN BOOK (WITH SETTLEMENT ATOMIC CASCADE CLEANUP)
+// 💡 3. CANTEEN BOOK (WITH O(1) WALLET GUARD & ATOMIC CASCADE CLEANUP)
 // ==============================================================================
 
 export async function getCanteenBookData(db, body) {
   try {
-    const fy = normalizeFyStr(body.fy || getCurrentAcademicYear()).replace(/^FY\s*/i, '');
-    const query = `SELECT * FROM canteen_book WHERE fy IN (?, ?) ORDER BY CAST(no AS INTEGER) DESC, id DESC LIMIT 500`;
-    const res = await db.prepare(query).bind(fy, `FY ${fy}`).all();
-    return { success: true, data: (res.results || []).map(r => ({ ...r, uniqueId: r.uniqueid })) };
+    const cleanFy = normalizeFyStr(body.fy || getCurrentAcademicYear()).replace(/^FY\s*/i, '');
+    const canFy = `FY ${cleanFy}`;
+    const res = await db.prepare(
+      `SELECT id, no, date, category, description, method, debit, credit, balances, vr_no, my, fy, created_by, created_at, uniqueid, is_locked
+       FROM canteen_book WHERE fy = ? ORDER BY no DESC, id DESC LIMIT 500`
+    ).bind(canFy).all();
+    return { success: true, data: (res.results || []).map(r => ({ ...r, vrNo: r.vr_no || '', uniqueId: r.uniqueid })) };
   } catch (err) { return { success: false, message: err.message }; }
 }
 
@@ -888,7 +1512,6 @@ export async function saveCanteenBookEntry(db, session, body) {
     const canUniqueId = `CAN_${rawCore}`;
     const stmUniqueId = `STM_${rawCore}`;
 
-    // 🛡️ IDEMPOTENCY GUARD: ဤ uniqueid ဖြင့် D1 တွင် စာရင်း ရှိနှင့်ပြီးသားဖြစ်ပါက Duplicate (၂ ကြောင်း) မဖြစ်စေရန် Return ပေးသည်
     const existingCan = await db.prepare("SELECT id, vr_no FROM canteen_book WHERE uniqueid = ?").bind(canUniqueId).first();
     if (existingCan && !body.isUpdate) {
       return {
@@ -905,13 +1528,10 @@ export async function saveCanteenBookEntry(db, session, body) {
 
     if (debit <= 0) return { success: false, message: "ရောင်းရငွေ ပမာဏကို အတိအကျ ထည့်သွင်းပါ။" };
 
-    // 🛡️ CANTEEN POS OVERDRAFT GUARD (Zero-Latency Check)
+    // 🛡️ 1-Row Wallet Overdraft Check
     if (category === 'POS Sales' && studentId > 0) {
-      const stuBalRow = await db.prepare(
-        "SELECT COALESCE(SUM(debit - credit), 0) as bal FROM student_money WHERE fy IN (?, ?) AND student_id = ?"
-      ).bind(cleanFy, `FY ${cleanFy}`, studentId).first();
-
-      const curStuBal = parseFloat(stuBalRow?.bal || 0);
+      const walletRes = await getStudentWalletBalance(db, { fy: cleanFy, studentId });
+      const curStuBal = parseFloat(walletRes?.data?.netBalance || 0);
       if (debit > curStuBal) {
         return {
           success: false,
@@ -922,12 +1542,10 @@ export async function saveCanteenBookEntry(db, session, body) {
 
     const noCan = await generateFyNo(db, 'canteen_book', fy);
     const vrCan = body.vrNo || await generateVoucherNo(db, 'canteen_book', 'CAN', entryDate);
-    const batchStatements = [];
-
-    batchStatements.push(
+    const batchStatements = [
       db.prepare(`INSERT INTO canteen_book (no, date, category, description, method, debit, credit, balances, vr_no, my, fy, created_by, uniqueid) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)`)
         .bind(noCan, entryDate, category, body.description || '', body.method || 'Transfer', debit, vrCan, my, fy, session?.name || 'System', canUniqueId)
-    );
+    ];
 
     if (category === 'POS Sales' && studentId > 0) {
       const noStu = await generateFyNo(db, 'student_money', cleanFy);
@@ -942,7 +1560,7 @@ export async function saveCanteenBookEntry(db, session, body) {
 
     await db.batch(batchStatements);
 
-    await recalculateLedgerBalances(db, 'canteen_book', fy, entryDate);
+    await recalculateLedgerBalances(db, 'canteen_book', fy, entryDate, { fromNo: noCan });
     if (category === 'POS Sales' && studentId > 0) {
       await recalculateLedgerBalances(db, 'student_money', cleanFy, entryDate, { studentId });
     }
@@ -956,10 +1574,11 @@ export async function deleteCanteenBookEntry(db, session, body) {
     const uid = body.uniqueId;
     if (!uid) return { success: false, message: "Unique ID မပါဝင်ပါ။" };
 
-    const existing = await db.prepare("SELECT fy, date, category, description, uniqueid FROM canteen_book WHERE uniqueid = ?").bind(uid).first();
+    const existing = await db.prepare(
+      "SELECT no, fy, date, category, description, uniqueid FROM canteen_book WHERE uniqueid = ?"
+    ).bind(uid).first();
     if (!existing) return { success: false, message: "ဖျက်မည့် စာရင်း ရှာမတွေ့ပါ။" };
 
-    // 🎯 Phase 2: Mutation Policy Check
     const policy = verifyRecordMutationPolicy(session, existing.date);
     if (!policy.allowed) {
       return { success: false, message: policy.message };
@@ -967,30 +1586,36 @@ export async function deleteCanteenBookEntry(db, session, body) {
 
     const coreId = uid.replace(/^(STM_|PMC_|CAN_|POS_|SETTLE_|CAN_SETTLE_)+/i, '');
     const exactKeys = [
-      uid,
-      coreId,
-      `CAN_${coreId}`,
-      `STM_${coreId}`,
-      `STM_CAN_${coreId}`,
-      `POS_${coreId}`,
-      `SETTLE_${coreId}`,
-      `CAN_SETTLE_${coreId}`
+      uid, coreId, `CAN_${coreId}`, `STM_${coreId}`, `STM_CAN_${coreId}`,
+      `POS_${coreId}`, `SETTLE_${coreId}`, `CAN_SETTLE_${coreId}`
     ];
+    const placeholders = exactKeys.map(() => '?').join(',');
 
-    // 🎯 FIX: pos_sales_orders နှင့် canteen_settlements ပါ တစ်ပါတည်း cascade ဖျက်သိမ်းခြင်း
-    const batchStatements = [
-      db.prepare(`DELETE FROM canteen_book WHERE uniqueid IN (${exactKeys.map(() => '?').join(',')})`).bind(...exactKeys),
-      db.prepare(`DELETE FROM student_money WHERE uniqueid IN (${exactKeys.map(() => '?').join(',')})`).bind(...exactKeys),
-      db.prepare(`DELETE FROM pos_sales_orders WHERE uniqueid IN (${exactKeys.map(() => '?').join(',')})`).bind(...exactKeys),
-      db.prepare(`DELETE FROM canteen_settlements WHERE uniqueid IN (${exactKeys.map(() => '?').join(',')})`).bind(...exactKeys)
-    ];
+    const linkedStm = await db.prepare(
+      `SELECT no, student_id FROM student_money WHERE uniqueid IN (${placeholders}) LIMIT 1`
+    ).bind(...exactKeys).first();
 
-    await db.batch(batchStatements);
+    await db.batch([
+      db.prepare(`DELETE FROM canteen_book WHERE uniqueid IN (${placeholders})`).bind(...exactKeys),
+      db.prepare(`DELETE FROM student_money WHERE uniqueid IN (${placeholders})`).bind(...exactKeys),
+      db.prepare(`DELETE FROM pos_sales_orders WHERE uniqueid IN (${placeholders})`).bind(...exactKeys),
+      db.prepare(`DELETE FROM canteen_settlements WHERE uniqueid IN (${placeholders})`).bind(...exactKeys)
+    ]);
 
-    const cleanFy = existing.fy ? existing.fy.replace(/^FY\s*/i, '') : '';
-    await recalculateLedgerBalances(db, 'canteen_book', `FY ${cleanFy}`, existing.date);
-    if (existing.category === 'POS Sales') {
-      await recalculateLedgerBalances(db, 'student_money', cleanFy, existing.date);
+    const cleanFy = existing.fy ? existing.fy.replace(/^FY\s*/i, '') : getCurrentAcademicYear();
+    const canNextNo = (existing.no && parseInt(existing.no, 10) > 0) ? parseInt(existing.no, 10) + 1 : null;
+    await recalculateLedgerBalances(db, 'canteen_book', `FY ${cleanFy}`, existing.date, canNextNo ? { fromNo: canNextNo } : {});
+
+    if (linkedStm) {
+      const stmNextNo = (linkedStm.no && parseInt(linkedStm.no, 10) > 0) ? parseInt(linkedStm.no, 10) + 1 : null;
+      if (linkedStm.student_id !== null) {
+        await recalculateLedgerBalances(db, 'student_money', cleanFy, existing.date, {
+          studentId: linkedStm.student_id,
+          ...(stmNextNo ? { fromNo: stmNextNo } : {})
+        });
+      } else if (stmNextNo) {
+        await recalculateLedgerBalances(db, 'student_money', cleanFy, null, { fromNo: stmNextNo });
+      }
     }
 
     return { success: true };
@@ -998,23 +1623,18 @@ export async function deleteCanteenBookEntry(db, session, body) {
 }
 
 // ==============================================================================
-// 💡 4. SPMMS RECONCILIATION AUDIT ENGINE
+// 💡 4. SPMMS RECONCILIATION AUDIT ENGINE (2-Row Meta Stats Read!)
 // ==============================================================================
 
 export async function getSpmmsReconciliation(db, body) {
   try {
-    const fy = normalizeFyStr(body.fy || getCurrentAcademicYear()).replace(/^FY\s*/i, '');
+    const cleanFy = normalizeFyStr(body.fy || getCurrentAcademicYear()).replace(/^FY\s*/i, '');
+    const meta = await getSchoolAndPmBalancesFast(db, cleanFy);
 
-    const [stuBalRes, pmBalRes] = await db.batch([
-      db.prepare("SELECT COALESCE(SUM(debit - credit), 0) as bal FROM student_money WHERE fy IN (?, ?) AND student_id IS NOT NULL").bind(fy, `FY ${fy}`),
-      db.prepare("SELECT COALESCE(SUM(debit - credit), 0) as bal FROM pm_cashier_book WHERE fy IN (?, ?)").bind(fy, `FY ${fy}`)
-    ]);
-
-    const totalVirtual = parseFloat(stuBalRes.results[0]?.bal || 0);
-    const totalCashier = parseFloat(pmBalRes.results[0]?.bal || 0);
-
-    const totalFinance = totalVirtual - totalCashier;
-    const totalPhysicalCash = totalFinance + totalCashier;
+    const totalVirtual = meta.schoolTrustBal;
+    const totalCashier = meta.pmCashierCash;
+    const totalFinance = Math.round((totalVirtual - totalCashier) * 100) / 100;
+    const totalPhysicalCash = Math.round((totalFinance + totalCashier) * 100) / 100;
 
     const variance = totalVirtual - totalPhysicalCash;
     const isMatched = Math.abs(variance) < 0.01;
