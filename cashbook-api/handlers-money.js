@@ -48,9 +48,15 @@ async function readLedgerMetaRow(db, tableName, fy) {
         totalCredit: parseFloat(row.total_credit || 0)
       };
     }
-    const existsCheck = await db.prepare(`SELECT 1 as ok FROM ledger_meta_stats LIMIT 1`).first();
-    if (existsCheck) {
-      return { found: true, totalRows: 0, totalDebit: 0, totalCredit: 0 };
+    // 🛡️ FIX Bug #2: သက်ဆိုင်ရာ baseTable အတွက် Backfill ရှိမှသာ 0 ဟု အတည်ယူမည် (အခြား table ရှိရုံဖြင့် False-Zero မပြန်စေရန်)
+    const baseTable = String(tableName || '').split(':')[0];
+    if (baseTable) {
+      const existsCheck = await db.prepare(
+        `SELECT 1 as ok FROM ledger_meta_stats WHERE table_name = ? OR table_name LIKE ? LIMIT 1`
+      ).bind(baseTable, `${baseTable}:%`).first();
+      if (existsCheck) {
+        return { found: true, totalRows: 0, totalDebit: 0, totalCredit: 0 };
+      }
     }
   } catch (e) { }
   return { found: false };
@@ -764,7 +770,7 @@ export async function getStudentMoneySummary(db, body) {
 }
 
 /**
- * 💡 Save / Update Student Money Entry (100% Atomic Validation-First Batch + Full Recalc)
+ * 💡 Save / Update Student Money Entry (100% Atomic Validation-First Batch + Security & Negative-Balance Guards)
  */
 export async function saveStudentMoneyEntry(db, session, body) {
   try {
@@ -775,14 +781,25 @@ export async function saveStudentMoneyEntry(db, session, body) {
     const fy = normalizeFyStr(body.fy || computeAcademicFy(entryDate));
     const cleanFy = fy.replace(/^FY\s*/i, '');
 
-    const rawCore = body.uniqueId ? String(body.uniqueId).trim().replace(/^(STM_|PMC_|CAN_)+/i, '') : generateUniqueId('').replace(/^_/, '');
+    const rawInputUid = body.uniqueId ? String(body.uniqueId).trim() : '';
+    const rawCore = rawInputUid ? rawInputUid.replace(/^(STM_|PMC_|CAN_|POS_)+/i, '') : generateUniqueId('').replace(/^_/, '');
     const stmUniqueId = `STM_${rawCore}`;
     const pmcUniqueId = `PMC_${rawCore}`;
 
-    // 🛡️ 1. IDEMPOTENCY GUARD & FETCH EXISTING RECORD (No Delete Yet — Zero Data Loss on Validation Failure!)
-    const existingStm = await db.prepare(
-      "SELECT id, no, fy, date, student_id, debit, credit FROM student_money WHERE uniqueid = ?"
-    ).bind(stmUniqueId).first();
+    // 🛡️ 1. IDEMPOTENCY GUARD & FETCH EXISTING RECORD (Checks both rawInputUid & stmUniqueId)
+    const existingStm = rawInputUid
+      ? await db.prepare(
+          `SELECT id, no, fy, date, student_id, fyid, class, debit, credit, remark, created_by, uniqueid
+           FROM student_money
+           WHERE uniqueid = ? OR uniqueid = ?
+           LIMIT 1`
+        ).bind(rawInputUid, stmUniqueId).first()
+      : await db.prepare(
+          `SELECT id, no, fy, date, student_id, fyid, class, debit, credit, remark, created_by, uniqueid
+           FROM student_money
+           WHERE uniqueid = ?
+           LIMIT 1`
+        ).bind(stmUniqueId).first();
 
     let preservedStmNo = null;
     let preservedPmcNo = null;
@@ -806,11 +823,51 @@ export async function saveStudentMoneyEntry(db, session, body) {
         return {
           success: true,
           message: "ဤစာရင်းသည် D1 Database ထဲတွင် ရှိနှင့်ပြီးသား ဖြစ်ပါသည်။ (Duplicate Prevented)",
-          uniqueId: stmUniqueId
+          uniqueId: existingStm.uniqueid || stmUniqueId
         };
       }
+
       const policy = verifyRecordMutationPolicy(session, existingStm.date);
       if (!policy.allowed) return { success: false, message: policy.message };
+
+      // 🛡️ FIX Bug #6 (Guard 1A): PM Cashier စာရင်းများကို Student Money မှ Edit လုပ်ခွင့် ပိတ်ပင်ခြင်း
+      const exRemark = String(existingStm.remark || '');
+      const exCreatedBy = String(existingStm.created_by || '');
+      const exClass = String(existingStm.class || '');
+      const exFyid = String(existingStm.fyid || '').toUpperCase();
+      const exUid = String(existingStm.uniqueid || '');
+
+      const isFinanceTransfer = exRemark.startsWith('[Finance Transfer]');
+      const isPmCashierTransaction = !isFinanceTransfer && (
+        exRemark.includes('[PM Cashier') ||
+        exCreatedBy.includes('PM Cashier') ||
+        exClass.includes('Vault Return') ||
+        exFyid === 'RETURN'
+      );
+
+      if (isPmCashierTransaction) {
+        return {
+          success: false,
+          message: "ပြင်ဆင်ခွင့် မရှိပါ! PM Cashier (Cashier 1 / Cashier 2) စာရင်းများကို သက်ဆိုင်ရာ ငွေကိုင်ကိုယ်တိုင်မှသာ pm_cashier.html တွင် ည ၁၂ နာရီမတိုင်မီ ပြင်ဆင်ခွင့်ရှိပြီး၊ Student Money စာအုပ်မှ ပြင်ဆင်ပိုင်ခွင့် မရှိပါ။"
+        };
+      }
+
+      // 🛡️ FIX Bug #6 (Guard 1B): Canteen POS Sales စာရင်းများကို Student Money မှ တိုက်ရိုက် Edit လုပ်ခွင့် ပိတ်ပင်ခြင်း
+      const isCanteenPosTransaction =
+        exRemark.includes('[Canteen') ||
+        exRemark.includes('POS Sales') ||
+        exRemark.includes('Canteen POS') ||
+        exUid.startsWith('STM_CAN_') ||
+        exUid.startsWith('STM_POS_') ||
+        exUid.startsWith('POS_') ||
+        exUid.startsWith('CAN_');
+
+      if (isCanteenPosTransaction) {
+        return {
+          success: false,
+          message: "ပြင်ဆင်ခွင့် မရှိပါ! Canteen POS အရောင်းစာရင်းများကို Student Money စာအုပ်မှ တိုက်ရိုက်ပြင်ဆင်ခွင့် မရှိပါ။"
+        };
+      }
 
       oldStmDate = existingStm.date || entryDate;
       oldStmCleanFy = existingStm.fy ? String(existingStm.fy).replace(/^FY\s*/i, '') : cleanFy;
@@ -852,11 +909,33 @@ export async function saveStudentMoneyEntry(db, session, body) {
       rawType.toLowerCase().includes('pm cashier') ||
       rawType.toLowerCase().includes('အရင်းလွှဲ');
 
+    // 🛡️ FIX Bug #6 (Guard 2B): မူလ Deposit စာရင်းကို အခြား Student / အခြား FY / Transfer သို့ ပြောင်းလဲပါက
+    // မူလကျောင်းသား၏ Wallet လက်ကျန် အနုတ် (< 0) မဖြစ်စေရန် စစ်ဆေးခြင်း
+    if (
+      existingStm &&
+      oldStudentId &&
+      oldStudentId > 0 &&
+      oldStmDebit > oldStmCredit &&
+      (isTransfer || oldStudentId !== studentId || oldStmCleanFy !== cleanFy)
+    ) {
+      const oldWalletRes = await getStudentWalletBalance(db, { fy: oldStmCleanFy, studentId: oldStudentId });
+      const oldStuCurBal = parseFloat(oldWalletRes?.data?.netBalance || 0);
+      const projectedOldStuBal = Math.round((oldStuCurBal - oldStmDebit + oldStmCredit) * 100) / 100;
+      if (projectedOldStuBal < 0) {
+        return {
+          success: false,
+          message: `ပြင်ဆင်ခွင့် မပြုပါ! မူလကျောင်းသား (ID ${oldStudentId}) သည် ဤအပ်ငွေထဲမှ အသုံးပြုပြီးဖြစ်သဖြင့် ပြောင်းလဲပါက လက်ကျန်ငွေ အနုတ် (${projectedOldStuBal.toLocaleString('en-US')} MMK) ဖြစ်သွားပါမည်။`
+        };
+      }
+    }
+
     const batchStatements = [];
     if (existingStm) {
+      const delKeys = Array.from(new Set([existingStm.uniqueid, stmUniqueId, pmcUniqueId].filter(Boolean)));
+      const delPlaceholders = delKeys.map(() => '?').join(', ');
       batchStatements.push(
-        db.prepare("DELETE FROM student_money WHERE uniqueid IN (?, ?)").bind(stmUniqueId, pmcUniqueId),
-        db.prepare("DELETE FROM pm_cashier_book WHERE uniqueid IN (?, ?)").bind(pmcUniqueId, stmUniqueId)
+        db.prepare(`DELETE FROM student_money WHERE uniqueid IN (${delPlaceholders})`).bind(...delKeys),
+        db.prepare(`DELETE FROM pm_cashier_book WHERE uniqueid IN (${delPlaceholders})`).bind(...delKeys)
       );
     }
 
@@ -925,13 +1004,27 @@ export async function saveStudentMoneyEntry(db, session, body) {
       } else {
         credit = 0;
         if (debit <= 0) return { success: false, message: "အပ်ငွေ (Deposit) ပမာဏ ထည့်သွင်းပေးပါ။" };
+
+        // 🛡️ FIX Bug #6 (Guard 2A): Deposit ပမာဏကို Edit ဖြင့် လျှော့ချပါက ကျောင်းသားလက်ကျန် အနုတ် (< 0) မဖြစ်စေရန် စစ်ဆေးခြင်း
+        if (existingStm && oldStmCleanFy === cleanFy && oldStudentId === studentId && oldStmDebit > debit) {
+          const walletRes = await getStudentWalletBalance(db, { fy: cleanFy, studentId });
+          const curStuBal = parseFloat(walletRes?.data?.netBalance || 0);
+          const projectedBal = Math.round((curStuBal - oldStmDebit + oldStmCredit + debit) * 100) / 100;
+          if (projectedBal < 0) {
+            return {
+              success: false,
+              message: `အပ်ငွေလျှော့ချခွင့် မပြုပါ! ကျောင်းသားသည် အသုံးပြုပြီးဖြစ်သဖြင့် (${debit.toLocaleString('en-US')} MMK) သို့ လျှော့ချပါက လက်ကျန်ငွေ အနုတ် (${projectedBal.toLocaleString('en-US')} MMK) ဖြစ်သွားပါမည်။`
+            };
+          }
+        }
       }
 
       const noStu = preservedStmNo || await generateFyNo(db, 'student_money', cleanFy);
       const cleanStuName = String(body.name || '').replace(/^(\[[^\]]+\]\s*)+/, '').trim();
       const stuName = cleanStuName ? `[${body.fyid || 'ID ' + studentId}] ${cleanStuName}` : `[ID ${studentId}]`;
       const prefix = rawType.toLowerCase().includes('withdraw') ? '[Finance] Withdraw' : '[Finance] Deposit';
-      const remark = `${prefix}: ${body.remark || ''}`.trim();
+      const rawRemarkClean = String(body.remark || '').replace(/^\[Finance\]\s*(Deposit|Withdraw)\s*:\s*/i, '').trim();
+      const remark = `${prefix}: ${rawRemarkClean}`.trim();
 
       batchStatements.push(
         db.prepare(`INSERT INTO student_money (no, date, fy, student_id, fyid, fyid_name, class, method, debit, credit, balances, remark, created_by, uniqueid) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`)
