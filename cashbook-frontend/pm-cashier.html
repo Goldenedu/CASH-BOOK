@@ -22,8 +22,9 @@
   </style>
 
   <!-- 💡 ပင်မ ERP ၏ Config နှင့် API စနစ်များ ချိတ်ဆက်ခြင်း -->
-  <script src="js/config.js"></script>
-  <script src="js/api.js"></script>
+  <script src="js/config.js?v=20261204"></script>
+  <script src="js/api.js?v=20261204"></script>
+  <script src="js/app.js?v=20261204"></script>
 </head>
 
 <body class="text-slate-100 min-h-screen pb-24 select-none">
@@ -188,8 +189,10 @@
 
         <div class="space-y-1">
           <label class="font-bold text-rose-400 uppercase">ထုတ်ပေးမည့် ငွေပမာဏ (MMK)</label>
-          <input type="number" id="w-amount" placeholder="0" required
+          <input type="number" id="w-amount" oninput="updateWithdrawPendingBalance()" placeholder="0" required
             class="w-full bg-[#070e1c] border border-slate-700 rounded-xl px-3.5 py-3 text-xl font-mono font-black text-rose-400 text-right focus:border-rose-500 outline-none">
+          <!-- 🎯 Live Remaining / Pending Balance Indicator -->
+          <p id="w-pending-balance" class="hidden text-right text-[11px] font-mono font-bold text-emerald-400 pt-0.5 pr-1"></p>
         </div>
 
         <div class="space-y-1">
@@ -341,19 +344,22 @@
       const token = localStorage.getItem('golden_auth_token') || localStorage.getItem('token');
       if (!token) return true;
 
+      // ၁။ Login ဝင်စဉ်က စက်နာရီဖြင့် သိမ်းထားသော golden_token_expires_at ကို ဦးစားပေးစစ်သည်
       const expAt = localStorage.getItem('golden_token_expires_at');
       if (expAt) {
         const expTime = Number(expAt);
         if (!isNaN(expTime) && expTime > 0) {
           const expMs = expTime < 10000000000 ? expTime * 1000 : expTime;
-          if (Date.now() >= expMs) return true;
+          return Date.now() >= expMs;
         }
       }
 
+      // ၂။ Fallback: golden_token_expires_at မရှိမှသာ Base64-padded JWT exp ကို စစ်သည်
       try {
         const parts = token.split('.');
         if (parts.length === 3) {
-          const base64Url = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+          let base64Url = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+          while (base64Url.length % 4) base64Url += '=';
           const payload = JSON.parse(atob(base64Url));
           if (payload && payload.exp && Date.now() >= payload.exp * 1000) return true;
         }
@@ -361,6 +367,13 @@
 
       return false;
     }
+
+    // 🛡️ Mobile bfcache (Back/Forward Cache) မှ Stale Session ပြန်ပေါ်မလာစေရန် ကာကွယ်ခြင်း
+    window.addEventListener('pageshow', (event) => {
+      if (event.persisted) {
+        window.location.reload();
+      }
+    });
 
     var _isSessionRedirecting = false;
     function handleSessionExpired() {
@@ -389,6 +402,8 @@
     let gSession = null;
     let gCashierList = [];
     let gMatchedStudent = null;
+    let _pmLookupTimer = null;
+    let _isPmSubmitting = false;
 
     let gPmPage = 1;
     const gPmPageLimit = 20;
@@ -417,10 +432,22 @@
         logoutCashier(true);
         return;
       }
-      gSession = JSON.parse(userStr);
+
+      try {
+        gSession = JSON.parse(userStr);
+      } catch (e) {
+        logoutCashier(true);
+        return;
+      }
+
+      // 🎯 FIX: api.js မှ ဖတ်ယူမည့် window.AppState ကို Fresh Token ဖြင့် အမြဲ Sync လုပ်ပေးထားမည်
+      window.AppState = window.AppState || {};
+      window.AppState.authToken = token;
+      window.AppState.currentUser = gSession.username || gSession.name || '';
+      window.AppState.currentUserRole = gSession.role || localStorage.getItem('golden_user_role') || '';
 
       const titleEl = document.getElementById('pm-cashier-title');
-      const role = gSession.role;
+      const role = String(gSession.role || '').trim().toLowerCase();
       if (role === 'pm_cashier1') titleEl.textContent = 'PM CASHIER 1 (ငွေကိုင် ၁)';
       else if (role === 'pm_cashier2') titleEl.textContent = 'PM CASHIER 2 (ငွေကိုင် ၂)';
       else titleEl.textContent = gSession.name || 'PM CASHIER';
@@ -567,36 +594,124 @@
       loadPmCashierData();
     }
 
-    async function lookupStudent() {
+    async function deleteEntry(uid) {
+      if (!confirm("ဤစာရင်းအား ဖျက်မည်မှာ သေချာပါသလား?")) return;
+      try {
+        const res = await callApi('deletePmCashierBookEntry', { uniqueId: uid });
+        if (res && res.success) {
+          showToast("SUCCESS", "စာရင်း ဖျက်ပြီးပါပြီ။");
+          loadPmCashierData();
+        } else {
+          showToast("ERROR", res?.message || "ဖျက်ခွင့် မရှိပါ။");
+        }
+      } catch (err) {
+        if (!err.message?.includes("401") && !err.message?.includes("Session Expired")) {
+          showToast("ERROR", err.message);
+        }
+      }
+    }
+
+    // 🎯 Live Remaining / Pending Balance Calculator (Withdraw Input အောက်တွင် Real-time ပြသမည်)
+    function updateWithdrawPendingBalance() {
+      const previewEl = document.getElementById('w-pending-balance');
+      if (!previewEl) return;
+
+      const amountEl = document.getElementById('w-amount');
+      const rawVal = amountEl ? amountEl.value.trim() : '';
+      const amount = parseFloat(rawVal);
+
+      if (!gMatchedStudent || !rawVal || isNaN(amount) || amount <= 0) {
+        previewEl.classList.add('hidden');
+        previewEl.textContent = '';
+        return;
+      }
+
+      const currentBal = Number(gMatchedStudent.balance || 0);
+      const remaining = Math.round((currentBal - amount) * 100) / 100;
+
+      previewEl.classList.remove('hidden');
+      if (remaining < 0) {
+        previewEl.className = 'text-right text-[11px] font-mono font-bold text-rose-400 pt-0.5 pr-1';
+        previewEl.textContent = `Pending Balance : ${remaining.toLocaleString('en-US')} MMK (လက်ကျန်မလုံလောက်ပါ)`;
+      } else {
+        previewEl.className = 'text-right text-[11px] font-mono font-bold text-emerald-400 pt-0.5 pr-1';
+        previewEl.textContent = `Pending Balance : ${remaining.toLocaleString('en-US')} MMK`;
+      }
+    }
+
+    // 🚀 350ms Debounced + 1-Row Wallet Balance Lookup (D1 Quota-Shield)
+    function lookupStudent() {
       const idVal = document.getElementById('w-student-id').value.trim();
       const card = document.getElementById('w-student-card');
-      if (!idVal) return card.classList.add('hidden');
+      clearTimeout(_pmLookupTimer);
 
-      try {
-        const res = await callApi('lookupStudentById', { studentId: idVal }, 'GET');
-        if (res && res.success && res.data) {
-          gMatchedStudent = res.data;
-          document.getElementById('w-student-name').textContent = res.data.name;
-          document.getElementById('w-student-class').textContent = res.data.class || '';
+      if (!idVal) {
+        gMatchedStudent = null;
+        card.classList.add('hidden');
+        updateWithdrawPendingBalance();
+        return;
+      }
 
-          const sumRes = await callApi('getStudentMoneySummary', { searchVal: res.data.fyid }, 'GET');
-          let bal = 0;
-          if (sumRes && sumRes.success && sumRes.data) {
-            const row = sumRes.data.find(s => s.studentId === parseInt(idVal, 10));
-            if (row) bal = row.netBalance;
+      const targetId = parseInt(idVal, 10);
+      if (isNaN(targetId) || targetId <= 0) {
+        gMatchedStudent = null;
+        card.classList.add('hidden');
+        updateWithdrawPendingBalance();
+        return;
+      }
+
+      _pmLookupTimer = setTimeout(async () => {
+        // Race-condition check: စာဆက်ရိုက်နေပါက အဟောင်းကို ကျော်မည်
+        if (parseInt(document.getElementById('w-student-id').value.trim() || '0', 10) !== targetId) return;
+
+        try {
+          const res = await callApi('lookupStudentById', { studentId: targetId }, 'GET');
+          if (parseInt(document.getElementById('w-student-id').value.trim() || '0', 10) !== targetId) return;
+
+          if (res && res.success && res.data) {
+            gMatchedStudent = res.data;
+            document.getElementById('w-student-name').textContent = res.data.name;
+            document.getElementById('w-student-class').textContent = res.data.class || '';
+
+            // ⚡ Primary: 1-Row Wallet Lookup (`getStudentWalletBalance`) + Safe Fallback
+            let bal = 0;
+            try {
+              const walletRes = await callApi('getStudentWalletBalance', { studentId: targetId }, 'GET');
+              if (walletRes && walletRes.success) {
+                bal = Number(walletRes.balance ?? walletRes.data?.netBalance ?? walletRes.data?.balance ?? 0);
+              } else {
+                const sumRes = await callApi('getStudentMoneySummary', { studentId: targetId }, 'GET');
+                const row = sumRes?.data?.find(s => Number(s.studentId) === targetId);
+                if (row) bal = Number(row.netBalance || 0);
+              }
+            } catch (wErr) {
+              const sumRes = await callApi('getStudentMoneySummary', { studentId: targetId }, 'GET');
+              const row = sumRes?.data?.find(s => Number(s.studentId) === targetId);
+              if (row) bal = Number(row.netBalance || 0);
+            }
+
+            if (parseInt(document.getElementById('w-student-id').value.trim() || '0', 10) !== targetId) return;
+
+            gMatchedStudent.balance = bal;
+            document.getElementById('w-student-balance').textContent = `${Number(bal).toLocaleString('en-US')} MMK`;
+            card.classList.remove('hidden');
+            updateWithdrawPendingBalance();
+          } else {
+            gMatchedStudent = null;
+            card.classList.add('hidden');
+            updateWithdrawPendingBalance();
           }
-          gMatchedStudent.balance = bal;
-          document.getElementById('w-student-balance').textContent = `${Number(bal).toLocaleString()} MMK`;
-          card.classList.remove('hidden');
-        } else {
+        } catch (e) {
           gMatchedStudent = null;
           card.classList.add('hidden');
+          updateWithdrawPendingBalance();
         }
-      } catch (e) { card.classList.add('hidden'); }
+      }, 350);
     }
 
     async function submitWithdraw(e) {
       e.preventDefault();
+      if (_isPmSubmitting) return;
       if (!gMatchedStudent) return showToast("ERROR", "ကျောင်းသား ID အမှန် ရှာမတွေ့ပါ။");
 
       const amount = parseFloat(document.getElementById('w-amount').value || 0);
@@ -626,6 +741,7 @@
         description: finalDesc
       };
 
+      _isPmSubmitting = true;
       closeModal('pm-withdraw-modal');
       try {
         const res = await callApi('savePmCashierBookEntry', payload);
@@ -640,11 +756,15 @@
         if (!err.message?.includes("401") && !err.message?.includes("Session Expired")) {
           showToast("ERROR", err.message);
         }
+      } finally {
+        _isPmSubmitting = false;
       }
     }
 
     async function submitReturn(e) {
       e.preventDefault();
+      if (_isPmSubmitting) return;
+
       const amount = parseFloat(document.getElementById('r-amount').value || 0);
       if (amount <= 0) return showToast("ERROR", "ပြန်အပ်မည့် ငွေပမာဏ ထည့်ပါ။");
 
@@ -660,6 +780,7 @@
         description: document.getElementById('r-remark').value
       };
 
+      _isPmSubmitting = true;
       closeModal('pm-return-modal');
       try {
         const res = await callApi('savePmCashierBookEntry', payload);
@@ -674,24 +795,40 @@
         if (!err.message?.includes("401") && !err.message?.includes("Session Expired")) {
           showToast("ERROR", err.message);
         }
+      } finally {
+        _isPmSubmitting = false;
       }
     }
 
-    async function deleteEntry(uid) {
-      if (!confirm("ဤစာရင်းအား ဖျက်မည်မှာ သေချာပါသလား?")) return;
-      try {
-        const res = await callApi('deletePmCashierBookEntry', { uniqueId: uid });
-        if (res && res.success) {
-          showToast("SUCCESS", "စာရင်း ဖျက်ပြီးပါပြီ။");
-          loadPmCashierData();
-        } else {
-          showToast("ERROR", res?.message || "ဖျက်ခွင့် မရှိပါ။");
-        }
-      } catch (err) {
-        if (!err.message?.includes("401") && !err.message?.includes("Session Expired")) {
-          showToast("ERROR", err.message);
-        }
+    function openWithdrawModal() {
+      document.getElementById('w-student-id').value = '';
+      document.getElementById('w-amount').value = '';
+      document.getElementById('w-remark').value = '';
+      document.getElementById('w-student-card').classList.add('hidden');
+      const pb = document.getElementById('w-pending-balance');
+      if (pb) {
+        pb.classList.add('hidden');
+        pb.textContent = '';
       }
+      gMatchedStudent = null;
+      document.getElementById('pm-withdraw-modal').classList.remove('hidden');
+    }
+
+    function logoutCashier(isExpired = false) {
+      localStorage.removeItem('golden_auth_token');
+      localStorage.removeItem('golden_user');
+      localStorage.removeItem('golden_user_role');
+      localStorage.removeItem('golden_user_name');
+      localStorage.removeItem('golden_token_expires_at');
+      localStorage.removeItem('token');
+      localStorage.removeItem('user');
+      if (window.AppState) {
+        window.AppState.authToken = null;
+        window.AppState.currentUser = null;
+        window.AppState.currentUserRole = null;
+      }
+      if (typeof window.clearAllApiCache === 'function') window.clearAllApiCache();
+      window.location.replace(isExpired ? '/?session_expired=1' : '/');
     }
 
     function printVoucher(uniqueId) {
@@ -751,14 +888,6 @@
       setTimeout(() => { w.focus(); w.print(); w.close(); }, 400);
     }
 
-    function openWithdrawModal() {
-      document.getElementById('w-student-id').value = '';
-      document.getElementById('w-amount').value = '';
-      document.getElementById('w-student-card').classList.add('hidden');
-      gMatchedStudent = null;
-      document.getElementById('pm-withdraw-modal').classList.remove('hidden');
-    }
-
     function openReturnModal() {
       document.getElementById('r-amount').value = '';
       document.getElementById('pm-return-modal').classList.remove('hidden');
@@ -768,16 +897,7 @@
       document.getElementById(id).classList.add('hidden');
     }
 
-    function logoutCashier(isExpired = false) {
-      localStorage.removeItem('golden_auth_token');
-      localStorage.removeItem('golden_user');
-      localStorage.removeItem('golden_user_role');
-      localStorage.removeItem('golden_user_name');
-      localStorage.removeItem('golden_token_expires_at');
-      localStorage.removeItem('token');
-      localStorage.removeItem('user');
-      window.location.href = isExpired ? '/?session_expired=1' : '/';
-    }
+
 
     // ==============================================================================
     // 🎯 REFINED MOBILE STUDENT STATEMENT SEARCH & TIMELINE ENGINE

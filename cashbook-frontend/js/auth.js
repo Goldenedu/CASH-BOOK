@@ -88,11 +88,22 @@ function hasPermission(permissionName) {
 }
 
 /**
- * 💡 Verify JWT Token or Local Session Expiration (0 D1 Read)
+ * 💡 Verify Local Session Expiration (Clock-Skew Safe — Uses login-issued local TTL first)
  */
 function isTokenExpired(token) {
   if (!token) return true;
 
+  // ၁။ Login ဝင်စဉ်က စက်နာရီဖြင့် သိမ်းထားသော golden_token_expires_at ကို ဦးစားပေးစစ်သည် (Clock-skew မဖြစ်စေရန်)
+  const expiresAt = localStorage.getItem('golden_token_expires_at');
+  if (expiresAt) {
+    const expNum = Number(expiresAt);
+    if (!isNaN(expNum) && expNum > 0) {
+      const expMs = expNum < 10000000000 ? expNum * 1000 : expNum;
+      return Date.now() >= expMs;
+    }
+  }
+
+  // ၂။ Fallback: golden_token_expires_at မရှိမှသာ JWT exp ကို စစ်သည်
   try {
     const parts = token.split('.');
     if (parts.length === 3) {
@@ -100,7 +111,6 @@ function isTokenExpired(token) {
       while (base64.length % 4) base64 += '=';
       const payloadJson = decodeURIComponent(atob(base64).split('').map(c => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2)).join(''));
       const payload = JSON.parse(payloadJson);
-
       if (payload && payload.exp) {
         return payload.exp < Math.floor(Date.now() / 1000);
       }
@@ -109,8 +119,7 @@ function isTokenExpired(token) {
     console.warn("[Auth] JWT parse fallback:", err.message);
   }
 
-  const expiresAt = localStorage.getItem('golden_token_expires_at');
-  return expiresAt ? (Date.now() > Number(expiresAt)) : false;
+  return false;
 }
 
 /**
@@ -156,7 +165,7 @@ async function handleLoginSubmit(e) {
 
   const username = (usernameSelect.value || '').trim();
   const password = (passwordInput.value || '').trim();
-
+  const response = await callApi('checkLogin', { username, password, forceRefresh: true });
   const validation = validateLoginInput(username, password);
   if (!validation.isValid) {
     if (errorBox) {
@@ -174,10 +183,22 @@ async function handleLoginSubmit(e) {
     if (typeof window.toggleLoading === 'function') window.toggleLoading(false);
 
     if (response && response.success) {
-      const resUser = response.user ? response.user.username : (response.username || username);
-      const resRole = response.user ? response.user.role : (response.role || 'Admin');
-      const resName = response.user ? (response.user.name || resUser) : resUser;
+      const resUser = String(response.user ? response.user.username : (response.username || username)).trim();
+      const resRole = String(response.user ? response.user.role : (response.role || 'Admin')).trim();
+      const resRoleLower = resRole.toLowerCase();
+      const resName = String(response.user ? (response.user.name || resUser) : resUser).trim();
       const resToken = response.token;
+
+      if (!resToken) {
+        if (errorBox) {
+          errorBox.innerText = "Server မှ Auth Token မရရှိပါ။ ထပ်မံကြိုးစားပါ။";
+          errorBox.classList.remove('hidden');
+        }
+        return;
+      }
+
+      // 🧹 Login အသစ်ဝင်တိုင်း API Cache အဟောင်းများ ရှင်းထုတ်မည်
+      if (typeof window.clearAllApiCache === 'function') window.clearAllApiCache();
 
       window.AppState = window.AppState || {};
       window.AppState.currentUser = resUser;
@@ -199,18 +220,22 @@ async function handleLoginSubmit(e) {
       localStorage.setItem('token', resToken);
       localStorage.setItem('user', userObj);
 
-      // 🎯 ROUTE DISPATCHER: Role အလိုက် သက်ဆိုင်ရာ POS မျက်နှာပြင်သို့ လမ်းကြောင်းလွှဲခြင်း
-      if (CANTEEN_POS_ROLES.includes(resRole)) {
-        window.location.href = 'canteen-pos.html';
+      // 🎯 ROUTE DISPATCHER: window.location.replace ဖြင့် ?session_expired=1 history ကို ဖျောက်ပြီး ပို့မည်
+      if (CANTEEN_POS_ROLES.includes(resRoleLower)) {
+        window.location.replace('canteen-pos.html');
         return;
       }
 
-      if (PM_CASHIER_ROLES.includes(resRole)) {
-        window.location.href = 'pm-cashier.html';
+      if (PM_CASHIER_ROLES.includes(resRoleLower)) {
+        window.location.replace('pm-cashier.html');
         return;
       }
 
-      // Main Desktop ERP View
+      // Main Desktop ERP View — URL မှ ?session_expired=1 ကို သန့်ရှင်းပေးမည်
+      if (window.location.search.includes('session_expired')) {
+        window.history.replaceState({}, document.title, window.location.pathname);
+      }
+
       showWorkspace();
       applyRoleRestrictions();
 

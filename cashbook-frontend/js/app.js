@@ -66,7 +66,8 @@ function initApp() {
   const user = localStorage.getItem('golden_user_name') || 'User';
   const role = (localStorage.getItem('golden_user_role') || '').trim();
 
-  if (!token) {
+  if (!token || (typeof window.isTokenExpired === 'function' && window.isTokenExpired(token))) {
+    if (typeof window.clearAuthStorage === 'function') window.clearAuthStorage();
     document.documentElement.className = 'dark not-authed';
     return;
   }
