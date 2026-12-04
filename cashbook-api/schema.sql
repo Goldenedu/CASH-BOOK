@@ -820,18 +820,20 @@ VALUES (
 
 
 
--- =======================================
--- December 2
--- =======================================
-
-
-
 -- ==============================================================================
--- query များနှင့် ကိုက်ညီသော Index များ 
+-- DECEMBER 2 UNIFIED MIGRATION: COMPOSITE INDEXES, SUMMARY TABLES & SAFE TRIGGERS
 -- ==============================================================================
 
--- 1) Pagination & generateFyNo (1-row lookup) အတွက် Sort Indexes
+-- 1. COMPOSITE SORT, PAGINATION, VOUCHER & SEARCH INDEXES (Single Clean Set)
 CREATE INDEX IF NOT EXISTS idx_income_fy_no_id       ON income(fy, no DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_income_no_id          ON income(no DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_income_fy_student     ON income(fy, student_id, no DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_income_fy_vrno        ON income(fy, vr_no);
+CREATE INDEX IF NOT EXISTS idx_income_fy_fyid        ON income(fy, fyid);
+CREATE INDEX IF NOT EXISTS idx_income_date_vrno      ON income(date, vr_no);
+CREATE INDEX IF NOT EXISTS idx_income_vrno           ON income(vr_no);
+CREATE INDEX IF NOT EXISTS idx_income_fyid           ON income(fyid);
+
 CREATE INDEX IF NOT EXISTS idx_bank_fy_no_id         ON bank(fy, no DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_cash_fy_no_id         ON cash(fy, no DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_office_fy_no_id       ON office(fy, no DESC, id DESC);
@@ -842,18 +844,15 @@ CREATE INDEX IF NOT EXISTS idx_ca_cash_fy_no_id      ON ca_cash(fy, no DESC, id 
 CREATE INDEX IF NOT EXISTS idx_ca_office_fy_no_id    ON ca_office(fy, no DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_ca_kitchen_fy_no_id   ON ca_kitchen(fy, no DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_ca_payroll_fy_no_id   ON ca_payroll(fy, no DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_sm_fy_no_id           ON student_money(fy, no DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_pm_fy_no_id           ON pm_cashier_book(fy, no DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_canteen_fy_no_id      ON canteen_book(fy, no DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_student_fy_no_id      ON student(fy, no DESC, id DESC);
 
--- 2) Student-specific incremental balance recalc အတွက်
+CREATE INDEX IF NOT EXISTS idx_sm_fy_no_id           ON student_money(fy, no DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_sm_fy_stu_no_id       ON student_money(fy, student_id, no ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_sm_fy_stu_no_desc     ON student_money(fy, student_id, no DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_pm_fy_no_id           ON pm_cashier_book(fy, no DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_pm_fy_resp_no_id      ON pm_cashier_book(fy, responsibility_person, no DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_canteen_fy_no_id      ON canteen_book(fy, no DESC, id DESC);
 
--- 3) Voucher No Generation & Exact Search အတွက် (date + vr_no)
-CREATE INDEX IF NOT EXISTS idx_income_date_vrno      ON income(date, vr_no);
-CREATE INDEX IF NOT EXISTS idx_income_vrno           ON income(vr_no);
-CREATE INDEX IF NOT EXISTS idx_income_fyid           ON income(fyid);
 CREATE INDEX IF NOT EXISTS idx_bank_date_vrno        ON bank(date, vr_no);
 CREATE INDEX IF NOT EXISTS idx_cash_date_vrno        ON cash(date, vr_no);
 CREATE INDEX IF NOT EXISTS idx_office_date_vrno      ON office(date, vr_no);
@@ -867,11 +866,7 @@ CREATE INDEX IF NOT EXISTS idx_ca_payroll_date_vrno  ON ca_payroll(date, vr_no);
 CREATE INDEX IF NOT EXISTS idx_pm_date_vrno          ON pm_cashier_book(date, vr_no);
 CREATE INDEX IF NOT EXISTS idx_canteen_date_vrno     ON canteen_book(date, vr_no);
 
--- ==============================================================================
--- query များနှင့် ကိုက်ညီသော Index များ 
--- ==============================================================================
-
--- A. Ledger တိုင်း၏ FY အလိုက် Total Income/Expense/Count/MaxNo/Balance (1-Row Read!)
+-- 2. MATERIALIZED SUMMARY TABLES (Single Canonical Definition)
 CREATE TABLE IF NOT EXISTS ledger_meta_stats (
   table_name TEXT NOT NULL,
   fy TEXT NOT NULL,
@@ -884,7 +879,6 @@ CREATE TABLE IF NOT EXISTS ledger_meta_stats (
   PRIMARY KEY (table_name, fy)
 );
 
--- B. Student Wallet Summary Table (Student ၁ ဦး Balance စစ်ရန် 1-Row Read!)
 CREATE TABLE IF NOT EXISTS student_wallet_balances (
   fy TEXT NOT NULL,
   student_id INTEGER NOT NULL,
@@ -898,40 +892,75 @@ CREATE TABLE IF NOT EXISTS student_wallet_balances (
   updated_at TEXT DEFAULT (datetime('now')),
   PRIMARY KEY (fy, student_id)
 );
-CREATE INDEX IF NOT EXISTS idx_swb_fy_bal ON student_wallet_balances(fy, net_balance DESC);
+CREATE INDEX IF NOT EXISTS idx_swb_fy_bal ON student_wallet_balances(fy, net_balance DESC, student_id ASC);
 
--- 1. income Table ၏ FY Format ကို 'FY YYYY-YYYY' တစ်မျိုးတည်း ညှိခြင်း
-UPDATE income
-SET fy = 'FY ' || REPLACE(UPPER(TRIM(COALESCE(fy, '2026-2027'))), 'FY ', '')
-WHERE fy IS NULL OR fy NOT LIKE 'FY %';
+-- 3. BACKFILL SUMMARY TABLES
+DELETE FROM ledger_meta_stats
+WHERE table_name IN ('income', 'student_money', 'pm_cashier_book')
+   OR table_name LIKE 'pm_cashier_book:%';
 
--- 2. Pagination, All-FY, Smart Search နှင့် Voucher Generation Indexes
-CREATE INDEX IF NOT EXISTS idx_income_fy_no_id   ON income(fy, no DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_income_no_id      ON income(no DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_income_fy_student ON income(fy, student_id, no DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_income_fy_vrno    ON income(fy, vr_no);
-CREATE INDEX IF NOT EXISTS idx_income_fy_fyid    ON income(fy, fyid);
-CREATE INDEX IF NOT EXISTS idx_income_date_vrno  ON income(date, vr_no);
-
--- 3. 1-Row Stats & Total Count Summary Table
-CREATE TABLE IF NOT EXISTS ledger_meta_stats (
-  table_name TEXT NOT NULL,
-  fy TEXT NOT NULL,
-  total_rows INTEGER NOT NULL DEFAULT 0,
-  total_debit REAL NOT NULL DEFAULT 0,
-  total_credit REAL NOT NULL DEFAULT 0,
-  updated_at TEXT DEFAULT (datetime('now')),
-  PRIMARY KEY (table_name, fy)
-);
-
--- 4. income အတွက် လက်ရှိစာရင်းများကို Backfill လုပ်ခြင်း
-DELETE FROM ledger_meta_stats WHERE table_name = 'income';
 INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at)
 SELECT 'income', fy, COUNT(id), ROUND(COALESCE(SUM(debit), 0), 2), ROUND(COALESCE(SUM(credit), 0), 2), datetime('now')
 FROM income
 GROUP BY fy;
 
--- 5. Auto-Sync Triggers (INSERT / DELETE / UPDATE of debit, credit, fy တွင်သာ အလုပ်လုပ်ပြီး `no` ပြန်စီချိန်တွင် မလည်ပါ)
+INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at)
+SELECT
+  'student_money',
+  fy,
+  COUNT(id),
+  ROUND(COALESCE(SUM(CASE WHEN COALESCE(student_id, 0) > 0 THEN debit ELSE 0 END), 0), 2),
+  ROUND(COALESCE(SUM(CASE WHEN COALESCE(student_id, 0) > 0 THEN credit ELSE 0 END), 0), 2),
+  datetime('now')
+FROM student_money
+GROUP BY fy;
+
+INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at)
+SELECT
+  'pm_cashier_book',
+  fy,
+  COUNT(id),
+  ROUND(COALESCE(SUM(debit), 0), 2),
+  ROUND(COALESCE(SUM(credit), 0), 2),
+  datetime('now')
+FROM pm_cashier_book
+GROUP BY fy;
+
+INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at)
+SELECT
+  'pm_cashier_book:' || COALESCE(responsibility_person, ''),
+  fy,
+  COUNT(id),
+  ROUND(COALESCE(SUM(debit), 0), 2),
+  ROUND(COALESCE(SUM(credit), 0), 2),
+  datetime('now')
+FROM pm_cashier_book
+GROUP BY fy, COALESCE(responsibility_person, '');
+
+DELETE FROM student_wallet_balances;
+INSERT INTO student_wallet_balances (
+  fy, student_id, fyid, fyid_name, class, total_deposit, total_withdraw, net_balance, tx_count, updated_at
+)
+SELECT
+  fy,
+  student_id,
+  COALESCE(MAX(NULLIF(fyid, '')), ''),
+  COALESCE(MAX(NULLIF(fyid_name, '')), ''),
+  COALESCE(MAX(NULLIF(class, '')), ''),
+  ROUND(COALESCE(SUM(debit), 0), 2),
+  ROUND(COALESCE(SUM(credit), 0), 2),
+  ROUND(COALESCE(SUM(debit - credit), 0), 2),
+  COUNT(id),
+  datetime('now')
+FROM student_money
+WHERE student_id > 0
+GROUP BY fy, student_id;
+
+-- ==============================================================================
+-- 4. AUTO-SYNC TRIGGERS (Strict WHEN Guards — Zero Trigger Fire on `no`/`balances` Recalc)
+-- ==============================================================================
+
+-- 4A. income -> ledger_meta_stats
 DROP TRIGGER IF EXISTS trg_income_stats_ins;
 CREATE TRIGGER trg_income_stats_ins AFTER INSERT ON income
 BEGIN
@@ -957,7 +986,8 @@ END;
 
 DROP TRIGGER IF EXISTS trg_income_stats_upd_same_fy;
 CREATE TRIGGER trg_income_stats_upd_same_fy AFTER UPDATE OF debit, credit ON income
-WHEN OLD.fy IS NEW.fy AND (COALESCE(OLD.debit, 0) != COALESCE(NEW.debit, 0) OR COALESCE(OLD.credit, 0) != COALESCE(NEW.credit, 0))
+WHEN OLD.fy IS NEW.fy
+ AND (COALESCE(OLD.debit, 0) != COALESCE(NEW.debit, 0) OR COALESCE(OLD.credit, 0) != COALESCE(NEW.credit, 0))
 BEGIN
   UPDATE ledger_meta_stats
   SET total_debit  = ROUND(total_debit - COALESCE(OLD.debit, 0) + COALESCE(NEW.debit, 0), 2),
@@ -986,123 +1016,7 @@ BEGIN
     updated_at   = datetime('now');
 END;
 
-
--- ==============================================================================
--- PHASE 4.1 MIGRATION: STUDENT MONEY & PM CASHIER SUMMARY TABLES + INDEXES
--- ==============================================================================
-
--- 1. FY Format Normalization (student_money = 'YYYY-YYYY', pm_cashier/canteen = 'FY YYYY-YYYY')
-UPDATE student_money
-SET fy = REPLACE(UPPER(TRIM(COALESCE(fy, '2026-2027'))), 'FY ', '')
-WHERE fy IS NULL OR fy LIKE 'FY %' OR fy != TRIM(fy);
-
-UPDATE pm_cashier_book
-SET fy = 'FY ' || REPLACE(UPPER(TRIM(COALESCE(fy, '2026-2027'))), 'FY ', '')
-WHERE fy IS NULL OR fy NOT LIKE 'FY %';
-
-UPDATE canteen_book
-SET fy = 'FY ' || REPLACE(UPPER(TRIM(COALESCE(fy, '2026-2027'))), 'FY ', '')
-WHERE fy IS NULL OR fy NOT LIKE 'FY %';
-
--- 2. Composite Sort & Lookup Indexes (Zero Temp B-Tree Sort)
-CREATE INDEX IF NOT EXISTS idx_sm_fy_no_id        ON student_money(fy, no DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_sm_fy_stu_no_id    ON student_money(fy, student_id, no ASC, id ASC);
-CREATE INDEX IF NOT EXISTS idx_sm_fy_stu_no_desc  ON student_money(fy, student_id, no DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_pm_fy_no_id        ON pm_cashier_book(fy, no DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_pm_fy_resp_no_id   ON pm_cashier_book(fy, responsibility_person, no DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_pm_date_vrno       ON pm_cashier_book(date, vr_no);
-CREATE INDEX IF NOT EXISTS idx_canteen_fy_no_id   ON canteen_book(fy, no DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_canteen_date_vrno  ON canteen_book(date, vr_no);
-
--- 3. Summary Tables (ledger_meta_stats + student_wallet_balances)
-CREATE TABLE IF NOT EXISTS ledger_meta_stats (
-  table_name TEXT NOT NULL,
-  fy TEXT NOT NULL,
-  total_rows INTEGER NOT NULL DEFAULT 0,
-  total_debit REAL NOT NULL DEFAULT 0,
-  total_credit REAL NOT NULL DEFAULT 0,
-  updated_at TEXT DEFAULT (datetime('now')),
-  PRIMARY KEY (table_name, fy)
-);
-
-CREATE TABLE IF NOT EXISTS student_wallet_balances (
-  fy TEXT NOT NULL,
-  student_id INTEGER NOT NULL,
-  fyid TEXT DEFAULT '',
-  fyid_name TEXT DEFAULT '',
-  class TEXT DEFAULT '',
-  total_deposit REAL NOT NULL DEFAULT 0,
-  total_withdraw REAL NOT NULL DEFAULT 0,
-  net_balance REAL NOT NULL DEFAULT 0,
-  tx_count INTEGER NOT NULL DEFAULT 0,
-  updated_at TEXT DEFAULT (datetime('now')),
-  PRIMARY KEY (fy, student_id)
-);
-CREATE INDEX IF NOT EXISTS idx_swb_fy_bal ON student_wallet_balances(fy, net_balance DESC, student_id ASC);
-
--- 4. Backfill Existing Data into Summary Tables
-DELETE FROM student_wallet_balances;
-INSERT INTO student_wallet_balances (
-  fy, student_id, fyid, fyid_name, class, total_deposit, total_withdraw, net_balance, tx_count, updated_at
-)
-SELECT
-  fy,
-  student_id,
-  COALESCE(MAX(NULLIF(fyid, '')), ''),
-  COALESCE(MAX(NULLIF(fyid_name, '')), ''),
-  COALESCE(MAX(NULLIF(class, '')), ''),
-  ROUND(COALESCE(SUM(debit), 0), 2),
-  ROUND(COALESCE(SUM(credit), 0), 2),
-  ROUND(COALESCE(SUM(debit - credit), 0), 2),
-  COUNT(id),
-  datetime('now')
-FROM student_money
-WHERE student_id > 0
-GROUP BY fy, student_id;
-
-DELETE FROM ledger_meta_stats WHERE table_name = 'student_money' OR table_name = 'pm_cashier_book' OR table_name LIKE 'pm_cashier_book:%';
-
--- student_money: total_rows = all rows (incl. transfers), total_debit/credit = student_id > 0 only
-INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at)
-SELECT
-  'student_money',
-  fy,
-  COUNT(id),
-  ROUND(COALESCE(SUM(CASE WHEN COALESCE(student_id, 0) > 0 THEN debit ELSE 0 END), 0), 2),
-  ROUND(COALESCE(SUM(CASE WHEN COALESCE(student_id, 0) > 0 THEN credit ELSE 0 END), 0), 2),
-  datetime('now')
-FROM student_money
-GROUP BY fy;
-
--- pm_cashier_book: Overall FY Total
-INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at)
-SELECT
-  'pm_cashier_book',
-  fy,
-  COUNT(id),
-  ROUND(COALESCE(SUM(debit), 0), 2),
-  ROUND(COALESCE(SUM(credit), 0), 2),
-  datetime('now')
-FROM pm_cashier_book
-GROUP BY fy;
-
--- pm_cashier_book: Per-Cashier Totals (Cashier 1, Cashier 2)
-INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at)
-SELECT
-  'pm_cashier_book:' || COALESCE(responsibility_person, ''),
-  fy,
-  COUNT(id),
-  ROUND(COALESCE(SUM(debit), 0), 2),
-  ROUND(COALESCE(SUM(credit), 0), 2),
-  datetime('now')
-FROM pm_cashier_book
-GROUP BY fy, COALESCE(responsibility_person, '');
-
--- ==============================================================================
--- 5. AUTO-SYNC TRIGGERS (Never fire on `no` / `balances` recalculation updates!)
--- ==============================================================================
-
--- 5A. student_wallet_balances Triggers
+-- 4B. student_money -> student_wallet_balances
 DROP TRIGGER IF EXISTS trg_swb_ins;
 CREATE TRIGGER trg_swb_ins AFTER INSERT ON student_money
 WHEN COALESCE(NEW.student_id, 0) > 0
@@ -1146,7 +1060,16 @@ END;
 
 DROP TRIGGER IF EXISTS trg_swb_upd_same;
 CREATE TRIGGER trg_swb_upd_same AFTER UPDATE OF debit, credit, fyid, fyid_name, class ON student_money
-WHEN OLD.fy IS NEW.fy AND OLD.student_id IS NEW.student_id AND COALESCE(NEW.student_id, 0) > 0
+WHEN OLD.fy IS NEW.fy
+ AND OLD.student_id IS NEW.student_id
+ AND COALESCE(NEW.student_id, 0) > 0
+ AND (
+      COALESCE(OLD.debit, 0) != COALESCE(NEW.debit, 0)
+   OR COALESCE(OLD.credit, 0) != COALESCE(NEW.credit, 0)
+   OR COALESCE(OLD.fyid, '') != COALESCE(NEW.fyid, '')
+   OR COALESCE(OLD.fyid_name, '') != COALESCE(NEW.fyid_name, '')
+   OR COALESCE(OLD.class, '') != COALESCE(NEW.class, '')
+ )
 BEGIN
   UPDATE student_wallet_balances
   SET fyid           = CASE WHEN COALESCE(NEW.fyid, '') != '' THEN NEW.fyid ELSE fyid END,
@@ -1161,7 +1084,8 @@ END;
 
 DROP TRIGGER IF EXISTS trg_swb_upd_move;
 CREATE TRIGGER trg_swb_upd_move AFTER UPDATE OF fy, student_id, debit, credit ON student_money
-WHEN OLD.fy IS NOT NEW.fy OR OLD.student_id IS NOT NEW.student_id
+WHEN (OLD.fy IS NOT NEW.fy OR OLD.student_id IS NOT NEW.student_id)
+ AND (COALESCE(OLD.student_id, 0) > 0 OR COALESCE(NEW.student_id, 0) > 0)
 BEGIN
   UPDATE student_wallet_balances
   SET total_deposit  = ROUND(total_deposit - COALESCE(OLD.debit, 0), 2),
@@ -1196,7 +1120,7 @@ BEGIN
     updated_at     = datetime('now');
 END;
 
--- 5B. student_money -> ledger_meta_stats Triggers
+-- 4C. student_money -> ledger_meta_stats (With Strict WHEN Guard!)
 DROP TRIGGER IF EXISTS trg_sm_meta_ins;
 CREATE TRIGGER trg_sm_meta_ins AFTER INSERT ON student_money
 BEGIN
@@ -1229,6 +1153,10 @@ END;
 
 DROP TRIGGER IF EXISTS trg_sm_meta_upd;
 CREATE TRIGGER trg_sm_meta_upd AFTER UPDATE OF fy, student_id, debit, credit ON student_money
+WHEN OLD.fy IS NOT NEW.fy
+  OR COALESCE(OLD.student_id, 0) != COALESCE(NEW.student_id, 0)
+  OR COALESCE(OLD.debit, 0) != COALESCE(NEW.debit, 0)
+  OR COALESCE(OLD.credit, 0) != COALESCE(NEW.credit, 0)
 BEGIN
   UPDATE ledger_meta_stats
   SET total_rows   = MAX(0, total_rows - 1),
@@ -1253,7 +1181,7 @@ BEGIN
     updated_at   = datetime('now');
 END;
 
--- 5C. pm_cashier_book -> ledger_meta_stats Triggers (Overall + Per-Cashier)
+-- 4D. pm_cashier_book -> ledger_meta_stats (With Strict WHEN Guard!)
 DROP TRIGGER IF EXISTS trg_pm_meta_ins;
 CREATE TRIGGER trg_pm_meta_ins AFTER INSERT ON pm_cashier_book
 BEGIN
@@ -1294,6 +1222,10 @@ END;
 
 DROP TRIGGER IF EXISTS trg_pm_meta_upd;
 CREATE TRIGGER trg_pm_meta_upd AFTER UPDATE OF fy, responsibility_person, debit, credit ON pm_cashier_book
+WHEN OLD.fy IS NOT NEW.fy
+  OR COALESCE(OLD.responsibility_person, '') != COALESCE(NEW.responsibility_person, '')
+  OR COALESCE(OLD.debit, 0) != COALESCE(NEW.debit, 0)
+  OR COALESCE(OLD.credit, 0) != COALESCE(NEW.credit, 0)
 BEGIN
   UPDATE ledger_meta_stats
   SET total_rows   = MAX(0, total_rows - 1),
