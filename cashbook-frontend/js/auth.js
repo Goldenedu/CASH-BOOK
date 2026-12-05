@@ -165,7 +165,7 @@ async function handleLoginSubmit(e) {
 
   const username = (usernameSelect.value || '').trim();
   const password = (passwordInput.value || '').trim();
-  const response = await callApi('checkLogin', { username, password, forceRefresh: true });
+  
   const validation = validateLoginInput(username, password);
   if (!validation.isValid) {
     if (errorBox) {
@@ -179,7 +179,7 @@ async function handleLoginSubmit(e) {
   if (typeof window.toggleLoading === 'function') window.toggleLoading(true);
 
   try {
-    const response = await callApi('checkLogin', { username, password });
+    const response = await callApi('checkLogin', { username, password, forceRefresh: true });
     if (typeof window.toggleLoading === 'function') window.toggleLoading(false);
 
     if (response && response.success) {
@@ -286,16 +286,17 @@ function checkExistingSession() {
     }
 
     // 🎯 AUTO-LANDING GUARD: Browser Refresh ဖြစ်စေ၊ စာမျက်နှာဖွင့်သည်ဖြစ်စေ သက်ဆိုင်ရာ POS သို့ တိုက်ရိုက်ပို့ခြင်း
-    if (CANTEEN_POS_ROLES.includes(savedRole)) {
+    const savedRoleLower = String(savedRole || '').trim().toLowerCase();
+    if (CANTEEN_POS_ROLES.includes(savedRoleLower)) {
       if (!window.location.pathname.endsWith('canteen-pos.html')) {
-        window.location.href = 'canteen-pos.html';
+        window.location.replace('canteen-pos.html');
       }
       return;
     }
 
-    if (PM_CASHIER_ROLES.includes(savedRole)) {
+    if (PM_CASHIER_ROLES.includes(savedRoleLower)) {
       if (!window.location.pathname.endsWith('pm-cashier.html')) {
-        window.location.href = 'pm-cashier.html';
+        window.location.replace('pm-cashier.html');
       }
       return;
     }
