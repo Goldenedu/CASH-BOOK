@@ -90,11 +90,13 @@
     input[type="number"]::-webkit-outer-spin-button,
     input[type="number"]::-webkit-inner-spin-button {
       -webkit-appearance: none;
+      appearance: none;
       margin: 0;
     }
 
     input[type="number"] {
       -moz-appearance: textfield;
+      appearance: textfield;
     }
   </style>
 
@@ -1109,6 +1111,59 @@
       fetchMobileStudentStatement();
     }
 
+    // Helper: Trim redundant system/student prefixes ONLY inside Student Statement view
+    function trimStatementRemark(rawRemark, fyidTag = '', studentName = '') {
+      let s = String(rawRemark || '').trim();
+      if (!s) return '-';
+
+      const original = s;
+
+      // 1. Trim system/source prefixes
+      s = s
+        .replace(/^\[PM\s*Cashier(?:\s*-\s*[^\]]+)?\]\s*(?:Withdraw|Deposit)?\s*:?\s*/i, '')
+        .replace(/^\[Finance\]\s*(?:Deposit|Withdraw|Transfer)?\s*:?\s*/i, '')
+        .replace(/^\[Canteen(?:\s*POS)?\]\s*(?:POS\s*Sales\s*:?\s*)?/i, '')
+        .replace(/^POS\s*Sales\s*:\s*/i, '')
+        .trim();
+
+      // 2. Trim redundant student prefix (e.g. "[2627-STU-0076] မခိုင်ဇင်ထက် - " or "[ID 76] Name - ")
+      for (let i = 0; i < 2; i++) {
+        const stuPrefixMatch = s.match(/^\[([^\]]+)\]\s*([^\n-:]*?)\s*(?:[-:]\s*(.+))?$/);
+        if (!stuPrefixMatch) break;
+
+        const bracketInner = stuPrefixMatch[1].trim();
+        const namePart = (stuPrefixMatch[2] || '').trim();
+        const restPart = (stuPrefixMatch[3] || '').trim();
+
+        const isStudentBracket =
+          /STU-\d+/i.test(bracketInner) ||
+          /^ID\s*\d+/i.test(bracketInner) ||
+          (fyidTag && bracketInner.toLowerCase() === fyidTag.toLowerCase()) ||
+          (studentName && namePart.toLowerCase() === studentName.toLowerCase());
+
+        if (isStudentBracket) {
+          if (restPart) {
+            s = restPart;
+          } else {
+            s = '';
+            break;
+          }
+        } else {
+          break;
+        }
+      }
+
+      // 3. Safe fallback if DB row only had prefixes with no custom remark
+      if (!s) {
+        if (/\[PM\s*Cashier/i.test(original)) return 'Pocket Money Withdraw';
+        if (/\[Finance\]\s*Withdraw/i.test(original)) return 'Finance Withdraw';
+        if (/\[Finance\]\s*Deposit/i.test(original)) return 'Finance Deposit';
+        return original;
+      }
+
+      return s;
+    }
+
     async function fetchMobileStudentStatement() {
       if (!msCurrentStudentId) return;
 
@@ -1168,7 +1223,7 @@
 
           headerArea.classList.remove('hidden');
 
-          // 3. Render Transaction Timeline Rows
+          // 3. Render Transaction Timeline Rows (Trimmed clean description)
           resBox.innerHTML = records.map((r, idx) => {
             const displayNo = msTotalRows - ((reqPage - 1) * msLimit + idx);
             const deb = Number(r.debit || 0);
@@ -1178,7 +1233,10 @@
 
             const safeDate = escHtml(r.date || '');
             const safeMethod = escHtml(r.method || 'Cash');
-            const safeRemark = escHtml(r.remark || '-');
+            const rawRemarkText = String(r.remark || '-');
+            const trimmedRemarkText = trimStatementRemark(rawRemarkText, fyidTag, cleanDisplayName);
+            const safeTrimmedRemark = escHtml(trimmedRemarkText);
+            const safeRawTitle = escHtml(rawRemarkText);
 
             return `
               <div class="px-3.5 py-3 space-y-1.5 hover:bg-white/40 transition-colors">
@@ -1193,11 +1251,11 @@
                   </span>
                 </div>
 
-                <div class="flex justify-between items-center gap-2">
-                  <p class="text-[13px] font-medium text-slate-800 truncate flex-1" title="${safeRemark}">
-                    ${safeRemark}
+                <div class="flex justify-between items-start gap-3">
+                  <p class="text-[13px] font-medium text-slate-800 leading-snug break-words min-w-0 flex-1" title="${safeRawTitle}">
+                    ${safeTrimmedRemark}
                   </p>
-                  <span class="text-xs font-medium text-slate-500 tabular-nums shrink-0">
+                  <span class="text-xs font-medium text-slate-500 tabular-nums shrink-0 pt-0.5">
                     Bal: ${balStr}
                   </span>
                 </div>
