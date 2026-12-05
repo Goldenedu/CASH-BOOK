@@ -416,18 +416,20 @@
     }
 
 
+    let _pmToastTimer = null;
     function showToast(type, msg) {
-      const box = document.getElementById('pm-toast-box');
+    const box = document.getElementById('pm-toast-box');
       if (!box) return;
+      clearTimeout(_pmToastTimer);
       const isErr = (type === 'ERROR');
+      const safeMsg = (typeof escHtml === 'function') ? escHtml(msg) : String(msg ?? '');
       box.innerHTML = `
-        <div class="pointer-events-auto p-4 rounded-2xl shadow-2xl border-2 flex items-center gap-3 animate-in zoom-in-95 duration-150 ${isErr ? 'bg-rose-950 border-rose-500 text-white shadow-[0_0_40px_rgba(244,63,94,0.4)]' : 'bg-emerald-950 border-emerald-500 text-white shadow-[0_0_40px_rgba(16,185,129,0.4)]'
-        }">
+        <div class="pointer-events-auto p-4 rounded-2xl shadow-2xl border-2 flex items-center gap-3 animate-in zoom-in-95 duration-150 ${isErr ? 'bg-rose-950 border-rose-500 text-white shadow-[0_0_40px_rgba(244,63,94,0.4)]' : 'bg-emerald-950 border-emerald-500 text-white shadow-[0_0_40px_rgba(16,185,129,0.4)]'}">
           <i class="fa-solid ${isErr ? 'fa-triangle-exclamation text-rose-400 text-xl' : 'fa-circle-check text-emerald-400 text-xl'}"></i>
-          <p class="text-xs font-bold leading-snug flex-1">${msg}</p>
+          <p class="text-xs font-bold leading-snug flex-1">${safeMsg}</p>
         </div>
       `;
-      setTimeout(() => { if (box) box.innerHTML = ''; }, 3500);
+      _pmToastTimer = setTimeout(() => { if (box) box.innerHTML = ''; }, 3500);
     }
     window.showToast = showToast;
 
@@ -619,7 +621,7 @@
     }
 
     function changePmPage(delta) {
-      gPmPage += delta;
+      gPmPage = Math.max(1, gPmPage + delta);
       loadPmCashierData();
     }
 
@@ -1007,15 +1009,19 @@
     }
 
     function changeMobileSearchPage(delta) {
-      msPage += delta;
+      msPage = Math.max(1, msPage + delta);
       fetchMobileStudentStatement();
     }
 
     /**
-     * 💡 Fetch Real Student Money Statement Timeline (Exact Desktop Parity)
+     * 💡 Fetch Real Student Money Statement Timeline (Race-Condition Protected)
      */
     async function fetchMobileStudentStatement() {
       if (!msCurrentStudentId) return;
+
+      // 🛡️ Race Condition Guard: ဤ Request ထွက်သွားချိန်ရှိ ID နှင့် Page ကို ကြိုမှတ်ထားမည်
+      const reqStudentId = msCurrentStudentId;
+      const reqPage = msPage;
 
       const resBox = document.getElementById('mobile-search-results');
       const headerArea = document.getElementById('ms-student-header-area');
@@ -1026,25 +1032,28 @@
       try {
         // 🎯 ဤနေရာတွင် getPmCashierBookData အစား student_money မှ တိုက်ရိုက်ခေါ်ယူသည်
         const res = await callApi('getStudentMoneyData', {
-          studentId: msCurrentStudentId,
+          studentId: reqStudentId,
           searchVal: '',
-          page: msPage,
+          page: reqPage,
           limit: msLimit,
           forceRefresh: true
         }, 'GET');
+
+        // 🛡️ Stale Response Guard: စောင့်နေတုန်း User က အခြား ID သို့မဟုတ် Page ပြောင်းသွားပါက ဤ Result ဟောင်းကို ပယ်ချမည်
+        if (reqStudentId !== msCurrentStudentId || reqPage !== msPage) return;
 
         if (res && res.success) {
           const records = res.data || [];
           msTotalRows = res.totalRows || 0;
           const stats = res.stats || {};
 
-          if (records.length === 0 && msPage === 1) {
+          if (records.length === 0 && reqPage === 1) {
             headerArea.classList.add('hidden');
             paginationTray.classList.add('hidden');
             resBox.innerHTML = `
               <div class="text-center py-12 text-slate-500 font-bold text-xs">
                 <i class="fa-solid fa-folder-open text-2xl text-slate-600 mb-2 block"></i>
-                ကျောင်းသား ID [${escHtml(msCurrentStudentId)}] အတွက် မုန့်ဖိုးစာရင်း မရှိသေးပါ။
+                ကျောင်းသား ID [${escHtml(reqStudentId)}] အတွက် မုန့်ဖိုးစာရင်း မရှိသေးပါ။
               </div>
             `;
             return;
@@ -1052,12 +1061,12 @@
 
           // ၁။ Update Student Info Header Banner (.textContent သည် နဂိုကတည်းက XSS-Safe ဖြစ်သည်)
           const firstRow = records[0] || {};
-          const studentName = firstRow.fyidName || `ID ${msCurrentStudentId}`;
+          const studentName = firstRow.fyidName || `ID ${reqStudentId}`;
           const studentClass = firstRow.class || '-';
           const studentFy = firstRow.fy || '2026-2027';
 
           document.getElementById('ms-student-name-title').textContent = `${studentName} - Statement`;
-          document.getElementById('ms-student-info-sub').textContent = `FY: ${studentFy} | Class: ${studentClass} | ID: ${msCurrentStudentId}`;
+          document.getElementById('ms-student-info-sub').textContent = `FY: ${studentFy} | Class: ${studentClass} | ID: ${reqStudentId}`;
 
           // ၂။ Update 3-KPI Cards (Desktop Statement နှင့် အတိအကျတူညီသည်)
           document.getElementById('ms-kpi-deposit').textContent = `${Number(stats.totalIncome || 0).toLocaleString('en-US')} MMK`;
@@ -1068,7 +1077,7 @@
 
           // ၃။ Render Individual Transactions Cards (System အတိုင်း Latest ကို နံပါတ်အကြီးဆုံး တပ်သည်)
           resBox.innerHTML = records.map((r, idx) => {
-            const displayNo = msTotalRows - ((msPage - 1) * msLimit + idx);
+            const displayNo = msTotalRows - ((reqPage - 1) * msLimit + idx);
             const deb = Number(r.debit || 0);
             const cred = Number(r.credit || 0);
             const isDeposit = deb > 0;
@@ -1106,13 +1115,13 @@
           }).join('');
 
           // ၄။ Update Mobile Pagination Controls
-          const start = (msPage - 1) * msLimit + 1;
+          const start = (reqPage - 1) * msLimit + 1;
           const end = Math.min(start + msLimit - 1, msTotalRows);
           document.getElementById('ms-page-info').textContent = `Showing ${start}–${end} of ${msTotalRows}`;
 
           const prevBtn = document.getElementById('ms-btn-prev');
           const nextBtn = document.getElementById('ms-btn-next');
-          if (prevBtn) prevBtn.disabled = (msPage <= 1);
+          if (prevBtn) prevBtn.disabled = (reqPage <= 1);
           if (nextBtn) nextBtn.disabled = (end >= msTotalRows);
 
           paginationTray.classList.remove('hidden');
@@ -1122,6 +1131,9 @@
           resBox.innerHTML = '<div class="text-center py-12 text-rose-400 font-bold text-xs"><i class="fa-solid fa-circle-exclamation text-lg mb-1 block"></i> စာရင်း ဖတ်ယူ၍ မရပါ။</div>';
         }
       } catch (err) {
+        // 🛡️ Stale Error Guard: Request ဟောင်း Error တက်ရုံဖြင့် Request အသစ်၏ Result ကို ဖျက်မပစ်စေရန်
+        if (reqStudentId !== msCurrentStudentId || reqPage !== msPage) return;
+
         headerArea.classList.add('hidden');
         paginationTray.classList.add('hidden');
         resBox.innerHTML = `<div class="text-center py-12 text-rose-400 font-bold text-xs">Error: ${escHtml(err.message)}</div>`;

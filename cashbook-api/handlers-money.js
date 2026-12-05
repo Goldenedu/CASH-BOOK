@@ -1354,10 +1354,14 @@ export async function savePmCashierBookEntry(db, session, body) {
         };
       }
 
-      const role = session?.role || '';
+      const role = String(session?.role || '').trim().toLowerCase();
       const isCashierRole = (role === 'pm_cashier1' || role === 'pm_cashier2');
       const todayStr = getMyanmarDateString();
-      if (!isCashierRole || existingPmc.date !== todayStr || existingPmc.category === 'Float Receive') {
+      const isWrongOwner =
+        (role === 'pm_cashier1' && existingPmc.responsibility_person !== 'Cashier 1') ||
+        (role === 'pm_cashier2' && existingPmc.responsibility_person !== 'Cashier 2');
+
+      if (!isCashierRole || isWrongOwner || existingPmc.date !== todayStr || existingPmc.category === 'Float Receive') {
         return {
           success: false,
           message: "ပြင်ဆင်ခွင့် မရှိပါ! ယနေ့ရက်စွဲအတွင်း သက်ဆိုင်ရာ PM Cashier ကိုယ်တိုင်သာ ပြင်ဆင်ခွင့်ရှိပါသည်။"
