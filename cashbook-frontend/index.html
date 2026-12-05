@@ -8,27 +8,47 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>GOLDEN CASH BOOK - ERP SYSTEM</title>
 
-  <!-- 💡 Immediate Auth & Isolated Role Route Guard (Zero Security Leak & No FOUC) -->
+  <!-- 💡 Immediate Auth & Isolated Role Route Guard (Zero Security Leak, Expiry-Aware & No Loop) -->
   <script>
     (function () {
+      var params = new URLSearchParams(window.location.search);
+      var clearKeys = function () {
+        ['golden_auth_token', 'golden_user', 'golden_user_role', 'golden_user_name', 'golden_token_expires_at', 'token', 'user']
+          .forEach(function (k) { localStorage.removeItem(k); });
+      };
+
+      // 🛡️ Session Expired flag ပါလာပါက Storage အဟောင်းအားလုံးကို ချက်ချင်း ရှင်းပြီး Login ပြမည်
+      if (params.get('session_expired') === '1') {
+        clearKeys();
+        document.documentElement.className = 'dark not-authed';
+        return;
+      }
+
       var token = localStorage.getItem('golden_auth_token') || localStorage.getItem('token');
-      var role = (localStorage.getItem('golden_user_role') || '').trim();
+      var role = (localStorage.getItem('golden_user_role') || '').trim().toLowerCase();
+      var expAt = Number(localStorage.getItem('golden_token_expires_at') || 0);
+
+      // 🛡️ Local Expiry ကျော်နေပြီးသားဆိုရင် Redirect Loop မဖြစ်စေရန် ချက်ချင်း ရှင်းထုတ်မည်
+      if (expAt > 0) {
+        var expMs = expAt < 10000000000 ? expAt * 1000 : expAt;
+        if (Date.now() >= expMs) {
+          clearKeys();
+          token = null;
+        }
+      }
 
       var CANTEEN_ROLES = ['canteen_admin', 'canteen_cashier', 'counter1', 'counter2', 'counter3'];
       var PM_CASHIER_ROLES = ['pm_cashier1', 'pm_cashier2'];
 
       if (token && role) {
-        // 🛡️ Security Lockdown: Canteen သမားများ Finance ERP မျက်နှာပြင်သို့ လုံးဝ မရောက်စေရ
         if (CANTEEN_ROLES.indexOf(role) !== -1) {
           window.location.replace('canteen-pos.html');
           return;
         }
-        // 🛡️ PM Cashier သမားများအား pm-cashier.html သို့သာ သီးခြားပို့ဆောင်မည်
         if (PM_CASHIER_ROLES.indexOf(role) !== -1) {
           window.location.replace('pm-cashier.html');
           return;
         }
-        // Finance & Admin များအတွက်သာ ပင်မ ERP Workspace ကို ဖွင့်လှစ်ပေးမည်
         document.documentElement.className = 'dark is-authed';
       } else {
         document.documentElement.className = 'dark not-authed';
@@ -942,23 +962,23 @@
   </div>
 
   <!-- ==================== 6. CORE APPLICATION SCRIPTS ==================== -->
-  <script src="js/config.js?v=20260808b" defer></script>
-  <script src="js/api.js?v=20260808b" defer></script>
-  <script src="js/auth.js?v=20260808b" defer></script>
-  <script src="js/bank-cash.js?v=20260808b" defer></script>
-  <script src="js/office-kit.js?v=20260808b" defer></script>
-  <script src="js/cashier.js?v=20260808b" defer></script>
-  <script src="js/hr.js?v=20260808b" defer></script>
-  <script src="js/income.js?v=20260808b" defer></script>
-  <script src="js/staff.js?v=20260808b" defer></script>
-  <script src="js/student.js?v=20260808b" defer></script>
-  <script src="js/student-money.js?v=20260808b" defer></script>
-  <script src="js/uniform.js?v=20260808b" defer></script>
-  <script src="js/promotion.js?v=20260808b" defer></script>
-  <script src="js/reports.js?v=20260808b" defer></script>
-  <script src="js/settings.js?v=20260808b" defer></script>
-  <script src="js/dashboard.js?v=20260808b" defer></script>
-  <script src="js/app.js?v=20260808b" defer></script>
+  <script src="js/config.js?v=20261204" defer></script>
+  <script src="js/api.js?v=20261204" defer></script>
+  <script src="js/auth.js?v=20261204" defer></script>
+  <script src="js/bank-cash.js?v=20261204" defer></script>
+  <script src="js/office-kit.js?v=20261204" defer></script>
+  <script src="js/cashier.js?v=20261204" defer></script>
+  <script src="js/hr.js?v=20261204" defer></script>
+  <script src="js/income.js?v=20261204" defer></script>
+  <script src="js/staff.js?v=20261204" defer></script>
+  <script src="js/student.js?v=20261204" defer></script>
+  <script src="js/student-money.js?v=20261204" defer></script>
+  <script src="js/uniform.js?v=20261204" defer></script>
+  <script src="js/promotion.js?v=20261204" defer></script>
+  <script src="js/reports.js?v=20261204" defer></script>
+  <script src="js/settings.js?v=20261204" defer></script>
+  <script src="js/dashboard.js?v=20261204" defer></script>
+  <script src="js/app.js?v=20261204" defer></script>
 
 </body>
 

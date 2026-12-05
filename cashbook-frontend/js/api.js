@@ -37,6 +37,13 @@ window.AppState = window.AppState || {
 // 💡 Global In-Memory Cache Store for 0ms Instant Navigation (Always Fast & Unlimited)
 window.gDataCache = window.gDataCache || {};
 
+// 🧹 One-Time Self-Heal: ယခင် bug ကြောင့် localStorage ထဲ ကျန်နေသော checkLogin cache များကို ချက်ချင်း ဖျက်သိမ်းသည်
+try {
+  Object.keys(localStorage).forEach(k => {
+    if (k.startsWith('api_cache_checkLogin')) localStorage.removeItem(k);
+  });
+} catch (e) { }
+
 // ==============================================================================
 // 💡 OFFLINE SYNC ENGINE & LOCAL QUEUE MANAGER (Income Isolated & Safe Temp Vouchers)
 // ==============================================================================
@@ -469,7 +476,10 @@ window.ErrorLogger = {
 };
 
 function getFreshAuthToken() {
-  const token = localStorage.getItem('golden_auth_token') || (window.AppState ? window.AppState.authToken : null) || '';
+  const token = localStorage.getItem('golden_auth_token')
+    || localStorage.getItem('token')
+    || (window.AppState ? window.AppState.authToken : null)
+    || '';
   if (window.AppState) window.AppState.authToken = token;
   return token;
 }
@@ -491,22 +501,29 @@ window.callApi = async function (action, payload = {}, method = 'POST') {
   let baseUrl = getApiWorkerUrl();
   let url = String(baseUrl).trim().replace(/\/+$/, '');
 
-  const isReadAction = action.startsWith('get') || action.startsWith('check') || action.startsWith('lookup');
+  const isAuthAction = (action === 'checkLogin');
+
+  // 🛡️ FIX: checkLogin ကို လုံးဝ Cache မလုပ်ရ (Expired JWT Loop & Password Leak ကာကွယ်ခြင်း)
+  const isReadAction = !isAuthAction && (
+    action.startsWith('get') || action.startsWith('check') || action.startsWith('lookup')
+  );
 
   const isActualMutation = action.startsWith('save') ||
     action.startsWith('update') ||
     action.startsWith('delete') ||
     action.startsWith('recalculate');
 
-  const forceRefresh = payload.forceRefresh === true;
+  const forceRefresh = isAuthAction || payload.forceRefresh === true;
   const { forceRefresh: _, ...extractedPayload } = payload;
   serverPayload = extractedPayload;
 
-  const cacheKey = `${action}_${JSON.stringify(serverPayload)}`;
+  const cacheKey = isAuthAction ? '' : `${action}_${JSON.stringify(serverPayload)}`;
 
   try {
-    const currentToken = getFreshAuthToken();
-    const currentRole = localStorage.getItem('golden_user_role') || (window.AppState ? window.AppState.currentUserRole : '') || '';
+    const currentToken = isAuthAction ? '' : getFreshAuthToken();
+    const currentRole = isAuthAction
+      ? ''
+      : (localStorage.getItem('golden_user_role') || (window.AppState ? window.AppState.currentUserRole : '') || '');
 
     if (isReadAction && !forceRefresh) {
       const cachedRes = window.getApiCache(cacheKey);
@@ -519,7 +536,7 @@ window.callApi = async function (action, payload = {}, method = 'POST') {
       'Content-Type': 'application/json'
     };
 
-    if (currentToken) {
+    if (currentToken && !isAuthAction) {
       headers['Authorization'] = `Bearer ${currentToken}`;
     }
 
@@ -540,13 +557,16 @@ window.callApi = async function (action, payload = {}, method = 'POST') {
       const separator = url.includes('?') ? '&' : '?';
       url = `${url}${separator}${params.toString()}`;
     } else {
-      options.body = JSON.stringify({
-        action: action,
-        token: currentToken,
-        authToken: currentToken,
-        role: currentRole,
-        ...serverPayload
-      });
+      const bodyObj = isAuthAction
+        ? { action: action, ...serverPayload }
+        : {
+            action: action,
+            token: currentToken,
+            authToken: currentToken,
+            role: currentRole,
+            ...serverPayload
+          };
+      options.body = JSON.stringify(bodyObj);
     }
 
     const response = await fetch(url, options);
@@ -555,7 +575,6 @@ window.callApi = async function (action, payload = {}, method = 'POST') {
     if (response.status === 401) {
       console.warn(`[API 401] Unauthorized access for action: ${action}`);
 
-      // 1. Purge all auth and session keys
       if (typeof window.clearAuthStorage === 'function') {
         window.clearAuthStorage();
       } else {
@@ -576,7 +595,6 @@ window.callApi = async function (action, payload = {}, method = 'POST') {
 
       window.clearAllApiCache();
 
-      // 2. Intelligent Detection: Standalone Pages (Canteen POS / PM Cashier) vs Main ERP
       const currentUrl = (window.location.href || '').toLowerCase();
       const isStandalonePage = currentUrl.includes('canteen-pos') || currentUrl.includes('pm-cashier');
 
@@ -587,14 +605,18 @@ window.callApi = async function (action, payload = {}, method = 'POST') {
             window.showToast("ERROR", "⚠️ Session သက်တမ်း ကုန်ဆုံးသွားပါပြီ။ Login သို့ ပြန်လည်ပို့ဆောင်နေပါသည်...");
           }
           setTimeout(() => {
-            window.location.href = '/?session_expired=1';
+            window.location.replace('/?session_expired=1');
           }, 600);
         }
         throw new Error("HTTP Error: 401 (Session Expired - Redirecting to Login)");
       }
 
-      // 3. Main ERP (index.html) Behavior
-      document.documentElement.className = 'dark not-authed';
+      // 🎯 FIX: Inline !important style ကို ကျော်နိုင်ရန် showLogin() ကို တိုက်ရိုက်ခေါ်မည်
+      if (typeof window.showLogin === 'function') {
+        window.showLogin();
+      } else {
+        document.documentElement.className = 'dark not-authed';
+      }
 
       const loginErrBox = document.getElementById('login-error');
       if (loginErrBox) {
@@ -644,9 +666,12 @@ window.callApi = async function (action, payload = {}, method = 'POST') {
     }
 
     if (window.ErrorLogger) {
+      // 🛡️ FIX: Password ကို Error Log ထဲ မသိမ်းမိစေရန် Redact လုပ်ခြင်း
+      const safeLogPayload = { ...serverPayload };
+      if ('password' in safeLogPayload) safeLogPayload.password = '***';
       window.ErrorLogger.logError(`API_CALL_${action}`, err, {
         action: action,
-        payload: serverPayload,
+        payload: safeLogPayload,
         method: method
       });
     }
