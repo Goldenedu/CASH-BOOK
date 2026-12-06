@@ -299,28 +299,19 @@ function filterCashierData(list, searchVal, fromDate, toDate) {
 }
 
 function updateQuickDateButtonsCashier(activeMode) {
-  const modes = ['all', 'today', 'month'];
-  const activeCls = "px-2.5 py-1 rounded-md text-[11px] font-bold transition-all bg-indigo-600/30 text-indigo-200 border border-indigo-500/40";
-  const inactiveCls = "px-2.5 py-1 rounded-md text-[11px] font-bold transition-all text-slate-400 hover:text-slate-200 border border-transparent";
-
-  modes.forEach(m => {
+  ['all', 'today', 'month'].forEach(m => {
     const btn = document.getElementById(`ca-qdate-${m}`);
-    if (btn) btn.className = (m === activeMode) ? activeCls : inactiveCls;
+    if (btn) btn.className = (m === activeMode) ? 'g-qdate-btn is-active' : 'g-qdate-btn';
   });
-
   const calBtn = document.getElementById('ca-qdate-custom-btn');
-  if (calBtn) {
-    calBtn.className = (activeMode === 'custom')
-      ? "px-2 py-1 rounded-md text-[11px] transition-all bg-indigo-600/30 text-indigo-200 border border-indigo-500/40"
-      : "px-2 py-1 rounded-md text-[11px] text-slate-400 hover:text-white transition-all border border-transparent";
-  }
+  if (calBtn) calBtn.className = (activeMode === 'custom') ? 'g-qdate-btn is-active' : 'g-qdate-btn';
 }
 
 function setQuickDateCashier(mode) {
   const fromEl = document.getElementById('ca-date-from');
   const toEl = document.getElementById('ca-date-to');
   const pop = document.getElementById('ca-custom-date-popover');
-  if (pop) pop.classList.add('hidden');
+  if (pop) pop.style.display = 'none';
 
   const now = new Date(Date.now() + (6.5 * 3600 * 1000));
   const todayStr = now.toISOString().slice(0, 10);
@@ -347,7 +338,8 @@ function setQuickDateCashier(mode) {
 function toggleCustomDatePopoverCashier(e) {
   if (e && e.stopPropagation) e.stopPropagation();
   const pop = document.getElementById('ca-custom-date-popover');
-  if (pop) pop.classList.toggle('hidden');
+  if (!pop) return;
+  pop.style.display = (pop.style.display === 'flex') ? 'none' : 'flex';
 }
 
 function onCustomDateChangeCashier() {

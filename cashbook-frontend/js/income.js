@@ -86,28 +86,19 @@ function filterIncomeData(list, searchVal, fromDate, toDate) {
 }
 
 function updateQuickDateButtonsIncome(activeMode) {
-  var modes = ['all', 'today', 'month'];
-  var activeCls = "px-2.5 py-1 rounded-md text-[11px] font-bold transition-all bg-indigo-600/30 text-indigo-200 border border-indigo-500/40";
-  var inactiveCls = "px-2.5 py-1 rounded-md text-[11px] font-bold transition-all text-slate-400 hover:text-slate-200 border border-transparent";
-
-  modes.forEach(function (m) {
+  ['all', 'today', 'month'].forEach(function (m) {
     var btn = document.getElementById('inc-qdate-' + m);
-    if (btn) btn.className = (m === activeMode) ? activeCls : inactiveCls;
+    if (btn) btn.className = (m === activeMode) ? 'g-qdate-btn is-active' : 'g-qdate-btn';
   });
-
   var calBtn = document.getElementById('inc-qdate-custom-btn');
-  if (calBtn) {
-    calBtn.className = (activeMode === 'custom')
-      ? "px-2 py-1 rounded-md text-[11px] transition-all bg-indigo-600/30 text-indigo-200 border border-indigo-500/40"
-      : "px-2 py-1 rounded-md text-[11px] text-slate-400 hover:text-white transition-all border border-transparent";
-  }
+  if (calBtn) calBtn.className = (activeMode === 'custom') ? 'g-qdate-btn is-active' : 'g-qdate-btn';
 }
 
 function setQuickDateIncome(mode) {
   var fromEl = document.getElementById('income-date-from');
   var toEl = document.getElementById('income-date-to');
   var pop = document.getElementById('inc-custom-date-popover');
-  if (pop) pop.classList.add('hidden');
+  if (pop) pop.style.display = 'none';
 
   var now = new Date(Date.now() + (6.5 * 3600 * 1000));
   var todayStr = now.toISOString().slice(0, 10);
@@ -134,7 +125,8 @@ function setQuickDateIncome(mode) {
 function toggleCustomDatePopoverIncome(e) {
   if (e && e.stopPropagation) e.stopPropagation();
   var pop = document.getElementById('inc-custom-date-popover');
-  if (pop) pop.classList.toggle('hidden');
+  if (!pop) return;
+  pop.style.display = (pop.style.display === 'flex') ? 'none' : 'flex';
 }
 
 function onCustomDateChangeIncome() {
@@ -149,13 +141,10 @@ function clearDateFilterIncome() {
   setQuickDateIncome('all');
 }
 
-// အပြင်ဘက် နှိပ်လျှင် Custom Date Popover များ အလိုအလျောက် ပိတ်စေရန်
-document.addEventListener('click', function (e) {
+document.addEventListener('click', function () {
   ['inc-custom-date-popover', 'bck-custom-date-popover', 'ca-custom-date-popover'].forEach(function (id) {
     var pop = document.getElementById(id);
-    if (pop && !pop.classList.contains('hidden') && !pop.contains(e.target)) {
-      pop.classList.add('hidden');
-    }
+    if (pop) pop.style.display = 'none';
   });
 });
 
@@ -1072,53 +1061,87 @@ function ensureIncomeFyFilterDropdown() {
     (startYear + 1) + '-' + (startYear + 2)
   ];
 
-  // Auto-upgrade old wide date bar in income.html into Screenshot 2 compact bar if not upgraded yet
+  // Ensure Scoped Styles exist even if income.html was cached
+  if (!document.getElementById('g-toolbar-shared-style')) {
+    var st = document.createElement('style');
+    st.id = 'g-toolbar-shared-style';
+    st.textContent =
+      '.g-toolbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;width:100%;box-sizing:border-box;background:#0c1322;border:1px solid #1e293b;border-radius:12px;padding:8px 12px;}' +
+      '.g-toolbar-left{display:flex;flex-wrap:wrap;align-items:center;gap:8px;flex:1 1 auto;min-width:0;}' +
+      '.g-search-wrap{position:relative;flex:1 1 200px;max-width:265px;min-width:165px;}' +
+      '.g-search-icon{position:absolute;left:11px;top:50%;transform:translateY(-50%);color:#64748b;font-size:11px;pointer-events:none;}' +
+      '.g-search-input{width:100%;height:34px;box-sizing:border-box;padding:0 10px 0 32px;font-size:12px;color:#f8fafc;background:#0f172a;border:1px solid #1e293b;border-radius:8px;outline:none;}' +
+      '.g-search-input:focus{border-color:#6366f1;}' +
+      '.g-fy-pill{position:relative;display:inline-flex;align-items:center;gap:6px;height:34px;padding:0 10px;background:#0f172a;border:1px solid #1e293b;border-radius:8px;flex-shrink:0;box-sizing:border-box;}' +
+      '.g-fy-select{background:transparent;color:#f1f5f9;font-size:12px;font-weight:700;border:none;outline:none;cursor:pointer;appearance:none;-webkit-appearance:none;padding-right:14px;}' +
+      '.g-fy-select option{background:#0f172a;color:#f1f5f9;}' +
+      '.g-fy-caret{position:absolute;right:9px;top:50%;transform:translateY(-50%);color:#94a3b8;font-size:9px;pointer-events:none;}' +
+      '.g-qdate-group{position:relative;display:inline-flex;align-items:center;gap:2px;height:34px;padding:2px;background:#0f172a;border:1px solid #1e293b;border-radius:8px;flex-shrink:0;box-sizing:border-box;}' +
+      '.g-qdate-btn{height:28px;padding:0 10px;border-radius:6px;border:1px solid transparent;background:transparent;color:#94a3b8;font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap;outline:none;display:inline-flex;align-items:center;justify-content:center;}' +
+      '.g-qdate-btn:hover{color:#f8fafc;background:rgba(30,41,59,0.5);}' +
+      '.g-qdate-btn.is-active{background:rgba(79,70,229,0.25);color:#a5b4fc;border:1px solid rgba(99,102,241,0.45);}' +
+      '.g-date-popover{display:none;position:absolute;left:0;top:calc(100% + 8px);z-index:60;background:#0e172a;border:1px solid #334155;border-radius:12px;padding:10px 12px;box-shadow:0 20px 40px rgba(0,0,0,0.65);align-items:center;gap:8px;flex-wrap:wrap;width:max-content;max-width:92vw;}' +
+      '.g-date-field{display:inline-flex;align-items:center;gap:6px;background:#090d16;border:1px solid #1e293b;border-radius:8px;padding:4px 8px;}' +
+      '.g-date-field span{font-size:10px;font-weight:700;color:#94a3b8;text-transform:uppercase;}' +
+      '.g-date-field input{background:transparent;border:none;color:#f8fafc;font-size:11px;outline:none;cursor:pointer;}' +
+      '.g-popover-reset{background:transparent;border:none;color:#fb7185;font-size:11px;font-weight:700;padding:4px 8px;cursor:pointer;outline:none;}' +
+      '.g-toolbar-right{display:flex;align-items:center;gap:6px;flex-shrink:0;margin-left:auto;}' +
+      '.g-act-btn{height:34px;padding:0 10px;border-radius:8px;border:none;background:transparent;color:#cbd5e1;font-size:12px;font-weight:700;cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center;gap:6px;outline:none;}' +
+      '.g-act-btn:hover{color:#ffffff;background:rgba(30,41,59,0.65);}' +
+      '.g-add-btn{height:34px;padding:0 14px;border-radius:8px;border:none;background:#4f46e5;color:#ffffff;font-size:12px;font-weight:800;cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center;gap:6px;outline:none;box-shadow:0 4px 12px rgba(79,70,229,0.3);}' +
+      '@media(max-width:640px){.g-search-wrap{flex:1 1 100%;max-width:100%;}.g-toolbar-right{width:100%;justify-content:flex-end;}}';
+    document.head.appendChild(st);
+  }
+
   var searchEl = document.getElementById('income-search');
   if (searchEl && !document.getElementById('inc-qdate-all')) {
     var searchWrap = searchEl.parentElement;
     var leftGroup = searchWrap ? searchWrap.parentElement : null;
     var outerBar = leftGroup ? leftGroup.parentElement : null;
 
+    if (outerBar) outerBar.className = 'g-toolbar';
+    if (leftGroup) leftGroup.className = 'g-toolbar-left';
     if (searchWrap) {
-      searchWrap.className = "relative w-48 xl:w-56 shrink-0";
-      searchEl.className = "w-full pl-8 pr-3 py-1.5 text-xs rounded-lg bg-[#0f172a] border border-slate-800 text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 transition-all";
+      searchWrap.className = 'g-search-wrap';
+      searchWrap.innerHTML =
+        '<i class="fa-solid fa-magnifying-glass g-search-icon"></i>' +
+        '<input type="text" id="income-search" oninput="onSearchInputIncome()" placeholder="Search student name, FYID, ID..." class="g-search-input">';
+      searchWrap.querySelector('#income-search').value = searchEl.value || '';
     }
-    if (outerBar) {
-      outerBar.className = "flex flex-wrap lg:flex-nowrap justify-between items-center bg-[#0c1322] border border-slate-800/90 px-3 py-2 rounded-xl gap-2 w-full box-border";
-    }
-    if (leftGroup) {
-      leftGroup.className = "flex flex-wrap sm:flex-nowrap items-center gap-2 min-w-0";
-      var oldFrom = document.getElementById('income-date-from');
-      var oldDateBox = oldFrom ? oldFrom.parentElement : null;
-      var oldFySelect = document.getElementById('income-filter-fy');
-      var oldFyBox = oldFySelect ? oldFySelect.parentElement : null;
-      if (oldFyBox && oldFyBox !== leftGroup) oldFyBox.remove();
-      if (oldDateBox && oldDateBox !== leftGroup) oldDateBox.remove();
 
-      var compactControlsHtml =
-        '<div class="flex items-center gap-1.5 bg-[#0f172a] border border-slate-800 px-2.5 py-1.5 rounded-lg text-xs shrink-0">' +
-          '<i class="fa-regular fa-calendar-days text-indigo-400 text-xs"></i>' +
-          '<select id="income-filter-fy" onchange="onFyFilterChangeIncome()" class="bg-[#0f172a] text-slate-100 font-bold text-xs outline-none cursor-pointer pr-1"></select>' +
+    var oldFrom = document.getElementById('income-date-from');
+    var oldDateBox = oldFrom ? oldFrom.parentElement : null;
+    var oldFySelect = document.getElementById('income-filter-fy');
+    var oldFyBox = oldFySelect ? oldFySelect.parentElement : null;
+    if (oldFyBox && oldFyBox !== leftGroup) oldFyBox.remove();
+    if (oldDateBox && oldDateBox !== leftGroup) oldDateBox.remove();
+
+    if (searchWrap) {
+      searchWrap.insertAdjacentHTML('afterend',
+        '<div class="g-fy-pill">' +
+          '<i class="fa-regular fa-calendar-days" style="color:#818cf8;font-size:12px;"></i>' +
+          '<select id="income-filter-fy" onchange="onFyFilterChangeIncome()" class="g-fy-select"></select>' +
+          '<i class="fa-solid fa-chevron-down g-fy-caret"></i>' +
         '</div>' +
-        '<div class="relative flex items-center bg-[#0f172a] border border-slate-800 p-0.5 rounded-lg text-xs shrink-0">' +
-          '<button type="button" id="inc-qdate-all" onclick="setQuickDateIncome(\'all\')" class="px-2.5 py-1 rounded-md text-[11px] font-bold transition-all bg-indigo-600/30 text-indigo-200 border border-indigo-500/40">All</button>' +
-          '<button type="button" id="inc-qdate-today" onclick="setQuickDateIncome(\'today\')" class="px-2.5 py-1 rounded-md text-[11px] font-bold transition-all text-slate-400 hover:text-slate-200 border border-transparent">Today</button>' +
-          '<button type="button" id="inc-qdate-month" onclick="setQuickDateIncome(\'month\')" class="px-2.5 py-1 rounded-md text-[11px] font-bold transition-all text-slate-400 hover:text-slate-200 border border-transparent">This Month</button>' +
-          '<button type="button" id="inc-qdate-custom-btn" onclick="toggleCustomDatePopoverIncome(event)" class="px-2 py-1 rounded-md text-[11px] text-slate-400 hover:text-white transition-all border border-transparent" title="Custom Date Range"><i class="fa-regular fa-calendar"></i></button>' +
-          '<div id="inc-custom-date-popover" class="hidden absolute left-0 top-full mt-2 z-50 bg-[#0e172a] border border-slate-700 rounded-xl p-3 shadow-2xl flex flex-col sm:flex-row items-center gap-2 min-w-[290px]">' +
-            '<div class="flex items-center gap-1.5 bg-[#090d16] border border-slate-800 px-2 py-1 rounded-lg">' +
-              '<span class="text-[10px] text-slate-400 font-bold uppercase">From:</span>' +
-              '<input type="date" id="income-date-from" onchange="onCustomDateChangeIncome()" class="bg-transparent text-white text-xs outline-none cursor-pointer">' +
-            '</div>' +
-            '<div class="flex items-center gap-1.5 bg-[#090d16] border border-slate-800 px-2 py-1 rounded-lg">' +
-              '<span class="text-[10px] text-slate-400 font-bold uppercase">To:</span>' +
-              '<input type="date" id="income-date-to" onchange="onCustomDateChangeIncome()" class="bg-transparent text-white text-xs outline-none cursor-pointer">' +
-            '</div>' +
-            '<button type="button" onclick="clearDateFilterIncome()" class="px-2 py-1 text-[11px] font-bold text-rose-400 hover:text-rose-300 transition whitespace-nowrap">Reset</button>' +
+        '<div class="g-qdate-group">' +
+          '<button type="button" id="inc-qdate-all" onclick="setQuickDateIncome(\'all\')" class="g-qdate-btn is-active">All</button>' +
+          '<button type="button" id="inc-qdate-today" onclick="setQuickDateIncome(\'today\')" class="g-qdate-btn">Today</button>' +
+          '<button type="button" id="inc-qdate-month" onclick="setQuickDateIncome(\'month\')" class="g-qdate-btn">This Month</button>' +
+          '<button type="button" id="inc-qdate-custom-btn" onclick="toggleCustomDatePopoverIncome(event)" class="g-qdate-btn" style="padding:0 8px;" title="Custom Date Range"><i class="fa-regular fa-calendar"></i></button>' +
+          '<div id="inc-custom-date-popover" class="g-date-popover" onclick="event.stopPropagation()">' +
+            '<div class="g-date-field"><span>From:</span><input type="date" id="income-date-from" onchange="onCustomDateChangeIncome()"></div>' +
+            '<div class="g-date-field"><span>To:</span><input type="date" id="income-date-to" onchange="onCustomDateChangeIncome()"></div>' +
+            '<button type="button" onclick="clearDateFilterIncome()" class="g-popover-reset">Reset</button>' +
           '</div>' +
-        '</div>';
+        '</div>'
+      );
+    }
 
-      searchWrap.insertAdjacentHTML('afterend', compactControlsHtml);
+    if (outerBar && outerBar.children[1]) {
+      outerBar.children[1].className = 'g-toolbar-right';
+      Array.from(outerBar.children[1].querySelectorAll('button')).forEach(function (btn, idx, arr) {
+        btn.className = (idx === arr.length - 1) ? 'g-add-btn' : 'g-act-btn';
+      });
     }
   }
 

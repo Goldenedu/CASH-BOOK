@@ -84,28 +84,19 @@ function filterBankCashKitData(list, searchVal, fromDate, toDate) {
 }
 
 function updateQuickDateButtonsBCK(activeMode) {
-  var modes = ['all', 'today', 'month'];
-  var activeCls = "px-2.5 py-1 rounded-md text-[11px] font-bold transition-all bg-indigo-600/30 text-indigo-200 border border-indigo-500/40";
-  var inactiveCls = "px-2.5 py-1 rounded-md text-[11px] font-bold transition-all text-slate-400 hover:text-slate-200 border border-transparent";
-
-  modes.forEach(function (m) {
+  ['all', 'today', 'month'].forEach(function (m) {
     var btn = document.getElementById('bck-qdate-' + m);
-    if (btn) btn.className = (m === activeMode) ? activeCls : inactiveCls;
+    if (btn) btn.className = (m === activeMode) ? 'g-qdate-btn is-active' : 'g-qdate-btn';
   });
-
   var calBtn = document.getElementById('bck-qdate-custom-btn');
-  if (calBtn) {
-    calBtn.className = (activeMode === 'custom')
-      ? "px-2 py-1 rounded-md text-[11px] transition-all bg-indigo-600/30 text-indigo-200 border border-indigo-500/40"
-      : "px-2 py-1 rounded-md text-[11px] text-slate-400 hover:text-white transition-all border border-transparent";
-  }
+  if (calBtn) calBtn.className = (activeMode === 'custom') ? 'g-qdate-btn is-active' : 'g-qdate-btn';
 }
 
 function setQuickDateBCK(mode) {
   var fromEl = document.getElementById('bck-date-from');
   var toEl = document.getElementById('bck-date-to');
   var pop = document.getElementById('bck-custom-date-popover');
-  if (pop) pop.classList.add('hidden');
+  if (pop) pop.style.display = 'none';
 
   var now = new Date(Date.now() + (6.5 * 3600 * 1000));
   var todayStr = now.toISOString().slice(0, 10);
@@ -133,7 +124,8 @@ function setQuickDateBCK(mode) {
 function toggleCustomDatePopoverBCK(e) {
   if (e && e.stopPropagation) e.stopPropagation();
   var pop = document.getElementById('bck-custom-date-popover');
-  if (pop) pop.classList.toggle('hidden');
+  if (!pop) return;
+  pop.style.display = (pop.style.display === 'flex') ? 'none' : 'flex';
 }
 
 function onCustomDateChangeBCK() {
