@@ -1454,15 +1454,6 @@ function onSearchInputSettlement() {
   }, 450);
 }
 
-function clearDateFilterSettlement() {
-  const dFrom = document.getElementById('settle-history-date-from');
-  const dTo = document.getElementById('settle-history-date-to');
-  if (dFrom) dFrom.value = '';
-  if (dTo) dTo.value = '';
-  gSettlePage = 1;
-  loadAdminSettlementHistory(false, false);
-}
-
 function changePageSettlement(delta) {
   gSettlePage = Math.max(1, gSettlePage + delta);
   loadAdminSettlementHistory(false, false);
@@ -1856,15 +1847,6 @@ function onSearchInputPmCashierBook() {
 }
 
 function onPmCashierFilterChange() {
-  gPmCashierPage = 1;
-  loadPmCashierBookData(false, false);
-}
-
-function clearDateFilterPmCashierBook() {
-  const f = document.getElementById('pm-cashier-date-from');
-  const t = document.getElementById('pm-cashier-date-to');
-  if (f) f.value = '';
-  if (t) t.value = '';
   gPmCashierPage = 1;
   loadPmCashierBookData(false, false);
 }
