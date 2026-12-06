@@ -4,6 +4,7 @@
  * File: js/income.js (Location: cashbook-frontend/js/income.js)
  * 💡 Features: Refactored with Global api.js for DRY Principle
  *              🎯 Auto-scaling Font Size & Header Labels update (MMK) exactly like Dashboard
+ *              🔍 Multi-FY Student Lookup (`lookupStudentById` Fallback + Live FY Change Binding)
  * ==============================================================================
  */
 
@@ -208,20 +209,18 @@ window.invalidateIncomeMasterCache = async function (refreshPromo = true, refres
 };
 
 function renderStatsIncome(stats) {
-  updateIncKpiLabels(); // Add (MMK) to titles
+  updateIncKpiLabels();
 
   var incTotal = document.getElementById('inc-total-income');
   var expTotal = document.getElementById('inc-total-expense');
   var balTotal = document.getElementById('inc-balance');
   var countTotal = document.getElementById('inc-entries-count');
 
-  // Removed trailing MMK from values
   if (incTotal) incTotal.textContent = Number(stats.totalIncome || 0).toLocaleString('en-US');
   if (expTotal) expTotal.textContent = Number(stats.totalExpense || 0).toLocaleString('en-US');
   if (balTotal) balTotal.textContent = Number(stats.balance || 0).toLocaleString('en-US');
   if (countTotal) countTotal.textContent = Number(incomeTotalRows || 0).toLocaleString('en-US');
 
-  // Trigger Auto Scale
   setTimeout(adjustIncKpiFontSizes, 50);
 }
 
@@ -244,7 +243,6 @@ function renderTableIncome() {
     return;
   }
 
-  // 🎯 Phase 3: Row-Level Central Policy Lock (Daily Lock & Friday Exception)
   var isViewer = (localStorage.getItem('golden_user_role') === "Viewer");
 
   tbody.innerHTML = filteredRows.map(function (row) {
@@ -259,7 +257,6 @@ function renderTableIncome() {
     var lockTitle = isPending ? "Pending Offline Sync" : (isPolicyLocked ? mutation.reason : (row.isLocked ? "Locked" : ""));
     var disabledAttr = isLocked ? 'disabled' : '';
 
-    // 🎯 Offline ပုံမှန်မဟုတ်ဘဲ Pending ဖြစ်နေပါက ရွှေဝါရောင် PENDING Badge ဖြင့် ပြသမည်
     var catBadge = isPending
       ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-500/20 text-amber-300 border border-amber-500/30 animate-pulse">⏳ PENDING</span>'
       : (typeof window.formatCategoryBadgeHtml === 'function' ? window.formatCategoryBadgeHtml(row.category) : window.escapeHtml(row.category));
@@ -303,13 +300,11 @@ function renderTableIncome() {
 }
 
 /**
- * 💡 FY-Scoped Student Lookup & Live Rate Calculation
- */
-/**
- * 💡 FY-Scoped Student Lookup & Live Rate Calculation (Offline-First Supported)
+ * 💡 FY-Scoped Student Lookup & Live Rate Calculation (Offline-First + Multi-FY Server Lookup Fallback)
  */
 async function onStudentIdOrFYChangeIncome() {
-  var fyVal = document.getElementById('inc-fy')?.value || window.getCurrentAcademicYear();
+  var fyRawVal = document.getElementById('inc-fy')?.value || window.getCurrentAcademicYear();
+  var fyVal = String(fyRawVal).trim().replace(/^FY\s*/i, '');
   var idVal = document.getElementById('inc-id-search')?.value.trim();
 
   var fyidShow = document.getElementById('inc-fyid-show');
@@ -326,7 +321,7 @@ async function onStudentIdOrFYChangeIncome() {
   var paddedId = String(idVal).padStart(4, '0');
   var targetFyid = `${fyShort}-STU-${paddedId}`;
 
-  // 📶 Offline-First: ပထမဦးစွာ localStorage ရှိ pre-fetched offline master cache မှ 0ms ဖြင့် ရှာသည် (D1 Quota = 0)
+  // 📶 1. Offline-First: Check localStorage pre-fetched master cache for selected FY
   if (!studentsByFyCache[fyVal]) {
     try {
       const cacheKey = `golden_master_students_${fyVal}`;
@@ -353,19 +348,41 @@ async function onStudentIdOrFYChangeIncome() {
   var list = studentsByFyCache[fyVal] || [];
   var idValNum = window.parseCleanIntId(idVal);
 
+  // Selected FY နှင့် ကိုက်ညီသော Row ကို ဦးစားပေးရှာသည်
   var student = list.find(function (s) {
+    var sFy = String(s.fy || '').trim().replace(/^FY\s*/i, '');
     var sFyid = window.sanitizeFyidStr(s.fyid || '').toLowerCase();
     var sStudentIdNum = window.parseCleanIntId(s.student_id ?? s.studentId ?? s.id);
 
+    var fyMatches = (!sFy || sFy === fyVal);
     var fyidMatches = (sFyid === targetFyid.toLowerCase());
     var idMatches = (!isNaN(sStudentIdNum) && !isNaN(idValNum) && sStudentIdNum === idValNum);
 
-    return fyidMatches || idMatches;
+    return fyMatches && (fyidMatches || idMatches);
   });
 
+  // 🔍 2. Multi-FY Server Lookup Fallback:
+  // Local cache တွင် မတွေ့ပါက (သို့) ကျောင်းသားကို 2027-2028 သို့ ပြောင်းထားပြီး 2026-2027 လခကျန် လာသွင်းသည့်အခါ
+  // 1-Row `lookupStudentById` ဖြင့် တိုက်ရိုက် ရှာဖွေပေးသည်
+  if (!student && navigator.onLine && idValNum > 0) {
+    try {
+      var singleRes = await callApi('lookupStudentById', { studentId: idValNum, fy: fyVal }, 'GET');
+      if (singleRes && singleRes.success && singleRes.data) {
+        student = singleRes.data;
+        if (!Array.isArray(studentsByFyCache[fyVal])) studentsByFyCache[fyVal] = [];
+        studentsByFyCache[fyVal].push(student);
+      }
+    } catch (e) {
+      console.warn("Multi-FY lookupStudentById fallback warning:", e);
+    }
+  }
+
   if (student) {
-    var actualFyid = window.sanitizeFyidStr(student.fyid) || targetFyid;
-    var actualName = student.name || student.fyidName || student.fyid_name || '';
+    var stuFyClean = String(student.fy || fyVal).trim().replace(/^FY\s*/i, '');
+    var actualFyid = (stuFyClean === fyVal && student.fyid)
+      ? window.sanitizeFyidStr(student.fyid)
+      : targetFyid;
+    var actualName = String(student.name || student.fyidName || student.fyid_name || '').replace(/^(\[[^\]]+\]\s*)+/, '').trim();
 
     if (fyidShow) fyidShow.value = actualFyid;
     if (fyidNameShow) fyidNameShow.value = actualName;
@@ -381,7 +398,7 @@ async function onStudentIdOrFYChangeIncome() {
     await onAccountNameOrCategoryChangeIncome();
   } else {
     if (fyidShow) fyidShow.value = targetFyid;
-    if (fyidNameShow) fyidNameShow.value = "ကျောင်းသား စာရင်း ရှာမတွေ့ပါ။ (Offline Mode)";
+    if (fyidNameShow) fyidNameShow.value = "ကျောင်းသား စာရင်း ရှာမတွေ့ပါ။";
 
     if (document.getElementById('inc-class')) document.getElementById('inc-class').value = "";
     if (document.getElementById('inc-promo')) document.getElementById('inc-promo').value = "";
@@ -426,7 +443,6 @@ async function onAccountNameOrCategoryChangeIncome() {
     return;
   }
 
-  // 📶 ၁။ အော့ဖ်လိုင်းအတွက် LocalStorage မှ Pre-cached Promo Matrix အား အရင်ဆုံး ဖတ်ယူသည် (0 D1 Read)
   if (!promoMatrixCache || !Array.isArray(promoMatrixCache) || promoMatrixCache.length === 0) {
     try {
       const cachedPromo = localStorage.getItem('golden_master_promo_matrix');
@@ -436,7 +452,6 @@ async function onAccountNameOrCategoryChangeIncome() {
     } catch (e) { }
   }
 
-  // Cache တွင် မရှိသေးဘဲ အွန်လိုင်းဖြစ်နေပါက API လှမ်းခေါ်မည်
   if ((!promoMatrixCache || promoMatrixCache.length === 0) && navigator.onLine) {
     try {
       var res = await callApi('getPromotionData', {}, 'GET');
@@ -461,6 +476,14 @@ async function onAccountNameOrCategoryChangeIncome() {
     });
 
     if (!match) {
+      match = promoMatrixCache.find(function (r) {
+        var rClass = String(r.class || '').trim().toLowerCase().replace(/\s+/g, '');
+        var rCat = String(r.category || '').trim().toLowerCase().replace(/\s+/g, '');
+        return (rClass === cleanClass) && (rCat === cleanCat);
+      });
+    }
+
+    if (!match) {
       match = promoMatrixCache.find(r => r.class && r.class.toLowerCase().replace(/\s+/g, '') === cleanClass);
     }
 
@@ -481,7 +504,6 @@ async function onAccountNameOrCategoryChangeIncome() {
     }
   }
 
-  // 🎯 ရရှိလာသော နှုန်းထားကို Standard AUT Amount နှင့် Credit အကွက်များသို့ အလိုအလျောက် ထည့်သွင်းပေးခြင်း
   if (autAmtEl) autAmtEl.value = calculatedFee;
   if (creditEl) creditEl.value = calculatedFee;
   if (debitEl) debitEl.value = 0;
@@ -529,9 +551,14 @@ function updateSplitAmountsIncome() {
 }
 
 /**
- * 💡 Dynamic Event Binder for Modal Inputs
+ * 💡 Dynamic Event Binder for Modal Inputs (Includes `#inc-fy` Live Change Binding!)
  */
 function bindIncomeModalLiveEvents() {
+  var fyEl = document.getElementById('inc-fy');
+  if (fyEl) {
+    fyEl.onchange = onStudentIdOrFYChangeIncome;
+  }
+
   var accEl = document.getElementById('inc-account-name') || document.getElementById('inc-account');
   if (accEl) {
     accEl.onchange = onAccountNameOrCategoryChangeIncome;
@@ -599,22 +626,20 @@ function populateFYDropdownIncome() {
   var fySelect = document.getElementById('inc-fy');
   if (!fySelect) return;
 
-  var currentYear = new Date().getFullYear();
+  var currentFy = window.getCurrentAcademicYear();
+  var startYear = parseInt(String(currentFy).split('-')[0], 10) || new Date().getFullYear();
   var options = [
-    `${currentYear - 1}-${currentYear}`,
-    `${currentYear}-${currentYear + 1}`,
-    `${currentYear + 1}-${currentYear + 2}`
+    `${startYear - 1}-${startYear}`,
+    `${startYear}-${startYear + 1}`,
+    `${startYear + 1}-${startYear + 2}`
   ];
 
   fySelect.innerHTML = options.map(function (fy) { return '<option value="' + fy + '">' + fy + '</option>'; }).join('');
-  fySelect.value = window.getCurrentAcademicYear();
+  fySelect.value = currentFy;
 }
 
 /**
- * 💡 Save / Submit Income Entry with Double Submit Lock
- */
-/**
- * 💡 Save / Submit Income Entry with Offline Interceptor Support
+ * 💡 Save / Submit Income Entry with Double Submit Lock & Offline Interceptor Support
  */
 async function saveIncomeForm(e) {
   if (e && e.preventDefault) e.preventDefault();
@@ -624,8 +649,14 @@ async function saveIncomeForm(e) {
 
   var isSplit = document.getElementById('inc-is-split')?.checked;
   var fyidShowVal = document.getElementById('inc-fyid-show')?.value;
+  var fyidNameVal = document.getElementById('inc-fyidname-show')?.value || "";
 
-  if (fyidShowVal === "Not Found" || !fyidShowVal || fyidShowVal.includes("ကျောင်းသား ရှာမတွေ့ပါ")) {
+  if (
+    fyidShowVal === "Not Found" ||
+    !fyidShowVal ||
+    fyidShowVal.includes("ကျောင်းသား ရှာမတွေ့ပါ") ||
+    fyidNameVal.includes("ကျောင်းသား စာရင်း ရှာမတွေ့ပါ")
+  ) {
     isIncomeSubmitting = false;
     if (typeof showToast === 'function') showToast("ERROR", "ကျောင်းသား စာရင်း ရှာမတွေ့သဖြင့် သွင်းယူ၍ မရပါ။");
     return;
@@ -643,7 +674,7 @@ async function saveIncomeForm(e) {
     effDate: document.getElementById('inc-effdate')?.value || "",
     fy: document.getElementById('inc-fy')?.value || window.getCurrentAcademicYear(),
     fyid: fyidShowVal,
-    fyidName: document.getElementById('inc-fyidname-show')?.value || "",
+    fyidName: fyidNameVal,
     class: document.getElementById('inc-class')?.value || "",
     category: document.getElementById('inc-category')?.value || "Boarder",
     promo: document.getElementById('inc-promo')?.value || "Original price",
@@ -684,16 +715,16 @@ async function saveIncomeForm(e) {
 }
 
 /**
- * 💡 Edit Entry
+ * 💡 Edit Entry (Preserves Clean FY Dropdown Selection & Original Amounts)
  */
-function editIncomeEntry(uniqueId) {
+async function editIncomeEntry(uniqueId) {
   var row = incomeActiveData.find(function (item) { return item.uniqueId === uniqueId; });
   if (!row) {
     if (typeof showToast === 'function') showToast("ERROR", "မူရင်း အချက်အလက် ရှာမတွေ့ပါ။");
     return;
   }
 
-  openAddModalIncome();
+  await openAddModalIncome();
 
   var uidEl = document.getElementById('inc-uniqueId');
   if (uidEl) uidEl.value = row.uniqueId || "";
@@ -705,15 +736,30 @@ function editIncomeEntry(uniqueId) {
   if (effDateEl) effDateEl.value = row.effDate || "";
 
   var fyEl = document.getElementById('inc-fy');
-  if (fyEl) fyEl.value = row.fy || "";
+  if (fyEl && row.fy) {
+    var cleanRowFy = String(row.fy).replace(/^FY\s*/i, '').trim();
+    if (!Array.from(fyEl.options).some(function (opt) { return opt.value === cleanRowFy; })) {
+      var opt = document.createElement('option');
+      opt.value = cleanRowFy;
+      opt.textContent = cleanRowFy;
+      fyEl.appendChild(opt);
+    }
+    fyEl.value = cleanRowFy;
+  }
 
   var idSearchEl = document.getElementById('inc-id-search');
   if (idSearchEl) idSearchEl.value = row.id || "";
 
-  onStudentIdOrFYChangeIncome();
+  await onStudentIdOrFYChangeIncome();
+
+  var classEl = document.getElementById('inc-class');
+  if (classEl && row.class) classEl.value = row.class;
 
   var catEl = document.getElementById('inc-category');
   if (catEl) catEl.value = row.category || "Boarder";
+
+  var promoEl = document.getElementById('inc-promo');
+  if (promoEl && row.promo) promoEl.value = row.promo;
 
   var accEl = document.getElementById('inc-account-name') || document.getElementById('inc-account');
   if (accEl) accEl.value = row.accountName || "Registration";
@@ -832,7 +878,6 @@ function exportToCSVIncome() {
 function printInvoice(uniqueId) {
   var row = incomeActiveData.find(function (item) { return (item.uniqueId === uniqueId || item.uniqueid === uniqueId); });
 
-  // အော့ဖ်လိုင်း Pending စာရင်းဖြစ်နေပါက Offline Queue ထဲမှ ရှာဖွေပေးသည်
   if (!row && window.OfflineSync) {
     const queue = window.OfflineSync.getQueue();
     const qItem = queue.find(item => item.id === uniqueId || item.payload?.uniqueId === uniqueId);
@@ -850,7 +895,6 @@ function printInvoice(uniqueId) {
     return;
   }
 
-  // ကျောင်းသားအမည်ရှေ့ရှိ [2627-STU-0001] အား ဖယ်ရှား၍ အမည်သန့်သန့် ရယူခြင်း
   var rawFullName = String(row.fyidName || row.name || '').trim();
   var studentName = rawFullName.replace(/^\[.*?\]\s*/, '').trim() || rawFullName || '-';
 
@@ -863,7 +907,6 @@ function printInvoice(uniqueId) {
     displayDesc = (row.accountName || row.category || 'Fee') + " (Refund)";
   }
 
-  // Month (e.g. Nov-26 -> Nov-2026 သို့မဟုတ် မူလအတိုင်း)
   var displayMonth = String(row.my || '-').trim();
   if (/^[A-Za-z]{3}-\d{2}$/.test(displayMonth)) {
     var mParts = displayMonth.split('-');
@@ -918,7 +961,6 @@ function printInvoice(uniqueId) {
     if (totEl) totEl.textContent = formattedAmount;
   });
 
-  // 🎯 A4 Landscape Page Size အား Print ထုတ်ချိန်တွင် သီးသန့် သတ်မှတ်ပေးခြင်း (Payslip နှင့် မရောထွေးစေရန်)
   var pageStyle = document.getElementById('dynamic-invoice-landscape-style');
   if (!pageStyle) {
     pageStyle = document.createElement('style');

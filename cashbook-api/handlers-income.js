@@ -1,13 +1,15 @@
 /**
  * ==============================================================================
- * GOLDEN ERP SYSTEM - MAIN INCOME BOOK HANDLER (CLOUDFLARE D1 - QUOTA-SHIELD V3)
+ * GOLDEN ERP SYSTEM - MAIN INCOME BOOK HANDLER (CLOUDFLARE D1 - QUOTA-SHIELD V3.2)
  * File: handlers-income.js (Location: cashbook-api/handlers-income.js)
  * 💡 Features:
  *   - 1-Row Materialized Stats & Total Count via `ledger_meta_stats` (with fail-safe fallback)
  *   - Index-Only Pagination (`ORDER BY no DESC, id DESC`, zero Temp B-Tree Sort)
  *   - Smart Search Routing (Voucher/FYID/StudentID Index Seek + Single-Pass COUNT(*) OVER())
+ *   - 🛡️ 100% ATOMIC BATCH UPDATE & SPLIT-SAFE SCOPE (Bug #4 Fixed — Zero Data Loss Risk)
+ *   - 📊 FY-SCOPED DAILY INCOME ROLLUP: Advance Next-FY Registration & Current-FY Tuition
+ *     collected on the same date never overwrite each other in Main Cash/Bank Books!
  *   - Unified Edit/Delete `fromNo` Recalculation Queue (Fixed `no` on Edit, Auto Gap-Close on Delete)
- *   - Split Payment Sequential `no` & `vr_no` Collision Fix
  * ==============================================================================
  */
 
@@ -16,6 +18,7 @@ import {
   calculateAcademicFyFromDate,
   getCurrentAcademicYear,
   normalizeFyStr,
+  getFyShortCode,
   sanitizeFyidStr,
   parseCleanIntId,
   generateVoucherNo,
@@ -203,297 +206,8 @@ async function getIncomeMetaStats(db, isAllFy, activeFy) {
         };
       }
     }
-  } catch (e) {
-    // ledger_meta_stats မဆောက်ရသေးပါက Fallback Query ဖြင့် ဆက်လုပ်မည်
-  }
+  } catch (e) { }
   return { found: false };
-}
-
-/**
- * ⚡ Atomic Batch Clean for Linked Income Records
- * - Checks ONLY actually existing rows via UNIQUE index
- * - Captures exact `deletedMinNo` & `deletedCounts` per table for exact Edit/Delete Recalc
- * - Captures `preservedMap` (`no` & `vr_no`) on Update
- */
-async function cleanLinkedIncomeEntries(db, uniqueid, captureMeta = false) {
-  const emptyMinNo = { income: null, cash: null, bank: null, ca_cash: null, ca_bank: null };
-  const emptyCounts = { income: 0, cash: 0, bank: 0, ca_cash: 0, ca_bank: 0 };
-  if (!uniqueid) {
-    return {
-      cash: false, bank: false, ca_cash: false, ca_bank: false,
-      deletedMinNo: emptyMinNo, deletedCounts: emptyCounts, preservedMap: new Map()
-    };
-  }
-
-  const uids = [
-    uniqueid,
-    `${uniqueid}_CASH`,
-    `${uniqueid}_BANK`,
-    `INCMAIN_${uniqueid}`,
-    `INCMAIN_${uniqueid}_CASH`,
-    `INCMAIN_${uniqueid}_BANK`,
-    `INCMAIN_REFUND_${uniqueid}`,
-    `INCCASHIER_${uniqueid}`,
-    `INCCASHIER_${uniqueid}_CASH`,
-    `INCCASHIER_${uniqueid}_BANK`,
-    `INCCASHIER_REFUND_${uniqueid}`
-  ];
-
-  const placeholders = uids.map(() => '?').join(', ');
-  const tables = ['income', 'cash', 'bank', 'ca_cash', 'ca_bank'];
-  const preservedMap = new Map();
-  const deletedMinNo = { ...emptyMinNo };
-  const deletedCounts = { ...emptyCounts };
-  const affected = { income: false, cash: false, bank: false, ca_cash: false, ca_bank: false };
-
-  const selectBatch = tables.map(tbl =>
-    db.prepare(`SELECT uniqueid, no, vr_no, fy FROM ${tbl} WHERE uniqueid IN (${placeholders})`).bind(...uids)
-  );
-  const results = await db.batch(selectBatch);
-
-  const deleteStmts = [];
-  results.forEach((res, idx) => {
-    const tbl = tables[idx];
-    const rows = res?.results || [];
-    if (rows.length > 0) {
-      affected[tbl] = true;
-      deletedCounts[tbl] = rows.length;
-      deleteStmts.push(
-        db.prepare(`DELETE FROM ${tbl} WHERE uniqueid IN (${placeholders})`).bind(...uids)
-      );
-      rows.forEach(r => {
-        const n = parseInt(r.no, 10);
-        if (!isNaN(n) && n > 0 && (deletedMinNo[tbl] === null || n < deletedMinNo[tbl])) {
-          deletedMinNo[tbl] = n;
-        }
-        if (captureMeta && r.uniqueid) {
-          preservedMap.set(`${tbl}:${r.uniqueid}`, { no: r.no, vrNo: r.vr_no, fy: r.fy });
-        }
-      });
-    }
-  });
-
-  if (deleteStmts.length > 0) {
-    await db.batch(deleteStmts);
-  }
-
-  return {
-    cash: affected.cash,
-    bank: affected.bank,
-    ca_cash: affected.ca_cash,
-    ca_bank: affected.ca_bank,
-    deletedMinNo,
-    deletedCounts,
-    preservedMap
-  };
-}
-
-/**
- * ⚡ Safe SELECT -> UPDATE/INSERT (Preserves Cashier `no` & `vr_no` on Edit, passes exact `fromNo`)
- */
-async function postCashierIndividualLine(db, targetMethod, amount, body, entryDate, my, fy, createdBy, uidSuffix, recalcQueue, preservedMap = null) {
-  if (amount <= 0) return;
-
-  const normFy = normalizeFyStr(fy);
-  const methodKey = String(targetMethod).toLowerCase() === 'bank' ? 'bank' : 'cash';
-  const caTable = methodKey === 'bank' ? 'ca_bank' : 'ca_cash';
-  const caPrefix = methodKey === 'bank' ? 'CAB' : 'CAC';
-
-  const caUid = `INCCASHIER_${uidSuffix}`;
-  const caDesc = buildStudentDetailedDesc(body, null);
-
-  let targetNo = null;
-  const existing = await db.prepare(`SELECT id, no FROM ${caTable} WHERE uniqueid = ?`).bind(caUid).first();
-  if (existing) {
-    targetNo = existing.no ? parseInt(existing.no, 10) : null;
-    await db.prepare(`
-      UPDATE ${caTable} SET
-        date = ?, responsibility_person = ?, description = ?, method = ?,
-        debit = ?, credit = 0, my = ?, fy = ?
-      WHERE uniqueid = ?
-    `).bind(entryDate, createdBy || 'Cashier', caDesc, targetMethod, amount, my, normFy, caUid).run();
-  } else {
-    const meta = preservedMap ? preservedMap.get(`${caTable}:${caUid}`) : null;
-    const isSameFy = meta && normalizeFyStr(meta.fy || normFy) === normFy;
-    const caVrNo = meta?.vrNo || await generateVoucherNo(db, caTable, caPrefix, entryDate);
-    const caNo = (isSameFy && meta?.no) ? parseInt(meta.no, 10) : await generateFyNo(db, caTable, normFy);
-    targetNo = caNo;
-
-    await db.prepare(`
-      INSERT INTO ${caTable} (
-        no, date, responsibility_person, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid
-      ) VALUES (?, ?, ?, 'Student Income', ?, ?, ?, 0, 0, '', ?, ?, ?, 'Main Income Book', ?, datetime('now'), ?)
-    `).bind(
-      caNo, entryDate, createdBy || 'Cashier', caDesc, targetMethod, amount,
-      caVrNo, my, normFy, createdBy || 'Cashier', caUid
-    ).run();
-  }
-
-  recalcQueue?.add(caTable, normFy, entryDate, targetNo);
-}
-
-/**
- * ⚡ Safe Daily Income Rollup (Exact `fromNo` Queued Recalc for both Update & Delete)
- */
-async function upsertDailyIncomeRollup(db, tableName, entryDate, fy, createdBy, recalcQueue) {
-  const normFy = normalizeFyStr(fy);
-  const isBank = tableName === 'bank';
-  const prefix = isBank ? 'BNK' : 'CAH';
-  const methodLabel = isBank ? 'Bank' : 'Cash';
-  const uniqueid = `DAILY_INC_${tableName.toUpperCase()}_${entryDate}`;
-
-  // Uses idx_income_date (reads only rows of `entryDate`)
-  const stats = await db.prepare(`
-    SELECT
-      COALESCE(SUM(credit - debit), 0) as netAmount,
-      COUNT(DISTINCT student_id) as studentCount
-    FROM income
-    WHERE date = ? AND (method LIKE ? OR remark LIKE ?)
-  `).bind(entryDate, `${methodLabel}%`, `%[Split - ${methodLabel}]%`).first();
-
-  const netAmount = parseFloat(stats?.netAmount || 0);
-  const count = parseInt(stats?.studentCount || 0, 10);
-
-  const existing = await db.prepare(`SELECT id, no FROM ${tableName} WHERE uniqueid = ?`).bind(uniqueid).first();
-
-  if (count <= 0 || netAmount <= 0) {
-    if (existing) {
-      await db.prepare(`DELETE FROM ${tableName} WHERE uniqueid = ?`).bind(uniqueid).run();
-      const deletedNo = existing.no ? parseInt(existing.no, 10) : null;
-      recalcQueue?.add(tableName, normFy, entryDate, deletedNo);
-    }
-    return;
-  }
-
-  const ddmmyy = formatDDMMYY(entryDate);
-  const studentWord = count === 1 ? 'Student' : 'Students';
-  const desc = `Daily Income | ${ddmmyy} | ${count} ${studentWord}`;
-  const debit = netAmount > 0 ? netAmount : 0;
-  const credit = netAmount < 0 ? Math.abs(netAmount) : 0;
-  const my = getMonthYearLabel(entryDate);
-
-  let targetNo = null;
-  if (existing) {
-    targetNo = existing.no ? parseInt(existing.no, 10) : null;
-    await db.prepare(`
-      UPDATE ${tableName} SET
-        date = ?, description = ?, debit = ?, credit = ?, my = ?, fy = ?
-      WHERE uniqueid = ?
-    `).bind(entryDate, desc, debit, credit, my, normFy, uniqueid).run();
-  } else {
-    const vrNo = await generateVoucherNo(db, tableName, prefix, entryDate);
-    const no = await generateFyNo(db, tableName, normFy);
-    targetNo = no;
-
-    await db.prepare(`
-      INSERT INTO ${tableName} (
-        no, date, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid
-      ) VALUES (?, ?, 'Student Income', ?, ?, ?, ?, 0, '', ?, ?, ?, 'Main Income Book', ?, datetime('now'), ?)
-    `).bind(
-      no, entryDate, desc, methodLabel, debit, credit,
-      vrNo, my, normFy, createdBy, uniqueid
-    ).run();
-  }
-
-  recalcQueue?.add(tableName, normFy, entryDate, targetNo);
-}
-
-async function syncDailyIncomeRollupForDate(db, entryDate, fy, createdBy, targetMethod = null, recalcQueue) {
-  if (!entryDate) return;
-
-  if (targetMethod) {
-    const m = String(targetMethod).toLowerCase();
-    if (m === 'cash') {
-      await upsertDailyIncomeRollup(db, 'cash', entryDate, fy, createdBy, recalcQueue);
-    } else if (m === 'bank') {
-      await upsertDailyIncomeRollup(db, 'bank', entryDate, fy, createdBy, recalcQueue);
-    } else {
-      await upsertDailyIncomeRollup(db, 'cash', entryDate, fy, createdBy, recalcQueue);
-      await upsertDailyIncomeRollup(db, 'bank', entryDate, fy, createdBy, recalcQueue);
-    }
-  } else {
-    await upsertDailyIncomeRollup(db, 'cash', entryDate, fy, createdBy, recalcQueue);
-    await upsertDailyIncomeRollup(db, 'bank', entryDate, fy, createdBy, recalcQueue);
-  }
-}
-
-/**
- * ⚡ Post Linked Refund Auto Entries (Preserves `no` & `vr_no` on Edit, passes exact `fromNo`)
- */
-async function postLinkedIncomeAutoEntries(db, body, entryDate, my, fy, createdBy, uniqueid, recalcQueue, preservedMap = null) {
-  const normFy = normalizeFyStr(fy);
-  const method = String(body.method || 'Cash').toLowerCase();
-  const debit = parseFloat(body.debit || 0);
-
-  if (debit > 0) {
-    const refundTable = (method === 'bank') ? 'bank' : 'cash';
-    const refundPrefix = (method === 'bank') ? 'BNK' : 'CAH';
-    const refundDesc = buildStudentDetailedDesc(body, 'Student Refund');
-    const mainRefUid = `INCMAIN_REFUND_${uniqueid}`;
-
-    const caTable = (method === 'bank') ? 'ca_bank' : 'ca_cash';
-    const caPrefix = (method === 'bank') ? 'CAB' : 'CAC';
-    const caRefUid = `INCCASHIER_REFUND_${uniqueid}`;
-
-    let mainTargetNo = null;
-    const exMain = await db.prepare(`SELECT id, no FROM ${refundTable} WHERE uniqueid = ?`).bind(mainRefUid).first();
-    if (exMain) {
-      mainTargetNo = exMain.no ? parseInt(exMain.no, 10) : null;
-      await db.prepare(`
-        UPDATE ${refundTable} SET
-          date = ?, description = ?, credit = ?, my = ?, fy = ?
-        WHERE uniqueid = ?
-      `).bind(entryDate, refundDesc, debit, my, normFy, mainRefUid).run();
-    } else {
-      const mainMeta = preservedMap ? preservedMap.get(`${refundTable}:${mainRefUid}`) : null;
-      const isSameMainFy = mainMeta && normalizeFyStr(mainMeta.fy || normFy) === normFy;
-      const mainVrNo = mainMeta?.vrNo || await generateVoucherNo(db, refundTable, refundPrefix, entryDate);
-      const mainNo = (isSameMainFy && mainMeta?.no) ? parseInt(mainMeta.no, 10) : await generateFyNo(db, refundTable, normFy);
-      mainTargetNo = mainNo;
-
-      await db.prepare(`
-        INSERT INTO ${refundTable} (
-          no, date, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid
-        ) VALUES (?, ?, 'Student Refund', ?, ?, 0, ?, 0, '', ?, ?, ?, 'Main Income Book', ?, datetime('now'), ?)
-      `).bind(
-        mainNo, entryDate, refundDesc, body.method || 'Cash', debit,
-        mainVrNo, my, normFy, createdBy, mainRefUid
-      ).run();
-    }
-
-    let caTargetNo = null;
-    const exCa = await db.prepare(`SELECT id, no FROM ${caTable} WHERE uniqueid = ?`).bind(caRefUid).first();
-    if (exCa) {
-      caTargetNo = exCa.no ? parseInt(exCa.no, 10) : null;
-      await db.prepare(`
-        UPDATE ${caTable} SET
-          date = ?, responsibility_person = ?, description = ?, credit = ?, my = ?, fy = ?
-        WHERE uniqueid = ?
-      `).bind(entryDate, createdBy || 'Cashier', refundDesc, debit, my, normFy, caRefUid).run();
-    } else {
-      const caMeta = preservedMap ? preservedMap.get(`${caTable}:${caRefUid}`) : null;
-      const isSameCaFy = caMeta && normalizeFyStr(caMeta.fy || normFy) === normFy;
-      const caVrNo = caMeta?.vrNo || await generateVoucherNo(db, caTable, caPrefix, entryDate);
-      const caNo = (isSameCaFy && caMeta?.no) ? parseInt(caMeta.no, 10) : await generateFyNo(db, caTable, normFy);
-      caTargetNo = caNo;
-
-      await db.prepare(`
-        INSERT INTO ${caTable} (
-          no, date, responsibility_person, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid
-        ) VALUES (?, ?, ?, 'Student Refund', ?, ?, 0, ?, 0, '', ?, ?, ?, 'Main Income Book', ?, datetime('now'), ?)
-      `).bind(
-        caNo, entryDate, createdBy || 'Cashier', refundDesc, body.method || 'Cash', debit,
-        caVrNo, my, normFy, createdBy, caRefUid
-      ).run();
-    }
-
-    recalcQueue?.add(refundTable, normFy, entryDate, mainTargetNo);
-    recalcQueue?.add(caTable, normFy, entryDate, caTargetNo);
-  }
-
-  // Split ဖြစ်လျှင် ၂ ခုလုံး၊ Single ဖြစ်လျှင် သက်ဆိုင်ရာ method ကိုသာ Rollup Sync လုပ်မည်
-  const targetRollupMethod = body.isSplit ? null : (body.method || null);
-  await syncDailyIncomeRollupForDate(db, entryDate, normFy, createdBy, targetRollupMethod, recalcQueue);
 }
 
 /**
@@ -520,7 +234,6 @@ export async function getIncomeData(db, body) {
       totalExpense = metaStats.totalExpense;
       metaTotalRows = metaStats.totalRows;
     } else {
-      // Fail-Safe Fallback (ledger_meta_stats မဆောက်ရသေးခင်သာ အလုပ်လုပ်မည်)
       const fallbackRow = !isAllFy
         ? await db.prepare(`
             SELECT COUNT(id) as cnt, COALESCE(SUM(credit), 0) as totalIncome, COALESCE(SUM(debit), 0) as totalExpense
@@ -562,7 +275,6 @@ export async function getIncomeData(db, body) {
       // 🚀 3. SMART SEARCH ROUTING
       let handledByFastPath = false;
 
-      // 3A. Voucher Prefix Seek (e.g. INC-021226 / INC-021226-001) -> uses idx_income_fy_vrno
       if (/^[A-Z]{2,5}-\d{4,6}/i.test(searchVal)) {
         const upper = searchVal.toUpperCase();
         const upperBound = makePrefixUpperBound(upper);
@@ -578,9 +290,7 @@ export async function getIncomeData(db, body) {
         rawRows = res.results || [];
         totalRows = rawRows.length > 0 ? parseInt(rawRows[0]._total_count || 0, 10) : 0;
         handledByFastPath = true;
-      }
-      // 3B. FYID Prefix Seek (e.g. 2627-STU-0076) -> uses idx_income_fy_fyid
-      else if (/^\d{4}-STU-/i.test(searchVal)) {
+      } else if (/^\d{4}-STU-/i.test(searchVal)) {
         const upper = searchVal.toUpperCase();
         const upperBound = makePrefixUpperBound(upper);
         const w = [...baseWhere, `fyid >= ? AND fyid < ?`];
@@ -595,9 +305,7 @@ export async function getIncomeData(db, body) {
         rawRows = res.results || [];
         totalRows = rawRows.length > 0 ? parseInt(rawRows[0]._total_count || 0, 10) : 0;
         handledByFastPath = true;
-      }
-      // 3C. Pure Student ID Seek (e.g. "76", "0076", "ID 76") -> uses idx_income_fy_student (Fallback to LIKE if 0 match)
-      else {
+      } else {
         const stuMatch = searchVal.match(/^(?:ID\s*[-:\s]*)?(\d{1,5})$/i);
         if (stuMatch) {
           const stuIdNum = parseInt(stuMatch[1], 10);
@@ -621,7 +329,6 @@ export async function getIncomeData(db, body) {
         }
       }
 
-      // 3D. General Free-Text Search (Single-Pass COUNT(*) OVER() — cuts 2 full scans down to 1, Index-Ordered)
       if (!handledByFastPath) {
         const likePattern = `%${searchVal}%`;
         const w = [
@@ -670,6 +377,329 @@ export async function getIncomeData(db, body) {
   }
 }
 
+// ==========================================
+// 🛡️ ATOMIC BATCH PREP & SPLIT-SAFE HELPERS (BUG #4 FIXED)
+// ==========================================
+
+/**
+ * ⚡ Read-Only Inspector for Linked Income Records (ZERO WRITES — Prepares Atomic Delete Statements)
+ */
+async function inspectLinkedIncomeEntries(db, uniqueid, { captureMeta = false, includeSplitSiblings = true } = {}) {
+  const emptyMinNo = { income: null, cash: null, bank: null, ca_cash: null, ca_bank: null };
+  const emptyCounts = { income: 0, cash: 0, bank: 0, ca_cash: 0, ca_bank: 0 };
+  if (!uniqueid) {
+    return {
+      cash: false, bank: false, ca_cash: false, ca_bank: false,
+      deletedMinNo: emptyMinNo, deletedCounts: emptyCounts,
+      preservedMap: new Map(), deleteStmts: []
+    };
+  }
+
+  const uidSet = new Set([
+    uniqueid,
+    `INCMAIN_${uniqueid}`,
+    `INCMAIN_REFUND_${uniqueid}`,
+    `INCCASHIER_${uniqueid}`,
+    `INCCASHIER_REFUND_${uniqueid}`
+  ]);
+
+  if (includeSplitSiblings) {
+    const baseUid = String(uniqueid).replace(/_(CASH|BANK)$/i, '');
+    [
+      baseUid,
+      `${baseUid}_CASH`,
+      `${baseUid}_BANK`,
+      `INCMAIN_${baseUid}`,
+      `INCMAIN_${baseUid}_CASH`,
+      `INCMAIN_${baseUid}_BANK`,
+      `INCMAIN_REFUND_${baseUid}`,
+      `INCCASHIER_${baseUid}`,
+      `INCCASHIER_${baseUid}_CASH`,
+      `INCCASHIER_${baseUid}_BANK`,
+      `INCCASHIER_REFUND_${baseUid}`
+    ].forEach(u => uidSet.add(u));
+  }
+
+  const uids = Array.from(uidSet);
+  const placeholders = uids.map(() => '?').join(', ');
+  const tables = ['income', 'cash', 'bank', 'ca_cash', 'ca_bank'];
+  const preservedMap = new Map();
+  const deletedMinNo = { ...emptyMinNo };
+  const deletedCounts = { ...emptyCounts };
+  const affected = { income: false, cash: false, bank: false, ca_cash: false, ca_bank: false };
+
+  const selectBatch = tables.map(tbl =>
+    db.prepare(`SELECT uniqueid, no, vr_no, fy FROM ${tbl} WHERE uniqueid IN (${placeholders})`).bind(...uids)
+  );
+  const results = await db.batch(selectBatch);
+
+  const deleteStmts = [];
+  results.forEach((res, idx) => {
+    const tbl = tables[idx];
+    const rows = res?.results || [];
+    if (rows.length > 0) {
+      affected[tbl] = true;
+      deletedCounts[tbl] = rows.length;
+      deleteStmts.push(
+        db.prepare(`DELETE FROM ${tbl} WHERE uniqueid IN (${placeholders})`).bind(...uids)
+      );
+      rows.forEach(r => {
+        const n = parseInt(r.no, 10);
+        if (!isNaN(n) && n > 0 && (deletedMinNo[tbl] === null || n < deletedMinNo[tbl])) {
+          deletedMinNo[tbl] = n;
+        }
+        if (captureMeta && r.uniqueid) {
+          preservedMap.set(`${tbl}:${r.uniqueid}`, { no: r.no, vrNo: r.vr_no, fy: r.fy });
+        }
+      });
+    }
+  });
+
+  return {
+    cash: affected.cash,
+    bank: affected.bank,
+    ca_cash: affected.ca_cash,
+    ca_bank: affected.ca_bank,
+    deletedMinNo,
+    deletedCounts,
+    preservedMap,
+    deleteStmts
+  };
+}
+
+/**
+ * 💡 In-Memory Sequence Allocator (Prevents `no` / `vr_no` collisions when inserting multiple rows into same table in 1 atomic batch)
+ */
+async function allocateLedgerSeq(db, allocState, tableName, prefix, normFy, entryDate, preferredNo = null, preferredVrNo = null) {
+  const key = `${tableName}|${normFy}`;
+  let state = allocState.get(key);
+  if (!state) {
+    state = { lastNo: null, lastVrNo: null };
+    allocState.set(key, state);
+  }
+
+  let no;
+  if (preferredNo && !isNaN(parseInt(preferredNo, 10))) {
+    no = parseInt(preferredNo, 10);
+  } else if (state.lastNo !== null) {
+    no = state.lastNo + 1;
+  } else {
+    no = await generateFyNo(db, tableName, normFy);
+  }
+  state.lastNo = (state.lastNo === null || no > state.lastNo) ? no : state.lastNo;
+
+  let vrNo;
+  if (preferredVrNo) {
+    vrNo = preferredVrNo;
+  } else if (state.lastVrNo !== null) {
+    vrNo = incrementVoucherNoStr(state.lastVrNo);
+  } else {
+    vrNo = await generateVoucherNo(db, tableName, prefix, entryDate);
+  }
+  state.lastVrNo = vrNo;
+
+  return { no, vrNo };
+}
+
+/**
+ * ⚡ Build Cashier Individual Line INSERT Statement (Read-Only Prep for Atomic Batch)
+ */
+async function buildCashierIndividualLineStmt(db, allocState, targetMethod, amount, body, entryDate, my, fy, createdBy, uidSuffix, recalcQueue, preservedMap = null) {
+  if (amount <= 0) return null;
+
+  const normFy = normalizeFyStr(fy);
+  const methodKey = String(targetMethod).toLowerCase() === 'bank' ? 'bank' : 'cash';
+  const caTable = methodKey === 'bank' ? 'ca_bank' : 'ca_cash';
+  const caPrefix = methodKey === 'bank' ? 'CAB' : 'CAC';
+
+  const caUid = `INCCASHIER_${uidSuffix}`;
+  const caDesc = buildStudentDetailedDesc(body, null);
+
+  const meta = preservedMap ? preservedMap.get(`${caTable}:${caUid}`) : null;
+  const isSameFy = meta && normalizeFyStr(meta.fy || normFy) === normFy;
+
+  const { no: caNo, vrNo: caVrNo } = await allocateLedgerSeq(
+    db, allocState, caTable, caPrefix, normFy, entryDate,
+    (isSameFy && meta?.no) ? meta.no : null,
+    meta?.vrNo || null
+  );
+
+  recalcQueue?.add(caTable, normFy, entryDate, caNo);
+
+  return db.prepare(`
+    INSERT INTO ${caTable} (
+      no, date, responsibility_person, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid
+    ) VALUES (?, ?, ?, 'Student Income', ?, ?, ?, 0, 0, '', ?, ?, ?, 'Main Income Book', ?, datetime('now'), ?)
+  `).bind(
+    caNo, entryDate, createdBy || 'Cashier', caDesc, targetMethod, amount,
+    caVrNo, my, normFy, createdBy || 'Cashier', caUid
+  );
+}
+
+/**
+ * ⚡ Build Linked Refund INSERT Statements (Read-Only Prep for Atomic Batch)
+ */
+async function buildRefundAutoStmts(db, allocState, body, entryDate, my, fy, createdBy, uniqueid, recalcQueue, preservedMap = null) {
+  const stmts = [];
+  const normFy = normalizeFyStr(fy);
+  const method = String(body.method || 'Cash').toLowerCase();
+  const debit = parseFloat(body.debit || 0);
+
+  if (debit <= 0) return stmts;
+
+  const refundTable = (method === 'bank') ? 'bank' : 'cash';
+  const refundPrefix = (method === 'bank') ? 'BNK' : 'CAH';
+  const refundDesc = buildStudentDetailedDesc(body, 'Student Refund');
+  const mainRefUid = `INCMAIN_REFUND_${uniqueid}`;
+
+  const caTable = (method === 'bank') ? 'ca_bank' : 'ca_cash';
+  const caPrefix = (method === 'bank') ? 'CAB' : 'CAC';
+  const caRefUid = `INCCASHIER_REFUND_${uniqueid}`;
+
+  const mainMeta = preservedMap ? preservedMap.get(`${refundTable}:${mainRefUid}`) : null;
+  const isSameMainFy = mainMeta && normalizeFyStr(mainMeta.fy || normFy) === normFy;
+  const { no: mainNo, vrNo: mainVrNo } = await allocateLedgerSeq(
+    db, allocState, refundTable, refundPrefix, normFy, entryDate,
+    (isSameMainFy && mainMeta?.no) ? mainMeta.no : null,
+    mainMeta?.vrNo || null
+  );
+
+  stmts.push(
+    db.prepare(`
+      INSERT INTO ${refundTable} (
+        no, date, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid
+      ) VALUES (?, ?, 'Student Refund', ?, ?, 0, ?, 0, '', ?, ?, ?, 'Main Income Book', ?, datetime('now'), ?)
+    `).bind(
+      mainNo, entryDate, refundDesc, body.method || 'Cash', debit,
+      mainVrNo, my, normFy, createdBy, mainRefUid
+    )
+  );
+  recalcQueue?.add(refundTable, normFy, entryDate, mainNo);
+
+  const caMeta = preservedMap ? preservedMap.get(`${caTable}:${caRefUid}`) : null;
+  const isSameCaFy = caMeta && normalizeFyStr(caMeta.fy || normFy) === normFy;
+  const { no: caNo, vrNo: caVrNo } = await allocateLedgerSeq(
+    db, allocState, caTable, caPrefix, normFy, entryDate,
+    (isSameCaFy && caMeta?.no) ? caMeta.no : null,
+    caMeta?.vrNo || null
+  );
+
+  stmts.push(
+    db.prepare(`
+      INSERT INTO ${caTable} (
+        no, date, responsibility_person, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid
+      ) VALUES (?, ?, ?, 'Student Refund', ?, ?, 0, ?, 0, '', ?, ?, ?, 'Main Income Book', ?, datetime('now'), ?)
+    `).bind(
+      caNo, entryDate, createdBy || 'Cashier', refundDesc, body.method || 'Cash', debit,
+      caVrNo, my, normFy, createdBy, caRefUid
+    )
+  );
+  recalcQueue?.add(caTable, normFy, entryDate, caNo);
+
+  return stmts;
+}
+
+/**
+ * ⚡ FY-Scoped Daily Income Rollup (Prevents Next-FY Advance Registration from overwriting Current-FY Daily Cash/Bank Rollup!)
+ */
+async function upsertDailyIncomeRollup(db, tableName, entryDate, fy, createdBy, recalcQueue) {
+  const normFy = normalizeFyStr(fy);
+  const dateAcademicFy = calculateAcademicFyFromDate(entryDate);
+  const fyShort = getFyShortCode(normFy);
+  const isBank = tableName === 'bank';
+  const prefix = isBank ? 'BNK' : 'CAH';
+  const methodLabel = isBank ? 'Bank' : 'Cash';
+
+  const legacyUid = `DAILY_INC_${tableName.toUpperCase()}_${entryDate}`;
+  const fyScopedUid = `DAILY_INC_${tableName.toUpperCase()}_${entryDate}_${fyShort}`;
+
+  // Uses idx_income_fy_date (reads ONLY rows of `entryDate` for `normFy`)
+  const stats = await db.prepare(`
+    SELECT
+      COALESCE(SUM(credit - debit), 0) as netAmount,
+      COUNT(DISTINCT student_id) as studentCount
+    FROM income
+    WHERE fy = ? AND date = ? AND (method LIKE ? OR remark LIKE ?)
+  `).bind(normFy, entryDate, `${methodLabel}%`, `%[Split - ${methodLabel}]%`).first();
+
+  const netAmount = parseFloat(stats?.netAmount || 0);
+  const count = parseInt(stats?.studentCount || 0, 10);
+
+  // Backward-compatible lookup: check fyScopedUid or legacyUid belonging to normFy
+  let existing = await db.prepare(
+    `SELECT id, no, uniqueid FROM ${tableName} WHERE uniqueid IN (?, ?) AND fy = ? LIMIT 1`
+  ).bind(fyScopedUid, legacyUid, normFy).first();
+
+  const targetUid = existing ? existing.uniqueid : (normFy === dateAcademicFy ? legacyUid : fyScopedUid);
+  if (!existing) {
+    existing = await db.prepare(`SELECT id, no, uniqueid FROM ${tableName} WHERE uniqueid = ?`).bind(targetUid).first();
+  }
+
+  if (count <= 0 || netAmount <= 0) {
+    if (existing) {
+      await db.prepare(`DELETE FROM ${tableName} WHERE id = ?`).bind(existing.id).run();
+      const deletedNo = existing.no ? parseInt(existing.no, 10) : null;
+      recalcQueue?.add(tableName, normFy, entryDate, deletedNo);
+    }
+    return;
+  }
+
+  const ddmmyy = formatDDMMYY(entryDate);
+  const studentWord = count === 1 ? 'Student' : 'Students';
+  const desc = `Daily Income | ${ddmmyy} | ${count} ${studentWord}`;
+  const debit = netAmount > 0 ? netAmount : 0;
+  const credit = netAmount < 0 ? Math.abs(netAmount) : 0;
+  const my = getMonthYearLabel(entryDate);
+
+  let targetNo = null;
+  if (existing) {
+    targetNo = existing.no ? parseInt(existing.no, 10) : null;
+    await db.prepare(`
+      UPDATE ${tableName} SET
+        date = ?, description = ?, debit = ?, credit = ?, my = ?, fy = ?
+      WHERE id = ?
+    `).bind(entryDate, desc, debit, credit, my, normFy, existing.id).run();
+  } else {
+    const vrNo = await generateVoucherNo(db, tableName, prefix, entryDate);
+    const no = await generateFyNo(db, tableName, normFy);
+    targetNo = no;
+
+    await db.prepare(`
+      INSERT INTO ${tableName} (
+        no, date, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid
+      ) VALUES (?, ?, 'Student Income', ?, ?, ?, ?, 0, '', ?, ?, ?, 'Main Income Book', ?, datetime('now'), ?)
+    `).bind(
+      no, entryDate, desc, methodLabel, debit, credit,
+      vrNo, my, normFy, createdBy, targetUid
+    ).run();
+  }
+
+  recalcQueue?.add(tableName, normFy, entryDate, targetNo);
+}
+
+async function syncDailyIncomeRollupForDate(db, entryDate, fy, createdBy, targetMethod = null, recalcQueue) {
+  if (!entryDate) return;
+
+  if (targetMethod) {
+    const m = String(targetMethod).toLowerCase();
+    if (m === 'cash') {
+      await upsertDailyIncomeRollup(db, 'cash', entryDate, fy, createdBy, recalcQueue);
+    } else if (m === 'bank') {
+      await upsertDailyIncomeRollup(db, 'bank', entryDate, fy, createdBy, recalcQueue);
+    } else {
+      await upsertDailyIncomeRollup(db, 'cash', entryDate, fy, createdBy, recalcQueue);
+      await upsertDailyIncomeRollup(db, 'bank', entryDate, fy, createdBy, recalcQueue);
+    }
+  } else {
+    await upsertDailyIncomeRollup(db, 'cash', entryDate, fy, createdBy, recalcQueue);
+    await upsertDailyIncomeRollup(db, 'bank', entryDate, fy, createdBy, recalcQueue);
+  }
+}
+
+// ==========================================
+// 💡 SAVE / UPDATE / DELETE INCOME HANDLERS
+// ==========================================
+
 export async function saveIncomeEntry(db, session, body) {
   const isPrivilegedAdmin = ['Owner', 'Admin', 'Finance', 'Accountant'].includes(session?.role || '');
   const isMigration = isPrivilegedAdmin && Boolean(body.isMigration || body.directImport || body.skipAutoPost);
@@ -679,22 +709,30 @@ export async function saveIncomeEntry(db, session, body) {
     : generateUniqueId('INC');
 
   const recalcQueue = makeRecalcQueue();
-  const res = await _saveIncomeEntryCore(db, session, body, uniqueid, isMigration, recalcQueue);
+  const res = await _saveIncomeEntryCore(db, session, body, uniqueid, isMigration, recalcQueue, null, []);
 
   await recalcQueue.flush(db);
 
   return res;
 }
 
-async function _saveIncomeEntryCore(db, session, body, uniqueid, isMigration, recalcQueue, preservedMap = null) {
+/**
+ * 🛡️ 100% ATOMIC CORE: Executes `[...preDeleteStmts, ...allInsertStmts]` in ONE single `db.batch()`
+ */
+async function _saveIncomeEntryCore(db, session, body, uniqueid, isMigration, recalcQueue, preservedMap = null, preDeleteStmts = []) {
   try {
-    const existingCheck = await db.prepare(`SELECT id FROM income WHERE uniqueid = ?`).bind(uniqueid).first();
-    if (existingCheck && !body.isUpdate && !isMigration) {
-      return {
-        success: true,
-        message: "ဤစာရင်းသည် D1 Database ထဲတွင် ရှိနှင့်ပြီးသား ဖြစ်ပါသည်။ (Idempotent Sync)",
-        uniqueId: uniqueid
-      };
+    if (!body.isUpdate && !isMigration) {
+      const checkUids = body.isSplit ? [uniqueid, `${uniqueid}_CASH`, `${uniqueid}_BANK`] : [uniqueid];
+      const ph = checkUids.map(() => '?').join(', ');
+      const existingCheck = await db.prepare(`SELECT id, vr_no FROM income WHERE uniqueid IN (${ph}) LIMIT 1`).bind(...checkUids).first();
+      if (existingCheck) {
+        return {
+          success: true,
+          message: "ဤစာရင်းသည် D1 Database ထဲတွင် ရှိနှင့်ပြီးသား ဖြစ်ပါသည်။ (Idempotent Sync)",
+          uniqueId: uniqueid,
+          vrNo: existingCheck.vr_no || body.vrNo || ''
+        };
+      }
     }
 
     const createdBy = session?.name || body.createdBy || "Admin";
@@ -706,32 +744,30 @@ async function _saveIncomeEntryCore(db, session, body, uniqueid, isMigration, re
     const cleanStudentId = parseCleanIntId(body.id || body.studentId);
     const cleanFyid = sanitizeFyidStr(body.fyid || '');
 
-    const mainMeta = preservedMap ? (preservedMap.get(`income:${uniqueid}`) || preservedMap.get(`income:${uniqueid}_CASH`)) : null;
-    const isSameMainFy = mainMeta && normalizeFyStr(mainMeta.fy || fy) === fy;
-
-    const assignedNo = (isSameMainFy && mainMeta?.no)
-      ? parseInt(mainMeta.no, 10)
-      : ((isMigration && body.no) ? parseInt(body.no, 10) : await generateFyNo(db, 'income', fy));
+    const allocState = new Map();
+    const insertStmts = [];
+    let primaryVrNo = '';
 
     if (body.isSplit) {
       const cashAmt = parseFloat(body.cashAmount || 0);
       const bankAmt = parseFloat(body.bankAmount || 0);
-      const batchStmts = [];
-
-      let usedCashNo = null;
-      let usedCashVrNo = null;
+      if (cashAmt <= 0 && bankAmt <= 0) {
+        return { success: false, message: "Split ငွေပေးချေမှုအတွက် Cash သို့မဟုတ် Bank ပမာဏ ထည့်သွင်းပေးပါ။" };
+      }
 
       if (cashAmt > 0) {
         const cashUid = `${uniqueid}_CASH`;
-        const cashMeta = preservedMap ? preservedMap.get(`income:${cashUid}`) : null;
-        const cashNo = assignedNo;
-        const cashVrNo = cashMeta?.vrNo || await generateVoucherNo(db, 'income', 'INC', entryDate);
-        const cashRemark = `[Split - Cash] ${body.remark || ''}`.trim();
+        const cashMeta = preservedMap ? (preservedMap.get(`income:${cashUid}`) || preservedMap.get(`income:${uniqueid}`)) : null;
+        const isSameCashFy = cashMeta && normalizeFyStr(cashMeta.fy || fy) === fy;
+        const { no: cashNo, vrNo: cashVrNo } = await allocateLedgerSeq(
+          db, allocState, 'income', 'INC', fy, entryDate,
+          (isSameCashFy && cashMeta?.no) ? cashMeta.no : ((isMigration && body.no) ? body.no : null),
+          cashMeta?.vrNo || null
+        );
+        primaryVrNo = cashVrNo;
+        const cashRemark = `[Split - Cash] ${String(body.remark || '').replace(/^\[Split - (Cash|Bank)\]\s*/i, '')}`.trim();
 
-        usedCashNo = cashNo;
-        usedCashVrNo = cashVrNo;
-
-        batchStmts.push(createInsertIncomeStatement(db, {
+        insertStmts.push(createInsertIncomeStatement(db, {
           no: cashNo, effDate, entryDate, fy, studentId: cleanStudentId, fyid: cleanFyid,
           fyidName: body.fyidName || '', class: body.class || '', category: body.category || 'Boarder',
           accountName: body.accountName || 'Registration', method: 'Cash', debit: 0, credit: cashAmt,
@@ -744,17 +780,15 @@ async function _saveIncomeEntryCore(db, session, body, uniqueid, isMigration, re
         const bankUid = `${uniqueid}_BANK`;
         const bankMeta = preservedMap ? preservedMap.get(`income:${bankUid}`) : null;
         const isSameBankFy = bankMeta && normalizeFyStr(bankMeta.fy || fy) === fy;
+        const { no: bankNo, vrNo: bankVrNo } = await allocateLedgerSeq(
+          db, allocState, 'income', 'INC', fy, entryDate,
+          (isSameBankFy && bankMeta?.no) ? bankMeta.no : null,
+          bankMeta?.vrNo || null
+        );
+        if (!primaryVrNo) primaryVrNo = bankVrNo;
+        const bankRemark = `[Split - Bank] ${String(body.remark || '').replace(/^\[Split - (Cash|Bank)\]\s*/i, '')}`.trim();
 
-        // 🛠️ FIX: Batch မ run ခင် DB ထပ်မေး၍ cashNo/cashVrNo နှင့် ထပ်နေသည့် Bug ကို ရှင်းထားသည်
-        const bankNo = (isSameBankFy && bankMeta?.no)
-          ? parseInt(bankMeta.no, 10)
-          : (usedCashNo ? usedCashNo + 1 : assignedNo);
-        const bankVrNo = bankMeta?.vrNo
-          ? bankMeta.vrNo
-          : (usedCashVrNo ? incrementVoucherNoStr(usedCashVrNo) : await generateVoucherNo(db, 'income', 'INC', entryDate));
-        const bankRemark = `[Split - Bank] ${body.remark || ''}`.trim();
-
-        batchStmts.push(createInsertIncomeStatement(db, {
+        insertStmts.push(createInsertIncomeStatement(db, {
           no: bankNo, effDate, entryDate, fy, studentId: cleanStudentId, fyid: cleanFyid,
           fyidName: body.fyidName || '', class: body.class || '', category: body.category || 'Boarder',
           accountName: body.accountName || 'Registration', method: 'Bank', debit: 0, credit: bankAmt,
@@ -763,60 +797,95 @@ async function _saveIncomeEntryCore(db, session, body, uniqueid, isMigration, re
         }, isMigration));
       }
 
-      if (batchStmts.length > 0) {
-        await db.batch(batchStmts);
-      }
-
       if (!isMigration) {
         if (cashAmt > 0) {
-          await postCashierIndividualLine(db, 'Cash', cashAmt, body, entryDate, my, fy, createdBy, `${uniqueid}_CASH`, recalcQueue, preservedMap);
+          const caCashStmt = await buildCashierIndividualLineStmt(
+            db, allocState, 'Cash', cashAmt, body, entryDate, my, fy, createdBy, `${uniqueid}_CASH`, recalcQueue, preservedMap
+          );
+          if (caCashStmt) insertStmts.push(caCashStmt);
         }
         if (bankAmt > 0) {
-          await postCashierIndividualLine(db, 'Bank', bankAmt, body, entryDate, my, fy, createdBy, `${uniqueid}_BANK`, recalcQueue, preservedMap);
+          const caBankStmt = await buildCashierIndividualLineStmt(
+            db, allocState, 'Bank', bankAmt, body, entryDate, my, fy, createdBy, `${uniqueid}_BANK`, recalcQueue, preservedMap
+          );
+          if (caBankStmt) insertStmts.push(caBankStmt);
         }
       }
     } else {
+      const mainMeta = preservedMap ? preservedMap.get(`income:${uniqueid}`) : null;
+      const isSameMainFy = mainMeta && normalizeFyStr(mainMeta.fy || fy) === fy;
       const isInvalidTemp = !body.vrNo || String(body.vrNo).startsWith('TEMP-') || /^OFF-\d{6}$/.test(String(body.vrNo));
-      const vrNo = (!isInvalidTemp && body.vrNo)
-        ? body.vrNo
-        : (mainMeta?.vrNo || await generateVoucherNo(db, 'income', 'INC', entryDate));
+      const preferredVrNo = (!isInvalidTemp && body.vrNo) ? body.vrNo : (mainMeta?.vrNo || null);
+
+      const { no: assignedNo, vrNo } = await allocateLedgerSeq(
+        db, allocState, 'income', 'INC', fy, entryDate,
+        (isSameMainFy && mainMeta?.no) ? mainMeta.no : ((isMigration && body.no) ? body.no : null),
+        preferredVrNo
+      );
+      primaryVrNo = vrNo;
 
       const debit = parseFloat(body.debit || 0);
       const credit = parseFloat(body.credit || 0);
+      const cleanSingleMethod = body.method || 'Cash';
+      let cleanSingleRemark = String(body.remark || '').trim();
+      if (/^\[Split - (Cash|Bank)\]/i.test(cleanSingleRemark)) {
+        const mTag = String(cleanSingleMethod).toLowerCase() === 'bank' ? 'Bank' : 'Cash';
+        cleanSingleRemark = cleanSingleRemark.replace(/^\[Split - (Cash|Bank)\]/i, `[Split - ${mTag}]`);
+      }
 
-      const singleStmt = createInsertIncomeStatement(db, {
+      insertStmts.push(createInsertIncomeStatement(db, {
         no: assignedNo, effDate, entryDate, fy, studentId: cleanStudentId, fyid: cleanFyid,
         fyidName: body.fyidName || '', class: body.class || '', category: body.category || 'Boarder',
-        accountName: body.accountName || 'Registration', method: body.method || 'Cash', debit, credit,
+        accountName: body.accountName || 'Registration', method: cleanSingleMethod, debit, credit,
         autAmount: parseFloat(body.autAmount || 0), promo: body.promo || '', my, vrNo,
-        remark: body.remark || '', createdBy, uniqueid
-      }, isMigration);
+        remark: cleanSingleRemark, createdBy, uniqueid
+      }, isMigration));
 
-      await singleStmt.run();
-
-      const netAmount = credit - debit;
-      if (!isMigration && netAmount > 0) {
-        await postCashierIndividualLine(db, body.method || 'Cash', netAmount, body, entryDate, my, fy, createdBy, uniqueid, recalcQueue, preservedMap);
+      if (!isMigration) {
+        const netAmount = credit - debit;
+        if (netAmount > 0) {
+          const caStmt = await buildCashierIndividualLineStmt(
+            db, allocState, body.method || 'Cash', netAmount, body, entryDate, my, fy, createdBy, uniqueid, recalcQueue, preservedMap
+          );
+          if (caStmt) insertStmts.push(caStmt);
+        }
+        if (debit > 0) {
+          const refundStmts = await buildRefundAutoStmts(
+            db, allocState, body, entryDate, my, fy, createdBy, uniqueid, recalcQueue, preservedMap
+          );
+          insertStmts.push(...refundStmts);
+        }
       }
+    }
+
+    // 🛡️ SINGLE ATOMIC TRANSACTION (Deletes + Inserts execute together; Rollback on any error!)
+    const atomicBatch = [...preDeleteStmts, ...insertStmts];
+    if (atomicBatch.length > 0) {
+      await db.batch(atomicBatch);
     }
 
     if (isMigration) {
       return {
         success: true,
         message: "ဝင်ငွေစာရင်းသစ် အောင်မြင်စွာ တိုက်ရိုက် သွင်းယူပြီးပါပြီ။",
-        uniqueId: uniqueid
+        uniqueId: uniqueid,
+        vrNo: primaryVrNo
       };
     }
 
-    await postLinkedIncomeAutoEntries(db, body, entryDate, my, fy, createdBy, uniqueid, recalcQueue, preservedMap);
+    const targetRollupMethod = body.isSplit ? null : (body.method || null);
+    await syncDailyIncomeRollupForDate(db, entryDate, fy, createdBy, targetRollupMethod, recalcQueue);
 
     return {
       success: true,
-      message: "ဝင်ငွေစာရင်းသစ် အောင်မြင်စွာ သိမ်းဆည်းပြီးပါပြီ။",
-      uniqueId: uniqueid
+      message: body.isUpdate
+        ? "ဝင်ငွေစာရင်း အောင်မြင်စွာ ပြင်ဆင်ပြီးပါပြီ။"
+        : "ဝင်ငွေစာရင်းသစ် အောင်မြင်စွာ သိမ်းဆည်းပြီးပါပြီ။",
+      uniqueId: uniqueid,
+      vrNo: primaryVrNo
     };
   } catch (err) {
-    console.error("Error in saveIncomeEntry handler:", err);
+    console.error("Error in _saveIncomeEntryCore handler:", err);
     return {
       success: false,
       message: "ဝင်ငွေစာရင်း သိမ်းဆည်းရာတွင် အမှားအယွင်း ဖြစ်ပေါ်ပါသည်: " + err.message
@@ -825,16 +894,16 @@ async function _saveIncomeEntryCore(db, session, body, uniqueid, isMigration, re
 }
 
 /**
- * 💡 Update Income Entry (Preserves `no`/`vr_no`, Heals Gaps on Method/FY/Split Change & Recalcs Balances)
+ * 💡 Update Income Entry (100% Atomic Batch + Split-Safe + Preserves `no`/`vr_no`)
  */
 export async function updateIncomeEntry(db, session, body) {
   try {
-    const uniqueid = body.uniqueId || body.uniqueid;
-    if (!uniqueid) {
+    const rawUniqueid = String(body.uniqueId || body.uniqueid || '').trim();
+    if (!rawUniqueid) {
       return { success: false, message: "Unique ID မပါဝင်ပါ။" };
     }
 
-    const existing = await db.prepare(`SELECT no, vr_no, fy, date, method, is_locked, uniqueid FROM income WHERE uniqueid = ?`).bind(uniqueid).first();
+    const existing = await db.prepare(`SELECT no, vr_no, fy, date, method, is_locked, uniqueid FROM income WHERE uniqueid = ?`).bind(rawUniqueid).first();
     if (!existing) {
       return { success: false, message: "ပြင်ဆင်မည့် ဝင်ငွေစာရင်း ရှာမတွေ့ပါ။" };
     }
@@ -868,40 +937,52 @@ export async function updateIncomeEntry(db, session, body) {
     const newMethod = String(body.method || existing.method || 'Cash').toLowerCase();
     const createdBy = session?.name || 'Admin';
 
+    // 🛡️ Split-Safe Scope Resolution
+    const isSplitHalfRow = /_(CASH|BANK)$/i.test(rawUniqueid);
+    const includeSplitSiblings = Boolean(body.isSplit) || !isSplitHalfRow;
+    const effectiveUniqueId = body.isSplit ? rawUniqueid.replace(/_(CASH|BANK)$/i, '') : rawUniqueid;
+
     const recalcQueue = makeRecalcQueue();
 
-    // 🛡️ မဖျက်မီ `no` & `vr_no` များကို သိမ်းဆည်းပြီး အမှန်တကယ်ရှိသော Linked rows များကိုသာ ရှင်းလင်းသည်
-    const cleanResults = await cleanLinkedIncomeEntries(db, uniqueid, true);
-    const minNos = cleanResults.deletedMinNo || {};
+    // 🛡️ Read-Only Inspection (NO Deletes executed yet!)
+    const inspected = await inspectLinkedIncomeEntries(db, effectiveUniqueId, {
+      captureMeta: true,
+      includeSplitSiblings
+    });
+    const minNos = inspected.deletedMinNo || {};
 
-    // မူလစာအုပ်များကို `fromNo` အတိအကျဖြင့် Recalc Queue ထဲ ထည့်သည်
-    // (Edit တွင် တူညီသော `no` ပြန်ဝင်ပါက `no` မပြောင်းဘဲ Balance ပြန်တွက်ပြီး၊ Method/FY ပြောင်း၍ ဖျက်ခံရပါက `no` Gap ပြန်ပိတ်ပေးမည်)
-    if (cleanResults.ca_cash) recalcQueue.add('ca_cash', oldFy || normFy, oldDate || entryDate, minNos.ca_cash);
-    if (cleanResults.ca_bank) recalcQueue.add('ca_bank', oldFy || normFy, oldDate || entryDate, minNos.ca_bank);
-    if (cleanResults.cash) recalcQueue.add('cash', oldFy || normFy, oldDate || entryDate, minNos.cash);
-    if (cleanResults.bank) recalcQueue.add('bank', oldFy || normFy, oldDate || entryDate, minNos.bank);
+    if (inspected.ca_cash) recalcQueue.add('ca_cash', oldFy || normFy, oldDate || entryDate, minNos.ca_cash);
+    if (inspected.ca_bank) recalcQueue.add('ca_bank', oldFy || normFy, oldDate || entryDate, minNos.ca_bank);
+    if (inspected.cash) recalcQueue.add('cash', oldFy || normFy, oldDate || entryDate, minNos.cash);
+    if (inspected.bank) recalcQueue.add('bank', oldFy || normFy, oldDate || entryDate, minNos.bank);
 
-    // FY ပြောင်းလဲပါက မူလ FY ထဲရှိ `income` နံပါတ်စဉ် ကွက်လပ်ပြန်ပိတ်ရန် Queue ထည့်သည်
     if (oldFy && oldFy !== normFy) {
       recalcQueue.add('income', oldFy, oldDate, minNos.income || oldNo);
     }
 
     body.isUpdate = true;
-    const res = await _saveIncomeEntryCore(db, session, body, uniqueid, false, recalcQueue, cleanResults.preservedMap);
+    const res = await _saveIncomeEntryCore(
+      db, session, body, effectiveUniqueId, false, recalcQueue,
+      inspected.preservedMap, inspected.deleteStmts
+    );
 
-    // Split (2 rows) -> Single (1 row) ပြောင်းလဲ၍ နံပါတ် ၁ ခု ကျော်သွားပါက Gap ပြန်ပိတ်သည်
+    if (!res || !res.success) {
+      return res;
+    }
+
     const insertedCount = body.isSplit
       ? ((parseFloat(body.cashAmount || 0) > 0 ? 1 : 0) + (parseFloat(body.bankAmount || 0) > 0 ? 1 : 0))
       : 1;
-    if (oldFy === normFy && cleanResults.deletedCounts.income > insertedCount && minNos.income) {
+    if (oldFy === normFy && inspected.deletedCounts.income > insertedCount && minNos.income) {
       recalcQueue.add('income', normFy, entryDate, minNos.income + 1);
     }
 
-    // ရက်စွဲပြောင်းလဲပါက မူလရက်စွဲ၏ Cash/Bank Rollup ၂ ခုလုံး ပြန်ညှိသည်
-    if (oldDate && oldDate !== entryDate) {
-      await syncDailyIncomeRollupForDate(db, oldDate, oldFy || normFy, createdBy, null, recalcQueue);
-    } else if (oldMethod !== newMethod || body.isSplit) {
-      // ရက်စွဲတူပြီး Method ပြောင်းလဲပါက မူလ Method ၏ Daily Rollup ပါ ပြန်ညှိသည်
+    const wasSplitEntry = inspected.ca_cash && inspected.ca_bank;
+    if ((oldDate && oldDate !== entryDate) || (oldFy && oldFy !== normFy)) {
+      await syncDailyIncomeRollupForDate(db, oldDate || entryDate, oldFy || normFy, createdBy, null, recalcQueue);
+    } else if (wasSplitEntry || body.isSplit) {
+      await syncDailyIncomeRollupForDate(db, entryDate, normFy, createdBy, null, recalcQueue);
+    } else if (oldMethod !== newMethod) {
       await syncDailyIncomeRollupForDate(db, entryDate, normFy, createdBy, oldMethod, recalcQueue);
     }
 
@@ -918,11 +999,11 @@ export async function updateIncomeEntry(db, session, body) {
 }
 
 /**
- * 💡 Delete Income Entry (Exact Gap-Closing & Balance Recalc on All Affected Books)
+ * 💡 Delete Income Entry (Atomic Batch Delete + Split-Safe + Exact Recalc)
  */
 export async function deleteIncomeEntry(db, session, body) {
   try {
-    const uniqueid = body.uniqueId || body.uniqueid;
+    const uniqueid = String(body.uniqueId || body.uniqueid || '').trim();
     if (!uniqueid) {
       return { success: false, message: "Unique ID မပါဝင်ပါ။" };
     }
@@ -954,21 +1035,29 @@ export async function deleteIncomeEntry(db, session, body) {
     const entryDate = existing.date || null;
     const fy = existing.fy ? normalizeFyStr(existing.fy) : null;
 
-    const recalcQueue = makeRecalcQueue();
-    const cleanResults = await cleanLinkedIncomeEntries(db, uniqueid, false);
-    const minNos = cleanResults.deletedMinNo || {};
+    const includeSplitSiblings = !/_(CASH|BANK)$/i.test(uniqueid);
 
-    // အမှန်တကယ် ဖျက်လိုက်ရသော စာအုပ်များကိုသာ ၎င်းတို့၏ မူလ `no` ဖြင့် Recalc Queue ထဲ ထည့်မည်
-    if (cleanResults.ca_cash) recalcQueue.add('ca_cash', fy, entryDate, minNos.ca_cash);
-    if (cleanResults.ca_bank) recalcQueue.add('ca_bank', fy, entryDate, minNos.ca_bank);
-    if (cleanResults.cash) recalcQueue.add('cash', fy, entryDate, minNos.cash);
-    if (cleanResults.bank) recalcQueue.add('bank', fy, entryDate, minNos.bank);
+    const recalcQueue = makeRecalcQueue();
+    const inspected = await inspectLinkedIncomeEntries(db, uniqueid, {
+      captureMeta: false,
+      includeSplitSiblings
+    });
+
+    if (inspected.deleteStmts.length > 0) {
+      await db.batch(inspected.deleteStmts);
+    }
+
+    const minNos = inspected.deletedMinNo || {};
+    if (inspected.ca_cash) recalcQueue.add('ca_cash', fy, entryDate, minNos.ca_cash);
+    if (inspected.ca_bank) recalcQueue.add('ca_bank', fy, entryDate, minNos.ca_bank);
+    if (inspected.cash) recalcQueue.add('cash', fy, entryDate, minNos.cash);
+    if (inspected.bank) recalcQueue.add('bank', fy, entryDate, minNos.bank);
 
     const incMinNo = minNos.income || (existing.no ? parseInt(existing.no, 10) : null);
     recalcQueue.add('income', fy, entryDate, incMinNo);
 
     if (entryDate) {
-      const targetMethod = (cleanResults.ca_cash && cleanResults.ca_bank) ? null : (existing.method || null);
+      const targetMethod = (inspected.ca_cash && inspected.ca_bank) ? null : (existing.method || null);
       await syncDailyIncomeRollupForDate(db, entryDate, fy, session?.name || 'Admin', targetMethod, recalcQueue);
     }
 

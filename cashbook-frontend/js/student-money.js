@@ -417,7 +417,7 @@ function renderStudentMoneyTable() {
   } else {
     // 📋 MODE B: STANDARD STUDENT MONEY LEDGER TABLE
     const userRole = localStorage.getItem('golden_user_role') || '';
-    const isAdmin = (userRole === 'Admin' || userRole === 'Owner' || userRole === 'Finance' || userRole === 'Accountant');
+    const isAdmin = (userRole === 'Admin' || userRole === 'Finance' || userRole === 'Accountant');
 
     const activeEditStyle = "color: #818cf8; cursor: pointer;";
     const disabledEditStyle = "color: #475569; opacity: 0.2; cursor: not-allowed; pointer-events: none;";
@@ -436,14 +436,21 @@ function renderStudentMoneyTable() {
         ? '<span class="text-slate-500 font-mono">-</span>'
         : Number(row.balances || 0).toLocaleString('en-US', { minimumFractionDigits: 2 });
 
-      // 🎯 Finance Transfer ကို Admin/Finance ပြင်/ဖျက်ခွင့်ရှိပြီး PM Cashier စာရင်းများကိုသာ Lock ထားသည်
+      // 🎯 Finance Transfer ကို Admin/Finance ပြင်/ဖျက်ခွင့်ရှိပြီး PM Cashier နှင့် Canteen POS စာရင်းများကိုသာ Edit Lock ထားသည်
       const isFinanceTransfer = String(row.remark || '').startsWith('[Finance Transfer]');
       const isPmCashierTx = !isFinanceTransfer && (
         String(row.remark || '').includes('[PM Cashier') ||
-        String(row.class || '').includes('Vault Return')
+        String(row.class || '').includes('Vault Return') ||
+        String(row.fyid || '').toUpperCase() === 'RETURN'
       );
+      const isCanteenPosTx =
+        String(row.remark || '').includes('[Canteen') ||
+        String(row.remark || '').includes('POS Sales') ||
+        String(row.uniqueId || '').startsWith('STM_CAN_') ||
+        String(row.uniqueId || '').startsWith('STM_POS_') ||
+        String(row.uniqueId || '').startsWith('POS_');
 
-      const canEdit = isAdmin && !isPmCashierTx;
+      const canEdit = isAdmin && !isPmCashierTx && !isCanteenPosTx;
       const canDelete = isAdmin && !isPmCashierTx;
 
       rowsHtml += `
@@ -547,6 +554,7 @@ function populateFYDropdownMoney() {
     <option value="${currentFY}" ${currentFY === currentVal ? 'selected' : ''}>${currentFY}</option>
     <option value="${nextFY}" ${nextFY === currentVal ? 'selected' : ''}>${nextFY}</option>
   `;
+  select.onchange = onStudentIdOrFYChangeMoney;
 }
 
 function openAddModalStudentMoney() {
@@ -655,7 +663,8 @@ function onCreditInputStudentMoney() {
  * 💡 Student ID / FY Change Handler (Instant Cache Name + Debounced 1-Row Wallet Balance Lookup)
  */
 async function onStudentIdOrFYChangeMoney() {
-  const fyVal = document.getElementById('stm-fy')?.value || (typeof window.getCurrentAcademicYear === 'function' ? window.getCurrentAcademicYear() : '2026-2027');
+  const rawFy = document.getElementById('stm-fy')?.value || (typeof window.getCurrentAcademicYear === 'function' ? window.getCurrentAcademicYear() : '2026-2027');
+  const fyVal = String(rawFy).trim().replace(/^FY\s*/i, '');
   const idVal = document.getElementById('stm-id-search')?.value.trim();
 
   const fyidShow = document.getElementById('stm-fyid-show');
@@ -687,10 +696,18 @@ async function onStudentIdOrFYChangeMoney() {
   }
 
   const list = gStudentCacheForMoney[fyVal] || [];
-  let matched = list.find(s => parseInt(s.studentId || s.student_id || s.id, 10) === targetIdNum);
+  let matched = list.find(s => {
+    const sFy = String(s.fy || '').trim().replace(/^FY\s*/i, '');
+    const sId = parseInt(s.studentId || s.student_id || s.id, 10);
+    return (!sFy || sFy === fyVal) && sId === targetIdNum;
+  });
 
   const applyMatchedStudentUI = (stu) => {
-    const actualFyid = typeof window.sanitizeFyidStr === 'function' ? window.sanitizeFyidStr(stu.fyid || '') : (stu.fyid || '');
+    const fyShort = (typeof window.getFyShortCode === 'function') ? window.getFyShortCode(fyVal) : '2627';
+    const paddedId = String(targetIdNum).padStart(4, '0');
+    const stuFyClean = String(stu.fy || fyVal).trim().replace(/^FY\s*/i, '');
+    const rawFyid = (stuFyClean === fyVal && stu.fyid) ? stu.fyid : `${fyShort}-STU-${paddedId}`;
+    const actualFyid = typeof window.sanitizeFyidStr === 'function' ? window.sanitizeFyidStr(rawFyid) : rawFyid;
     const rawName = stu.name || stu.fyidName || '';
     const cleanName = rawName.replace(/^(\[[^\]]+\]\s*)+/, '').trim();
 
@@ -717,6 +734,8 @@ async function onStudentIdOrFYChangeMoney() {
         const singleRes = await callApi('lookupStudentById', { studentId: targetIdNum, fy: fyVal }, 'GET');
         if (singleRes && singleRes.success && singleRes.data) {
           matched = singleRes.data;
+          if (!Array.isArray(gStudentCacheForMoney[fyVal])) gStudentCacheForMoney[fyVal] = [];
+          gStudentCacheForMoney[fyVal].push(matched);
           actualFyid = applyMatchedStudentUI(matched);
         }
       } catch (e) { }

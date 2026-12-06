@@ -508,10 +508,13 @@ function onOldStudentIdLookup() {
     const lookupId = idInput.value.trim();
     if (!lookupId) return;
 
-    let match = (window.StudentState.activeData || []).find(r =>
+    const matchingRows = (window.StudentState.activeData || []).filter(r =>
       String(r.student_id || r.studentId || r.id || '') === lookupId ||
       String(r.fyid || '').toLowerCase().endsWith(`-stu-${lookupId.padStart(4, '0')}`)
     );
+    // 🎯 နှစ်အသစ်ဆုံး (Latest FY) Row ကို အမြဲဦးစားပေး ရွေးချယ်သည်
+    matchingRows.sort((a, b) => String(b.fy || '').localeCompare(String(a.fy || '')) || ((b.id || 0) - (a.id || 0)));
+    let match = matchingRows[0] || null;
 
     if (!match) {
       try {
@@ -611,7 +614,10 @@ async function saveStudentForm(e) {
     const response = await callApi(action, entry);
     if (response && response.success) {
       if (typeof showToast === 'function') {
-        showToast("SUCCESS", isAdd ? "ကျောင်းသားသစ် မှတ်တမ်း အောင်မြင်စွာ သိမ်းဆည်းပြီးပါပြီ။" : "ကျောင်းသား မှတ်တမ်း ပြင်ဆင်ခြင်း အောင်မြင်ပါသည်။");
+        const msg = response.message || (isAdd
+          ? "ကျောင်းသားသစ် မှတ်တမ်း အောင်မြင်စွာ သိမ်းဆည်းပြီးပါပြီ။"
+          : "ကျောင်းသား မှတ်တမ်း ပြင်ဆင်ခြင်း အောင်မြင်ပါသည်။");
+        showToast("SUCCESS", msg);
       }
 
       if (typeof window.clearAllApiCache === 'function') window.clearAllApiCache();
@@ -688,13 +694,6 @@ function editStudentEntry(uniqueId) {
   const uidEl = document.getElementById('stu-uniqueId');
   if (uidEl) uidEl.value = row.uniqueid || row.uniqueId || "";
 
-  const idEl = document.getElementById('stu-id');
-  const stuIdVal = row.student_id || row.studentId || row.id || "";
-  if (idEl) idEl.value = stuIdVal;
-
-  const idInputEl = document.getElementById('stu-id-input');
-  if (idInputEl) idInputEl.value = stuIdVal;
-
   const dateEl = document.getElementById('stu-date');
   if (dateEl) dateEl.value = row.date || "";
 
@@ -706,6 +705,13 @@ function editStudentEntry(uniqueId) {
     stuStatusEl.value = row.stu_status || row.stuStatus || "New Student";
     onStudentStatusChange();
   }
+
+  const idEl = document.getElementById('stu-id');
+  const stuIdVal = row.student_id || row.studentId || row.id || "";
+  if (idEl) idEl.value = stuIdVal;
+
+  const idInputEl = document.getElementById('stu-id-input');
+  if (idInputEl) idInputEl.value = stuIdVal;
 
   const nameEl = document.getElementById('stu-name');
   if (nameEl) nameEl.value = row.name || "";
