@@ -16,6 +16,7 @@ var studentsByFyCache = {};
 var promoMatrixCache = null;
 var searchTimeoutIncome = null;
 var isIncomeSubmitting = false;
+var incomeFyFilter = ''; // 💡 Active FY Filter
 
 /**
  * 💡 Update Labels to include (MMK) automatically
@@ -101,7 +102,7 @@ function onSearchInputIncome() {
 }
 
 /**
- * 💡 Load Main Income Book Data
+ * 💡 Load Main Income Book Data (Scoped by Selected FY Filter + Accurate KPIs)
  */
 async function loadIncomeData(isSilent, forceRefresh) {
   var token = localStorage.getItem('golden_auth_token');
@@ -110,8 +111,9 @@ async function loadIncomeData(isSilent, forceRefresh) {
   try {
     var searchInput = document.getElementById('income-search');
     var searchVal = searchInput ? searchInput.value.trim() : '';
+    var selectedFy = ensureIncomeFyFilterDropdown();
 
-    var cacheKey = `getIncomeData_${JSON.stringify({ page: incomePage, limit: incomeLimit, searchVal: searchVal })}`;
+    var cacheKey = `getIncomeData_${JSON.stringify({ page: incomePage, limit: incomeLimit, searchVal: searchVal, fy: selectedFy })}`;
     var hasCache = !forceRefresh && !!window.getApiCache(cacheKey);
 
     if (!isSilent && !hasCache && typeof toggleLoading === 'function') {
@@ -122,6 +124,7 @@ async function loadIncomeData(isSilent, forceRefresh) {
       page: incomePage,
       limit: incomeLimit,
       searchVal: searchVal,
+      fy: selectedFy,
       forceRefresh: forceRefresh
     });
 
@@ -634,8 +637,9 @@ function populateFYDropdownIncome() {
     `${startYear + 1}-${startYear + 2}`
   ];
 
+  var defaultModalFy = incomeFyFilter && options.indexOf(incomeFyFilter) !== -1 ? incomeFyFilter : currentFy;
   fySelect.innerHTML = options.map(function (fy) { return '<option value="' + fy + '">' + fy + '</option>'; }).join('');
-  fySelect.value = currentFy;
+  fySelect.value = defaultModalFy;
 }
 
 /**
@@ -700,6 +704,11 @@ async function saveIncomeForm(e) {
 
     if (res && res.success) {
       if (typeof showToast === 'function') showToast("SUCCESS", "ဝင်ငွေစာရင်း သိမ်းဆည်းမှု အောင်မြင်ပါသည်။");
+      // 🎯 သွင်းလိုက်သော FY (ဥပမာ 2027-2028) သို့ Table FY Filter ကို အလိုအလျောက် ပြောင်း၍ ချက်ချင်းပြသပေးမည်
+      if (payload.fy) {
+        incomeFyFilter = String(payload.fy).replace(/^FY\s*/i, '').trim();
+        incomePage = 1;
+      }
       await loadIncomeData(true, true);
     } else {
       throw new Error(res?.message || "သိမ်းဆည်းမှု မအောင်မြင်ပါ။");
@@ -981,6 +990,62 @@ function printInvoice(uniqueId) {
   }, 100);
 }
 
+/**
+ * 💡 Ensure & Populate Income FY Filter Dropdown (Auto-injects into DOM if missing in income.html)
+ */
+function ensureIncomeFyFilterDropdown() {
+  var currentFy = (typeof window.getCurrentAcademicYear === 'function')
+    ? window.getCurrentAcademicYear()
+    : '2026-2027';
+  var cleanCur = String(currentFy).replace(/^FY\s*/i, '').trim();
+  var startYear = parseInt(cleanCur.split('-')[0], 10) || 2026;
+
+  var options = [
+    (startYear - 1) + '-' + startYear,
+    startYear + '-' + (startYear + 1),
+    (startYear + 1) + '-' + (startYear + 2)
+  ];
+
+  var select = document.getElementById('income-filter-fy');
+
+  // income.html တွင် select tag မထည့်ရသေးပါက Search Box ဘေးတွင် အလိုအလျောက် တည်ဆောက်ပေးမည်
+  if (!select) {
+    var searchEl = document.getElementById('income-search');
+    var searchWrapper = searchEl ? searchEl.parentElement : null;
+    if (searchWrapper && searchWrapper.parentElement) {
+      var wrapDiv = document.createElement('div');
+      wrapDiv.className = 'flex items-center gap-1.5 w-full sm:w-auto bg-[#0f172a] border border-slate-800 px-2.5 py-1.5 rounded-lg text-xs shrink-0';
+      wrapDiv.innerHTML =
+        '<i class="fa-solid fa-calendar-days text-indigo-400 text-xs"></i>' +
+        '<span class="text-[10px] text-slate-400 font-bold uppercase">FY:</span>' +
+        '<select id="income-filter-fy" onchange="onFyFilterChangeIncome()" class="bg-[#0f172a] text-indigo-300 font-extrabold text-xs outline-none cursor-pointer pr-1"></select>';
+      searchWrapper.insertAdjacentElement('afterend', wrapDiv);
+      select = document.getElementById('income-filter-fy');
+    }
+  }
+
+  var activeFy = incomeFyFilter || (select && select.value) || cleanCur;
+  if (options.indexOf(activeFy) === -1) activeFy = cleanCur;
+  incomeFyFilter = activeFy;
+
+  if (select) {
+    select.innerHTML = options.map(function (fy) {
+      return '<option value="' + fy + '"' + (fy === activeFy ? ' selected' : '') + '>' + fy + '</option>';
+    }).join('');
+    select.value = activeFy;
+  }
+  return activeFy;
+}
+
+function onFyFilterChangeIncome() {
+  var select = document.getElementById('income-filter-fy');
+  if (select && select.value) {
+    incomeFyFilter = select.value;
+    incomePage = 1;
+    loadIncomeData(false, false);
+  }
+}
+
 // 💡 EXPOSE GLOBALLY
 window.loadIncomeData = loadIncomeData;
 window.onSearchInputIncome = onSearchInputIncome;
@@ -1001,3 +1066,4 @@ window.printInvoice = printInvoice;
 window.updateIncKpiLabels = updateIncKpiLabels;
 window.adjustIncKpiFontSizes = adjustIncKpiFontSizes;
 window.preloadPromotionMatrix = preloadPromotionMatrix;
+window.onFyFilterChangeIncome = onFyFilterChangeIncome;

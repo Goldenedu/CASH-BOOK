@@ -12,6 +12,7 @@ var bckLimit = 20;
 var bckTotalRows = 0;
 var bckActiveData = [];
 var currentSubBook = 'bank'; // 'bank' or 'cash'
+var bckFyFilter = ''; // 💡 Active FY Filter
 var searchTimeoutBck = null;
 var isBankCashSubmitting = false; // 💡 Double Submit Protection Flag
 
@@ -129,8 +130,9 @@ async function loadBankCashKitData(isSilent, forceRefresh) {
 
   try {
     var bookName = currentSubBook === 'bank' ? 'Main Bank Book' : 'Main Cash Book';
+    var selectedFy = ensureBckFyFilterDropdown();
 
-    var cacheKey = `getBankCashData_${JSON.stringify({ bookName: bookName, page: 1, limit: 2000, searchVal: '' })}`;
+    var cacheKey = `getBankCashData_${JSON.stringify({ bookName: bookName, fy: selectedFy, page: 1, limit: 2000, searchVal: '' })}`;
     var hasCache = !forceRefresh && !!window.getApiCache(cacheKey);
 
     if (!isSilent && !hasCache && typeof toggleLoading === 'function') {
@@ -139,6 +141,7 @@ async function loadBankCashKitData(isSilent, forceRefresh) {
 
     var res = await callApi('getBankCashData', {
       bookName: bookName,
+      fy: selectedFy,
       page: 1,
       limit: 2000,
       searchVal: '',
@@ -507,6 +510,45 @@ function updatePaginationUIBankCashKit(currentCount) {
 }
 
 /**
+ * 💡 Populate FY Filter Dropdown (Previous, Current, Next Year)
+ */
+function ensureBckFyFilterDropdown() {
+  var currentFy = (typeof window.getCurrentAcademicYear === 'function')
+    ? window.getCurrentAcademicYear()
+    : '2026-2027';
+  var cleanCur = String(currentFy).replace(/^FY\s*/i, '').trim();
+  var startYear = parseInt(cleanCur.split('-')[0], 10) || 2026;
+
+  var options = [
+    (startYear - 1) + '-' + startYear,
+    startYear + '-' + (startYear + 1),
+    (startYear + 1) + '-' + (startYear + 2)
+  ];
+
+  var select = document.getElementById('bck-filter-fy');
+  var activeFy = bckFyFilter || (select && select.value) || cleanCur;
+  if (options.indexOf(activeFy) === -1) activeFy = cleanCur;
+  bckFyFilter = activeFy;
+
+  if (select) {
+    select.innerHTML = options.map(function (fy) {
+      return '<option value="' + fy + '"' + (fy === activeFy ? ' selected' : '') + '>' + fy + '</option>';
+    }).join('');
+    select.value = activeFy;
+  }
+  return activeFy;
+}
+
+function onFyFilterChangeBCK() {
+  var select = document.getElementById('bck-filter-fy');
+  if (select && select.value) {
+    bckFyFilter = select.value;
+    bckPage = 1;
+    loadBankCashKitData(false, false);
+  }
+}
+
+/**
  * 💡 FULL CSV EXPORTER (Formula Injection Protected via window.safeCsvCell + UTF-8 BOM)
  */
 function exportToCSVBankCashKit() {
@@ -558,3 +600,4 @@ window.onCategoryChangeBCK = onCategoryChangeBCK;
 window.onTransferTargetChangeBCK = onTransferTargetChangeBCK;
 window.updateBckKpiLabels = updateBckKpiLabels;
 window.adjustBckKpiFontSizes = adjustBckKpiFontSizes;
+window.onFyFilterChangeBCK = onFyFilterChangeBCK;
