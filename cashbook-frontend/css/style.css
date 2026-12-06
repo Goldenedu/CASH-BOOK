@@ -725,3 +725,16 @@ div[id$="-modal"] form::-webkit-scrollbar-thumb:hover {
   .g-search-wrap { flex: 1 1 100%; max-width: 100%; }
   .g-toolbar-right { width: 100%; justify-content: flex-end; }
 }
+
+.g-dep-btn {
+  height: 34px; padding: 0 11px; border-radius: 8px;
+  background: rgba(15, 23, 42, 0.95); border: 1px solid rgba(56, 189, 248, 0.35);
+  color: #7dd3fc; font-size: 11px; font-weight: 700; cursor: pointer; white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 6px; transition: all 0.15s ease; outline: none;
+  flex-shrink: 0; box-sizing: border-box;
+}
+.g-dep-btn:hover { background: rgba(56, 189, 248, 0.14); color: #e0f2fe; border-color: rgba(56, 189, 248, 0.6); }
+.g-dep-btn.is-active {
+  background: rgba(56, 189, 248, 0.22); border: 1.5px solid #38bdf8;
+  color: #ffffff; font-weight: 800; box-shadow: 0 0 12px rgba(56, 189, 248, 0.32);
+}
