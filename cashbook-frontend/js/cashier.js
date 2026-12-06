@@ -298,12 +298,68 @@ function filterCashierData(list, searchVal, fromDate, toDate) {
   });
 }
 
-function clearDateFilterCashier() {
+function updateQuickDateButtonsCashier(activeMode) {
+  const modes = ['all', 'today', 'month'];
+  const activeCls = "px-2.5 py-1 rounded-md text-[11px] font-bold transition-all bg-indigo-600/30 text-indigo-200 border border-indigo-500/40";
+  const inactiveCls = "px-2.5 py-1 rounded-md text-[11px] font-bold transition-all text-slate-400 hover:text-slate-200 border border-transparent";
+
+  modes.forEach(m => {
+    const btn = document.getElementById(`ca-qdate-${m}`);
+    if (btn) btn.className = (m === activeMode) ? activeCls : inactiveCls;
+  });
+
+  const calBtn = document.getElementById('ca-qdate-custom-btn');
+  if (calBtn) {
+    calBtn.className = (activeMode === 'custom')
+      ? "px-2 py-1 rounded-md text-[11px] transition-all bg-indigo-600/30 text-indigo-200 border border-indigo-500/40"
+      : "px-2 py-1 rounded-md text-[11px] text-slate-400 hover:text-white transition-all border border-transparent";
+  }
+}
+
+function setQuickDateCashier(mode) {
   const fromEl = document.getElementById('ca-date-from');
   const toEl = document.getElementById('ca-date-to');
-  if (fromEl) fromEl.value = '';
-  if (toEl) toEl.value = '';
+  const pop = document.getElementById('ca-custom-date-popover');
+  if (pop) pop.classList.add('hidden');
+
+  const now = new Date(Date.now() + (6.5 * 3600 * 1000));
+  const todayStr = now.toISOString().slice(0, 10);
+
+  if (mode === 'today') {
+    if (fromEl) fromEl.value = todayStr;
+    if (toEl) toEl.value = todayStr;
+  } else if (mode === 'month') {
+    const y = now.getUTCFullYear();
+    const m = String(now.getUTCMonth() + 1).padStart(2, '0');
+    const lastDay = new Date(Date.UTC(y, now.getUTCMonth() + 1, 0)).getUTCDate();
+    if (fromEl) fromEl.value = `${y}-${m}-01`;
+    if (toEl) toEl.value = `${y}-${m}-${String(lastDay).padStart(2, '0')}`;
+  } else {
+    if (fromEl) fromEl.value = '';
+    if (toEl) toEl.value = '';
+    mode = 'all';
+  }
+
+  updateQuickDateButtonsCashier(mode);
   applyCashierSearchAndRender();
+}
+
+function toggleCustomDatePopoverCashier(e) {
+  if (e && e.stopPropagation) e.stopPropagation();
+  const pop = document.getElementById('ca-custom-date-popover');
+  if (pop) pop.classList.toggle('hidden');
+}
+
+function onCustomDateChangeCashier() {
+  const fromEl = document.getElementById('ca-date-from');
+  const toEl = document.getElementById('ca-date-to');
+  const hasCustom = Boolean((fromEl && fromEl.value) || (toEl && toEl.value));
+  updateQuickDateButtonsCashier(hasCustom ? 'custom' : 'all');
+  applyCashierSearchAndRender();
+}
+
+function clearDateFilterCashier() {
+  setQuickDateCashier('all');
 }
 
 function applyCashierSearchAndRender() {
@@ -825,3 +881,6 @@ window.changePageCashier = changePageCashier;
 window.onCategoryChangeCashier = onCategoryChangeCashier;
 window.onTransferTargetChangeCashier = onTransferTargetChangeCashier;
 window.onFyFilterChangeCashier = onFyFilterChangeCashier;
+window.setQuickDateCashier = setQuickDateCashier;
+window.toggleCustomDatePopoverCashier = toggleCustomDatePopoverCashier;
+window.onCustomDateChangeCashier = onCustomDateChangeCashier;

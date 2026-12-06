@@ -83,13 +83,70 @@ function filterBankCashKitData(list, searchVal, fromDate, toDate) {
   });
 }
 
-function clearDateFilterBCK() {
+function updateQuickDateButtonsBCK(activeMode) {
+  var modes = ['all', 'today', 'month'];
+  var activeCls = "px-2.5 py-1 rounded-md text-[11px] font-bold transition-all bg-indigo-600/30 text-indigo-200 border border-indigo-500/40";
+  var inactiveCls = "px-2.5 py-1 rounded-md text-[11px] font-bold transition-all text-slate-400 hover:text-slate-200 border border-transparent";
+
+  modes.forEach(function (m) {
+    var btn = document.getElementById('bck-qdate-' + m);
+    if (btn) btn.className = (m === activeMode) ? activeCls : inactiveCls;
+  });
+
+  var calBtn = document.getElementById('bck-qdate-custom-btn');
+  if (calBtn) {
+    calBtn.className = (activeMode === 'custom')
+      ? "px-2 py-1 rounded-md text-[11px] transition-all bg-indigo-600/30 text-indigo-200 border border-indigo-500/40"
+      : "px-2 py-1 rounded-md text-[11px] text-slate-400 hover:text-white transition-all border border-transparent";
+  }
+}
+
+function setQuickDateBCK(mode) {
   var fromEl = document.getElementById('bck-date-from');
   var toEl = document.getElementById('bck-date-to');
-  if (fromEl) fromEl.value = '';
-  if (toEl) toEl.value = '';
+  var pop = document.getElementById('bck-custom-date-popover');
+  if (pop) pop.classList.add('hidden');
+
+  var now = new Date(Date.now() + (6.5 * 3600 * 1000));
+  var todayStr = now.toISOString().slice(0, 10);
+
+  if (mode === 'today') {
+    if (fromEl) fromEl.value = todayStr;
+    if (toEl) toEl.value = todayStr;
+  } else if (mode === 'month') {
+    var y = now.getUTCFullYear();
+    var m = String(now.getUTCMonth() + 1).padStart(2, '0');
+    var lastDay = new Date(Date.UTC(y, now.getUTCMonth() + 1, 0)).getUTCDate();
+    if (fromEl) fromEl.value = y + '-' + m + '-01';
+    if (toEl) toEl.value = y + '-' + m + '-' + String(lastDay).padStart(2, '0');
+  } else {
+    if (fromEl) fromEl.value = '';
+    if (toEl) toEl.value = '';
+    mode = 'all';
+  }
+
+  updateQuickDateButtonsBCK(mode);
   bckPage = 1;
   renderTableBankCashKit();
+}
+
+function toggleCustomDatePopoverBCK(e) {
+  if (e && e.stopPropagation) e.stopPropagation();
+  var pop = document.getElementById('bck-custom-date-popover');
+  if (pop) pop.classList.toggle('hidden');
+}
+
+function onCustomDateChangeBCK() {
+  var fromEl = document.getElementById('bck-date-from');
+  var toEl = document.getElementById('bck-date-to');
+  var hasCustom = Boolean((fromEl && fromEl.value) || (toEl && toEl.value));
+  updateQuickDateButtonsBCK(hasCustom ? 'custom' : 'all');
+  bckPage = 1;
+  renderTableBankCashKit();
+}
+
+function clearDateFilterBCK() {
+  setQuickDateBCK('all');
 }
 
 /**
@@ -601,3 +658,6 @@ window.onTransferTargetChangeBCK = onTransferTargetChangeBCK;
 window.updateBckKpiLabels = updateBckKpiLabels;
 window.adjustBckKpiFontSizes = adjustBckKpiFontSizes;
 window.onFyFilterChangeBCK = onFyFilterChangeBCK;
+window.setQuickDateBCK = setQuickDateBCK;
+window.toggleCustomDatePopoverBCK = toggleCustomDatePopoverBCK;
+window.onCustomDateChangeBCK = onCustomDateChangeBCK;
