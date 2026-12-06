@@ -622,3 +622,119 @@ div[id$="-modal"] form::-webkit-scrollbar-thumb:hover {
     margin: 0;
   }
 }
+
+/* ============================================================================
+ * GOLDEN ERP - UNIFIED INTERNATIONAL SAAS TOOLBAR (.g-toolbar)
+ * ============================================================================ */
+.g-toolbar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 8px; width: 100%; box-sizing: border-box;
+  background: #0c1322; border: 1px solid #1e293b; border-radius: 12px; padding: 8px 12px;
+}
+.g-toolbar-left {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0;
+}
+.g-search-wrap {
+  position: relative; flex: 1 1 200px; max-width: 265px; min-width: 165px;
+}
+.g-search-icon {
+  position: absolute; left: 11px; top: 50%; transform: translateY(-50%);
+  color: #64748b; font-size: 11px; pointer-events: none;
+}
+.g-search-input {
+  width: 100%; height: 34px; box-sizing: border-box;
+  padding: 0 10px 0 32px; font-size: 12px; color: #f8fafc;
+  background: #0f172a; border: 1px solid #1e293b; border-radius: 8px; outline: none;
+  transition: border-color 0.15s ease;
+}
+.g-search-input:focus { border-color: #6366f1; }
+.g-search-input::placeholder { color: #64748b; }
+.g-fy-pill {
+  position: relative; display: inline-flex; align-items: center; gap: 6px;
+  height: 34px; padding: 0 10px; background: #0f172a; border: 1px solid #1e293b;
+  border-radius: 8px; flex-shrink: 0; box-sizing: border-box;
+}
+.g-fy-select {
+  background: transparent; color: #f1f5f9; font-size: 12px; font-weight: 700;
+  border: none; outline: none; cursor: pointer; appearance: none; -webkit-appearance: none;
+  padding-right: 16px;
+}
+.g-fy-select option { background: #0f172a; color: #f1f5f9; }
+.g-fy-caret {
+  position: absolute; right: 9px; top: 50%; transform: translateY(-50%);
+  color: #94a3b8; font-size: 9px; pointer-events: none;
+}
+.g-qdate-group {
+  position: relative; display: inline-flex; align-items: center; gap: 2px;
+  height: 34px; padding: 2px; background: #0f172a; border: 1px solid #1e293b;
+  border-radius: 8px; flex-shrink: 0; box-sizing: border-box;
+}
+.g-qdate-btn {
+  height: 28px; padding: 0 10px; border-radius: 6px; border: 1px solid transparent;
+  background: transparent; color: #94a3b8; font-size: 11px; font-weight: 700;
+  cursor: pointer; white-space: nowrap; transition: all 0.15s ease; outline: none;
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+}
+.g-qdate-btn:hover { color: #f8fafc; background: rgba(30, 41, 59, 0.5); }
+.g-qdate-btn.is-active {
+  background: rgba(79, 70, 229, 0.25); color: #a5b4fc;
+  border: 1px solid rgba(99, 102, 241, 0.45);
+}
+.g-date-popover {
+  display: none; position: absolute; left: 0; top: calc(100% + 8px); z-index: 60;
+  background: #0e172a; border: 1px solid #334155; border-radius: 12px; padding: 10px 12px;
+  box-shadow: 0 20px 40px rgba(0, 0, 0, 0.65); align-items: center; gap: 8px;
+  flex-wrap: wrap; width: max-content; max-width: 92vw;
+}
+.g-date-field {
+  display: inline-flex; align-items: center; gap: 6px; background: #090d16;
+  border: 1px solid #1e293b; border-radius: 8px; padding: 4px 8px;
+}
+.g-date-field span { font-size: 10px; font-weight: 700; color: #94a3b8; text-transform: uppercase; }
+.g-date-field input {
+  background: transparent; border: none; color: #f8fafc; font-size: 11px; outline: none; cursor: pointer;
+}
+.g-popover-reset {
+  background: transparent; border: none; color: #fb7185; font-size: 11px; font-weight: 700;
+  padding: 4px 8px; cursor: pointer; outline: none;
+}
+.g-amber-btn {
+  height: 34px; padding: 0 11px; border-radius: 8px;
+  background: rgba(245, 158, 11, 0.08); border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fcd34d; font-size: 11px; font-weight: 700; cursor: pointer; white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 6px; transition: all 0.15s ease; outline: none;
+}
+.g-amber-btn:hover { background: rgba(245, 158, 11, 0.18); color: #fef08a; }
+.g-toolbar-right {
+  display: flex; align-items: center; gap: 6px; flex-shrink: 0; margin-left: auto;
+}
+.g-act-btn {
+  height: 34px; padding: 0 10px; border-radius: 8px; border: none; background: transparent;
+  color: #cbd5e1; font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 6px; transition: all 0.15s ease; outline: none;
+}
+.g-act-btn:hover { color: #ffffff; background: rgba(30, 41, 59, 0.65); }
+.g-add-btn {
+  height: 34px; padding: 0 14px; border-radius: 8px; border: none; background: #4f46e5;
+  color: #ffffff; font-size: 12px; font-weight: 800; cursor: pointer; white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 6px; transition: all 0.15s ease; outline: none;
+  box-shadow: 0 4px 12px rgba(79, 70, 229, 0.3);
+}
+.g-add-btn:hover { background: #6366f1; }
+@media (max-width: 640px) {
+  .g-search-wrap { flex: 1 1 100%; max-width: 100%; }
+  .g-toolbar-right { width: 100%; justify-content: flex-end; }
+}
+
+.g-dep-btn {
+  height: 34px; padding: 0 11px; border-radius: 8px;
+  background: rgba(15, 23, 42, 0.95); border: 1px solid rgba(56, 189, 248, 0.35);
+  color: #7dd3fc; font-size: 11px; font-weight: 700; cursor: pointer; white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 6px; transition: all 0.15s ease; outline: none;
+  flex-shrink: 0; box-sizing: border-box;
+}
+.g-dep-btn:hover { background: rgba(56, 189, 248, 0.14); color: #e0f2fe; border-color: rgba(56, 189, 248, 0.6); }
+.g-dep-btn.is-active {
+  background: rgba(56, 189, 248, 0.22); border: 1.5px solid #38bdf8;
+  color: #ffffff; font-weight: 800; box-shadow: 0 0 12px rgba(56, 189, 248, 0.32);
+}

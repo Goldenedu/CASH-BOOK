@@ -4,6 +4,7 @@
  * File: js/income.js (Location: cashbook-frontend/js/income.js)
  * 💡 Features: Refactored with Global api.js for DRY Principle
  *              🎯 Auto-scaling Font Size & Header Labels update (MMK) exactly like Dashboard
+ *              🔍 Multi-FY Student Lookup (`lookupStudentById` Fallback + Live FY Change Binding)
  * ==============================================================================
  */
 
@@ -15,6 +16,7 @@ var studentsByFyCache = {};
 var promoMatrixCache = null;
 var searchTimeoutIncome = null;
 var isIncomeSubmitting = false;
+var incomeFyFilter = ''; // 💡 Active FY Filter
 
 /**
  * 💡 Update Labels to include (MMK) automatically
@@ -83,13 +85,68 @@ function filterIncomeData(list, searchVal, fromDate, toDate) {
   });
 }
 
-function clearDateFilterIncome() {
+function updateQuickDateButtonsIncome(activeMode) {
+  ['all', 'today', 'month'].forEach(function (m) {
+    var btn = document.getElementById('inc-qdate-' + m);
+    if (btn) btn.className = (m === activeMode) ? 'g-qdate-btn is-active' : 'g-qdate-btn';
+  });
+  var calBtn = document.getElementById('inc-qdate-custom-btn');
+  if (calBtn) calBtn.className = (activeMode === 'custom') ? 'g-qdate-btn is-active' : 'g-qdate-btn';
+}
+
+function setQuickDateIncome(mode) {
   var fromEl = document.getElementById('income-date-from');
   var toEl = document.getElementById('income-date-to');
-  if (fromEl) fromEl.value = '';
-  if (toEl) toEl.value = '';
+  var pop = document.getElementById('inc-custom-date-popover');
+  if (pop) pop.style.display = 'none';
+
+  var now = new Date(Date.now() + (6.5 * 3600 * 1000));
+  var todayStr = now.toISOString().slice(0, 10);
+
+  if (mode === 'today') {
+    if (fromEl) fromEl.value = todayStr;
+    if (toEl) toEl.value = todayStr;
+  } else if (mode === 'month') {
+    var y = now.getUTCFullYear();
+    var m = String(now.getUTCMonth() + 1).padStart(2, '0');
+    var lastDay = new Date(Date.UTC(y, now.getUTCMonth() + 1, 0)).getUTCDate();
+    if (fromEl) fromEl.value = y + '-' + m + '-01';
+    if (toEl) toEl.value = y + '-' + m + '-' + String(lastDay).padStart(2, '0');
+  } else {
+    if (fromEl) fromEl.value = '';
+    if (toEl) toEl.value = '';
+    mode = 'all';
+  }
+
+  updateQuickDateButtonsIncome(mode);
   renderTableIncome();
 }
+
+function toggleCustomDatePopoverIncome(e) {
+  if (e && e.stopPropagation) e.stopPropagation();
+  var pop = document.getElementById('inc-custom-date-popover');
+  if (!pop) return;
+  pop.style.display = (pop.style.display === 'flex') ? 'none' : 'flex';
+}
+
+function onCustomDateChangeIncome() {
+  var fromEl = document.getElementById('income-date-from');
+  var toEl = document.getElementById('income-date-to');
+  var hasCustom = Boolean((fromEl && fromEl.value) || (toEl && toEl.value));
+  updateQuickDateButtonsIncome(hasCustom ? 'custom' : 'all');
+  renderTableIncome();
+}
+
+function clearDateFilterIncome() {
+  setQuickDateIncome('all');
+}
+
+document.addEventListener('click', function () {
+  ['inc-custom-date-popover', 'bck-custom-date-popover', 'ca-custom-date-popover'].forEach(function (id) {
+    var pop = document.getElementById(id);
+    if (pop) pop.style.display = 'none';
+  });
+});
 
 function onSearchInputIncome() {
   if (searchTimeoutIncome) clearTimeout(searchTimeoutIncome);
@@ -100,7 +157,7 @@ function onSearchInputIncome() {
 }
 
 /**
- * 💡 Load Main Income Book Data
+ * 💡 Load Main Income Book Data (Scoped by Selected FY Filter + Accurate KPIs)
  */
 async function loadIncomeData(isSilent, forceRefresh) {
   var token = localStorage.getItem('golden_auth_token');
@@ -109,8 +166,9 @@ async function loadIncomeData(isSilent, forceRefresh) {
   try {
     var searchInput = document.getElementById('income-search');
     var searchVal = searchInput ? searchInput.value.trim() : '';
+    var selectedFy = ensureIncomeFyFilterDropdown();
 
-    var cacheKey = `getIncomeData_${JSON.stringify({ page: incomePage, limit: incomeLimit, searchVal: searchVal })}`;
+    var cacheKey = `getIncomeData_${JSON.stringify({ page: incomePage, limit: incomeLimit, searchVal: searchVal, fy: selectedFy })}`;
     var hasCache = !forceRefresh && !!window.getApiCache(cacheKey);
 
     if (!isSilent && !hasCache && typeof toggleLoading === 'function') {
@@ -121,6 +179,7 @@ async function loadIncomeData(isSilent, forceRefresh) {
       page: incomePage,
       limit: incomeLimit,
       searchVal: searchVal,
+      fy: selectedFy,
       forceRefresh: forceRefresh
     });
 
@@ -208,20 +267,18 @@ window.invalidateIncomeMasterCache = async function (refreshPromo = true, refres
 };
 
 function renderStatsIncome(stats) {
-  updateIncKpiLabels(); // Add (MMK) to titles
+  updateIncKpiLabels();
 
   var incTotal = document.getElementById('inc-total-income');
   var expTotal = document.getElementById('inc-total-expense');
   var balTotal = document.getElementById('inc-balance');
   var countTotal = document.getElementById('inc-entries-count');
 
-  // Removed trailing MMK from values
   if (incTotal) incTotal.textContent = Number(stats.totalIncome || 0).toLocaleString('en-US');
   if (expTotal) expTotal.textContent = Number(stats.totalExpense || 0).toLocaleString('en-US');
   if (balTotal) balTotal.textContent = Number(stats.balance || 0).toLocaleString('en-US');
   if (countTotal) countTotal.textContent = Number(incomeTotalRows || 0).toLocaleString('en-US');
 
-  // Trigger Auto Scale
   setTimeout(adjustIncKpiFontSizes, 50);
 }
 
@@ -244,7 +301,6 @@ function renderTableIncome() {
     return;
   }
 
-  // 🎯 Phase 3: Row-Level Central Policy Lock (Daily Lock & Friday Exception)
   var isViewer = (localStorage.getItem('golden_user_role') === "Viewer");
 
   tbody.innerHTML = filteredRows.map(function (row) {
@@ -259,7 +315,6 @@ function renderTableIncome() {
     var lockTitle = isPending ? "Pending Offline Sync" : (isPolicyLocked ? mutation.reason : (row.isLocked ? "Locked" : ""));
     var disabledAttr = isLocked ? 'disabled' : '';
 
-    // 🎯 Offline ပုံမှန်မဟုတ်ဘဲ Pending ဖြစ်နေပါက ရွှေဝါရောင် PENDING Badge ဖြင့် ပြသမည်
     var catBadge = isPending
       ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-500/20 text-amber-300 border border-amber-500/30 animate-pulse">⏳ PENDING</span>'
       : (typeof window.formatCategoryBadgeHtml === 'function' ? window.formatCategoryBadgeHtml(row.category) : window.escapeHtml(row.category));
@@ -303,13 +358,11 @@ function renderTableIncome() {
 }
 
 /**
- * 💡 FY-Scoped Student Lookup & Live Rate Calculation
- */
-/**
- * 💡 FY-Scoped Student Lookup & Live Rate Calculation (Offline-First Supported)
+ * 💡 FY-Scoped Student Lookup & Live Rate Calculation (Offline-First + Multi-FY Server Lookup Fallback)
  */
 async function onStudentIdOrFYChangeIncome() {
-  var fyVal = document.getElementById('inc-fy')?.value || window.getCurrentAcademicYear();
+  var fyRawVal = document.getElementById('inc-fy')?.value || window.getCurrentAcademicYear();
+  var fyVal = String(fyRawVal).trim().replace(/^FY\s*/i, '');
   var idVal = document.getElementById('inc-id-search')?.value.trim();
 
   var fyidShow = document.getElementById('inc-fyid-show');
@@ -326,7 +379,7 @@ async function onStudentIdOrFYChangeIncome() {
   var paddedId = String(idVal).padStart(4, '0');
   var targetFyid = `${fyShort}-STU-${paddedId}`;
 
-  // 📶 Offline-First: ပထမဦးစွာ localStorage ရှိ pre-fetched offline master cache မှ 0ms ဖြင့် ရှာသည် (D1 Quota = 0)
+  // 📶 1. Offline-First: Check localStorage pre-fetched master cache for selected FY
   if (!studentsByFyCache[fyVal]) {
     try {
       const cacheKey = `golden_master_students_${fyVal}`;
@@ -353,19 +406,41 @@ async function onStudentIdOrFYChangeIncome() {
   var list = studentsByFyCache[fyVal] || [];
   var idValNum = window.parseCleanIntId(idVal);
 
+  // Selected FY နှင့် ကိုက်ညီသော Row ကို ဦးစားပေးရှာသည်
   var student = list.find(function (s) {
+    var sFy = String(s.fy || '').trim().replace(/^FY\s*/i, '');
     var sFyid = window.sanitizeFyidStr(s.fyid || '').toLowerCase();
     var sStudentIdNum = window.parseCleanIntId(s.student_id ?? s.studentId ?? s.id);
 
+    var fyMatches = (!sFy || sFy === fyVal);
     var fyidMatches = (sFyid === targetFyid.toLowerCase());
     var idMatches = (!isNaN(sStudentIdNum) && !isNaN(idValNum) && sStudentIdNum === idValNum);
 
-    return fyidMatches || idMatches;
+    return fyMatches && (fyidMatches || idMatches);
   });
 
+  // 🔍 2. Multi-FY Server Lookup Fallback:
+  // Local cache တွင် မတွေ့ပါက (သို့) ကျောင်းသားကို 2027-2028 သို့ ပြောင်းထားပြီး 2026-2027 လခကျန် လာသွင်းသည့်အခါ
+  // 1-Row `lookupStudentById` ဖြင့် တိုက်ရိုက် ရှာဖွေပေးသည်
+  if (!student && navigator.onLine && idValNum > 0) {
+    try {
+      var singleRes = await callApi('lookupStudentById', { studentId: idValNum, fy: fyVal }, 'GET');
+      if (singleRes && singleRes.success && singleRes.data) {
+        student = singleRes.data;
+        if (!Array.isArray(studentsByFyCache[fyVal])) studentsByFyCache[fyVal] = [];
+        studentsByFyCache[fyVal].push(student);
+      }
+    } catch (e) {
+      console.warn("Multi-FY lookupStudentById fallback warning:", e);
+    }
+  }
+
   if (student) {
-    var actualFyid = window.sanitizeFyidStr(student.fyid) || targetFyid;
-    var actualName = student.name || student.fyidName || student.fyid_name || '';
+    var stuFyClean = String(student.fy || fyVal).trim().replace(/^FY\s*/i, '');
+    var actualFyid = (stuFyClean === fyVal && student.fyid)
+      ? window.sanitizeFyidStr(student.fyid)
+      : targetFyid;
+    var actualName = String(student.name || student.fyidName || student.fyid_name || '').replace(/^(\[[^\]]+\]\s*)+/, '').trim();
 
     if (fyidShow) fyidShow.value = actualFyid;
     if (fyidNameShow) fyidNameShow.value = actualName;
@@ -381,7 +456,7 @@ async function onStudentIdOrFYChangeIncome() {
     await onAccountNameOrCategoryChangeIncome();
   } else {
     if (fyidShow) fyidShow.value = targetFyid;
-    if (fyidNameShow) fyidNameShow.value = "ကျောင်းသား စာရင်း ရှာမတွေ့ပါ။ (Offline Mode)";
+    if (fyidNameShow) fyidNameShow.value = "ကျောင်းသား စာရင်း ရှာမတွေ့ပါ။";
 
     if (document.getElementById('inc-class')) document.getElementById('inc-class').value = "";
     if (document.getElementById('inc-promo')) document.getElementById('inc-promo').value = "";
@@ -426,7 +501,6 @@ async function onAccountNameOrCategoryChangeIncome() {
     return;
   }
 
-  // 📶 ၁။ အော့ဖ်လိုင်းအတွက် LocalStorage မှ Pre-cached Promo Matrix အား အရင်ဆုံး ဖတ်ယူသည် (0 D1 Read)
   if (!promoMatrixCache || !Array.isArray(promoMatrixCache) || promoMatrixCache.length === 0) {
     try {
       const cachedPromo = localStorage.getItem('golden_master_promo_matrix');
@@ -436,7 +510,6 @@ async function onAccountNameOrCategoryChangeIncome() {
     } catch (e) { }
   }
 
-  // Cache တွင် မရှိသေးဘဲ အွန်လိုင်းဖြစ်နေပါက API လှမ်းခေါ်မည်
   if ((!promoMatrixCache || promoMatrixCache.length === 0) && navigator.onLine) {
     try {
       var res = await callApi('getPromotionData', {}, 'GET');
@@ -461,6 +534,14 @@ async function onAccountNameOrCategoryChangeIncome() {
     });
 
     if (!match) {
+      match = promoMatrixCache.find(function (r) {
+        var rClass = String(r.class || '').trim().toLowerCase().replace(/\s+/g, '');
+        var rCat = String(r.category || '').trim().toLowerCase().replace(/\s+/g, '');
+        return (rClass === cleanClass) && (rCat === cleanCat);
+      });
+    }
+
+    if (!match) {
       match = promoMatrixCache.find(r => r.class && r.class.toLowerCase().replace(/\s+/g, '') === cleanClass);
     }
 
@@ -481,7 +562,6 @@ async function onAccountNameOrCategoryChangeIncome() {
     }
   }
 
-  // 🎯 ရရှိလာသော နှုန်းထားကို Standard AUT Amount နှင့် Credit အကွက်များသို့ အလိုအလျောက် ထည့်သွင်းပေးခြင်း
   if (autAmtEl) autAmtEl.value = calculatedFee;
   if (creditEl) creditEl.value = calculatedFee;
   if (debitEl) debitEl.value = 0;
@@ -529,9 +609,14 @@ function updateSplitAmountsIncome() {
 }
 
 /**
- * 💡 Dynamic Event Binder for Modal Inputs
+ * 💡 Dynamic Event Binder for Modal Inputs (Includes `#inc-fy` Live Change Binding!)
  */
 function bindIncomeModalLiveEvents() {
+  var fyEl = document.getElementById('inc-fy');
+  if (fyEl) {
+    fyEl.onchange = onStudentIdOrFYChangeIncome;
+  }
+
   var accEl = document.getElementById('inc-account-name') || document.getElementById('inc-account');
   if (accEl) {
     accEl.onchange = onAccountNameOrCategoryChangeIncome;
@@ -599,22 +684,21 @@ function populateFYDropdownIncome() {
   var fySelect = document.getElementById('inc-fy');
   if (!fySelect) return;
 
-  var currentYear = new Date().getFullYear();
+  var currentFy = window.getCurrentAcademicYear();
+  var startYear = parseInt(String(currentFy).split('-')[0], 10) || new Date().getFullYear();
   var options = [
-    `${currentYear - 1}-${currentYear}`,
-    `${currentYear}-${currentYear + 1}`,
-    `${currentYear + 1}-${currentYear + 2}`
+    `${startYear - 1}-${startYear}`,
+    `${startYear}-${startYear + 1}`,
+    `${startYear + 1}-${startYear + 2}`
   ];
 
+  var defaultModalFy = incomeFyFilter && options.indexOf(incomeFyFilter) !== -1 ? incomeFyFilter : currentFy;
   fySelect.innerHTML = options.map(function (fy) { return '<option value="' + fy + '">' + fy + '</option>'; }).join('');
-  fySelect.value = window.getCurrentAcademicYear();
+  fySelect.value = defaultModalFy;
 }
 
 /**
- * 💡 Save / Submit Income Entry with Double Submit Lock
- */
-/**
- * 💡 Save / Submit Income Entry with Offline Interceptor Support
+ * 💡 Save / Submit Income Entry with Double Submit Lock & Offline Interceptor Support
  */
 async function saveIncomeForm(e) {
   if (e && e.preventDefault) e.preventDefault();
@@ -624,8 +708,14 @@ async function saveIncomeForm(e) {
 
   var isSplit = document.getElementById('inc-is-split')?.checked;
   var fyidShowVal = document.getElementById('inc-fyid-show')?.value;
+  var fyidNameVal = document.getElementById('inc-fyidname-show')?.value || "";
 
-  if (fyidShowVal === "Not Found" || !fyidShowVal || fyidShowVal.includes("ကျောင်းသား ရှာမတွေ့ပါ")) {
+  if (
+    fyidShowVal === "Not Found" ||
+    !fyidShowVal ||
+    fyidShowVal.includes("ကျောင်းသား ရှာမတွေ့ပါ") ||
+    fyidNameVal.includes("ကျောင်းသား စာရင်း ရှာမတွေ့ပါ")
+  ) {
     isIncomeSubmitting = false;
     if (typeof showToast === 'function') showToast("ERROR", "ကျောင်းသား စာရင်း ရှာမတွေ့သဖြင့် သွင်းယူ၍ မရပါ။");
     return;
@@ -643,7 +733,7 @@ async function saveIncomeForm(e) {
     effDate: document.getElementById('inc-effdate')?.value || "",
     fy: document.getElementById('inc-fy')?.value || window.getCurrentAcademicYear(),
     fyid: fyidShowVal,
-    fyidName: document.getElementById('inc-fyidname-show')?.value || "",
+    fyidName: fyidNameVal,
     class: document.getElementById('inc-class')?.value || "",
     category: document.getElementById('inc-category')?.value || "Boarder",
     promo: document.getElementById('inc-promo')?.value || "Original price",
@@ -669,6 +759,11 @@ async function saveIncomeForm(e) {
 
     if (res && res.success) {
       if (typeof showToast === 'function') showToast("SUCCESS", "ဝင်ငွေစာရင်း သိမ်းဆည်းမှု အောင်မြင်ပါသည်။");
+      // 🎯 သွင်းလိုက်သော FY (ဥပမာ 2027-2028) သို့ Table FY Filter ကို အလိုအလျောက် ပြောင်း၍ ချက်ချင်းပြသပေးမည်
+      if (payload.fy) {
+        incomeFyFilter = String(payload.fy).replace(/^FY\s*/i, '').trim();
+        incomePage = 1;
+      }
       await loadIncomeData(true, true);
     } else {
       throw new Error(res?.message || "သိမ်းဆည်းမှု မအောင်မြင်ပါ။");
@@ -684,16 +779,16 @@ async function saveIncomeForm(e) {
 }
 
 /**
- * 💡 Edit Entry
+ * 💡 Edit Entry (Preserves Clean FY Dropdown Selection & Original Amounts)
  */
-function editIncomeEntry(uniqueId) {
+async function editIncomeEntry(uniqueId) {
   var row = incomeActiveData.find(function (item) { return item.uniqueId === uniqueId; });
   if (!row) {
     if (typeof showToast === 'function') showToast("ERROR", "မူရင်း အချက်အလက် ရှာမတွေ့ပါ။");
     return;
   }
 
-  openAddModalIncome();
+  await openAddModalIncome();
 
   var uidEl = document.getElementById('inc-uniqueId');
   if (uidEl) uidEl.value = row.uniqueId || "";
@@ -705,15 +800,30 @@ function editIncomeEntry(uniqueId) {
   if (effDateEl) effDateEl.value = row.effDate || "";
 
   var fyEl = document.getElementById('inc-fy');
-  if (fyEl) fyEl.value = row.fy || "";
+  if (fyEl && row.fy) {
+    var cleanRowFy = String(row.fy).replace(/^FY\s*/i, '').trim();
+    if (!Array.from(fyEl.options).some(function (opt) { return opt.value === cleanRowFy; })) {
+      var opt = document.createElement('option');
+      opt.value = cleanRowFy;
+      opt.textContent = cleanRowFy;
+      fyEl.appendChild(opt);
+    }
+    fyEl.value = cleanRowFy;
+  }
 
   var idSearchEl = document.getElementById('inc-id-search');
   if (idSearchEl) idSearchEl.value = row.id || "";
 
-  onStudentIdOrFYChangeIncome();
+  await onStudentIdOrFYChangeIncome();
+
+  var classEl = document.getElementById('inc-class');
+  if (classEl && row.class) classEl.value = row.class;
 
   var catEl = document.getElementById('inc-category');
   if (catEl) catEl.value = row.category || "Boarder";
+
+  var promoEl = document.getElementById('inc-promo');
+  if (promoEl && row.promo) promoEl.value = row.promo;
 
   var accEl = document.getElementById('inc-account-name') || document.getElementById('inc-account');
   if (accEl) accEl.value = row.accountName || "Registration";
@@ -832,7 +942,6 @@ function exportToCSVIncome() {
 function printInvoice(uniqueId) {
   var row = incomeActiveData.find(function (item) { return (item.uniqueId === uniqueId || item.uniqueid === uniqueId); });
 
-  // အော့ဖ်လိုင်း Pending စာရင်းဖြစ်နေပါက Offline Queue ထဲမှ ရှာဖွေပေးသည်
   if (!row && window.OfflineSync) {
     const queue = window.OfflineSync.getQueue();
     const qItem = queue.find(item => item.id === uniqueId || item.payload?.uniqueId === uniqueId);
@@ -850,7 +959,6 @@ function printInvoice(uniqueId) {
     return;
   }
 
-  // ကျောင်းသားအမည်ရှေ့ရှိ [2627-STU-0001] အား ဖယ်ရှား၍ အမည်သန့်သန့် ရယူခြင်း
   var rawFullName = String(row.fyidName || row.name || '').trim();
   var studentName = rawFullName.replace(/^\[.*?\]\s*/, '').trim() || rawFullName || '-';
 
@@ -863,7 +971,6 @@ function printInvoice(uniqueId) {
     displayDesc = (row.accountName || row.category || 'Fee') + " (Refund)";
   }
 
-  // Month (e.g. Nov-26 -> Nov-2026 သို့မဟုတ် မူလအတိုင်း)
   var displayMonth = String(row.my || '-').trim();
   if (/^[A-Za-z]{3}-\d{2}$/.test(displayMonth)) {
     var mParts = displayMonth.split('-');
@@ -918,7 +1025,6 @@ function printInvoice(uniqueId) {
     if (totEl) totEl.textContent = formattedAmount;
   });
 
-  // 🎯 A4 Landscape Page Size အား Print ထုတ်ချိန်တွင် သီးသန့် သတ်မှတ်ပေးခြင်း (Payslip နှင့် မရောထွေးစေရန်)
   var pageStyle = document.getElementById('dynamic-invoice-landscape-style');
   if (!pageStyle) {
     pageStyle = document.createElement('style');
@@ -937,6 +1043,129 @@ function printInvoice(uniqueId) {
       if (pageStyle) pageStyle.innerHTML = '';
     }, 500);
   }, 100);
+}
+
+/**
+ * 💡 Ensure & Populate Income FY Filter Dropdown (Auto-injects into DOM if missing in income.html)
+ */
+function ensureIncomeFyFilterDropdown() {
+  var currentFy = (typeof window.getCurrentAcademicYear === 'function')
+    ? window.getCurrentAcademicYear()
+    : '2026-2027';
+  var cleanCur = String(currentFy).replace(/^FY\s*/i, '').trim();
+  var startYear = parseInt(cleanCur.split('-')[0], 10) || 2026;
+
+  var options = [
+    (startYear - 1) + '-' + startYear,
+    startYear + '-' + (startYear + 1),
+    (startYear + 1) + '-' + (startYear + 2)
+  ];
+
+  // Ensure Scoped Styles exist even if income.html was cached
+  if (!document.getElementById('g-toolbar-shared-style')) {
+    var st = document.createElement('style');
+    st.id = 'g-toolbar-shared-style';
+    st.textContent =
+      '.g-toolbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;width:100%;box-sizing:border-box;background:#0c1322;border:1px solid #1e293b;border-radius:12px;padding:8px 12px;}' +
+      '.g-toolbar-left{display:flex;flex-wrap:wrap;align-items:center;gap:8px;flex:1 1 auto;min-width:0;}' +
+      '.g-search-wrap{position:relative;flex:1 1 200px;max-width:265px;min-width:165px;}' +
+      '.g-search-icon{position:absolute;left:11px;top:50%;transform:translateY(-50%);color:#64748b;font-size:11px;pointer-events:none;}' +
+      '.g-search-input{width:100%;height:34px;box-sizing:border-box;padding:0 10px 0 32px;font-size:12px;color:#f8fafc;background:#0f172a;border:1px solid #1e293b;border-radius:8px;outline:none;}' +
+      '.g-search-input:focus{border-color:#6366f1;}' +
+      '.g-fy-pill{position:relative;display:inline-flex;align-items:center;gap:6px;height:34px;padding:0 10px;background:#0f172a;border:1px solid #1e293b;border-radius:8px;flex-shrink:0;box-sizing:border-box;}' +
+      '.g-fy-select{background:transparent;color:#f1f5f9;font-size:12px;font-weight:700;border:none;outline:none;cursor:pointer;appearance:none;-webkit-appearance:none;padding-right:14px;}' +
+      '.g-fy-select option{background:#0f172a;color:#f1f5f9;}' +
+      '.g-fy-caret{position:absolute;right:9px;top:50%;transform:translateY(-50%);color:#94a3b8;font-size:9px;pointer-events:none;}' +
+      '.g-qdate-group{position:relative;display:inline-flex;align-items:center;gap:2px;height:34px;padding:2px;background:#0f172a;border:1px solid #1e293b;border-radius:8px;flex-shrink:0;box-sizing:border-box;}' +
+      '.g-qdate-btn{height:28px;padding:0 10px;border-radius:6px;border:1px solid transparent;background:transparent;color:#94a3b8;font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap;outline:none;display:inline-flex;align-items:center;justify-content:center;}' +
+      '.g-qdate-btn:hover{color:#f8fafc;background:rgba(30,41,59,0.5);}' +
+      '.g-qdate-btn.is-active{background:rgba(79,70,229,0.25);color:#a5b4fc;border:1px solid rgba(99,102,241,0.45);}' +
+      '.g-date-popover{display:none;position:absolute;left:0;top:calc(100% + 8px);z-index:60;background:#0e172a;border:1px solid #334155;border-radius:12px;padding:10px 12px;box-shadow:0 20px 40px rgba(0,0,0,0.65);align-items:center;gap:8px;flex-wrap:wrap;width:max-content;max-width:92vw;}' +
+      '.g-date-field{display:inline-flex;align-items:center;gap:6px;background:#090d16;border:1px solid #1e293b;border-radius:8px;padding:4px 8px;}' +
+      '.g-date-field span{font-size:10px;font-weight:700;color:#94a3b8;text-transform:uppercase;}' +
+      '.g-date-field input{background:transparent;border:none;color:#f8fafc;font-size:11px;outline:none;cursor:pointer;}' +
+      '.g-popover-reset{background:transparent;border:none;color:#fb7185;font-size:11px;font-weight:700;padding:4px 8px;cursor:pointer;outline:none;}' +
+      '.g-toolbar-right{display:flex;align-items:center;gap:6px;flex-shrink:0;margin-left:auto;}' +
+      '.g-act-btn{height:34px;padding:0 10px;border-radius:8px;border:none;background:transparent;color:#cbd5e1;font-size:12px;font-weight:700;cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center;gap:6px;outline:none;}' +
+      '.g-act-btn:hover{color:#ffffff;background:rgba(30,41,59,0.65);}' +
+      '.g-add-btn{height:34px;padding:0 14px;border-radius:8px;border:none;background:#4f46e5;color:#ffffff;font-size:12px;font-weight:800;cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center;gap:6px;outline:none;box-shadow:0 4px 12px rgba(79,70,229,0.3);}' +
+      '@media(max-width:640px){.g-search-wrap{flex:1 1 100%;max-width:100%;}.g-toolbar-right{width:100%;justify-content:flex-end;}}';
+    document.head.appendChild(st);
+  }
+
+  var searchEl = document.getElementById('income-search');
+  if (searchEl && !document.getElementById('inc-qdate-all')) {
+    var searchWrap = searchEl.parentElement;
+    var leftGroup = searchWrap ? searchWrap.parentElement : null;
+    var outerBar = leftGroup ? leftGroup.parentElement : null;
+
+    if (outerBar) outerBar.className = 'g-toolbar';
+    if (leftGroup) leftGroup.className = 'g-toolbar-left';
+    if (searchWrap) {
+      searchWrap.className = 'g-search-wrap';
+      searchWrap.innerHTML =
+        '<i class="fa-solid fa-magnifying-glass g-search-icon"></i>' +
+        '<input type="text" id="income-search" oninput="onSearchInputIncome()" placeholder="Search student name, FYID, ID..." class="g-search-input">';
+      searchWrap.querySelector('#income-search').value = searchEl.value || '';
+    }
+
+    var oldFrom = document.getElementById('income-date-from');
+    var oldDateBox = oldFrom ? oldFrom.parentElement : null;
+    var oldFySelect = document.getElementById('income-filter-fy');
+    var oldFyBox = oldFySelect ? oldFySelect.parentElement : null;
+    if (oldFyBox && oldFyBox !== leftGroup) oldFyBox.remove();
+    if (oldDateBox && oldDateBox !== leftGroup) oldDateBox.remove();
+
+    if (searchWrap) {
+      searchWrap.insertAdjacentHTML('afterend',
+        '<div class="g-fy-pill">' +
+          '<i class="fa-regular fa-calendar-days" style="color:#818cf8;font-size:12px;"></i>' +
+          '<select id="income-filter-fy" onchange="onFyFilterChangeIncome()" class="g-fy-select"></select>' +
+          '<i class="fa-solid fa-chevron-down g-fy-caret"></i>' +
+        '</div>' +
+        '<div class="g-qdate-group">' +
+          '<button type="button" id="inc-qdate-all" onclick="setQuickDateIncome(\'all\')" class="g-qdate-btn is-active">All</button>' +
+          '<button type="button" id="inc-qdate-today" onclick="setQuickDateIncome(\'today\')" class="g-qdate-btn">Today</button>' +
+          '<button type="button" id="inc-qdate-month" onclick="setQuickDateIncome(\'month\')" class="g-qdate-btn">This Month</button>' +
+          '<button type="button" id="inc-qdate-custom-btn" onclick="toggleCustomDatePopoverIncome(event)" class="g-qdate-btn" style="padding:0 8px;" title="Custom Date Range"><i class="fa-regular fa-calendar"></i></button>' +
+          '<div id="inc-custom-date-popover" class="g-date-popover" onclick="event.stopPropagation()">' +
+            '<div class="g-date-field"><span>From:</span><input type="date" id="income-date-from" onchange="onCustomDateChangeIncome()"></div>' +
+            '<div class="g-date-field"><span>To:</span><input type="date" id="income-date-to" onchange="onCustomDateChangeIncome()"></div>' +
+            '<button type="button" onclick="clearDateFilterIncome()" class="g-popover-reset">Reset</button>' +
+          '</div>' +
+        '</div>'
+      );
+    }
+
+    if (outerBar && outerBar.children[1]) {
+      outerBar.children[1].className = 'g-toolbar-right';
+      Array.from(outerBar.children[1].querySelectorAll('button')).forEach(function (btn, idx, arr) {
+        btn.className = (idx === arr.length - 1) ? 'g-add-btn' : 'g-act-btn';
+      });
+    }
+  }
+
+  var select = document.getElementById('income-filter-fy');
+  var activeFy = incomeFyFilter || (select && select.value) || cleanCur;
+  if (options.indexOf(activeFy) === -1) activeFy = cleanCur;
+  incomeFyFilter = activeFy;
+
+  if (select) {
+    select.innerHTML = options.map(function (fy) {
+      return '<option value="' + fy + '"' + (fy === activeFy ? ' selected' : '') + '>' + fy + '</option>';
+    }).join('');
+    select.value = activeFy;
+  }
+  return activeFy;
+}
+
+function onFyFilterChangeIncome() {
+  var select = document.getElementById('income-filter-fy');
+  if (select && select.value) {
+    incomeFyFilter = select.value;
+    incomePage = 1;
+    loadIncomeData(false, false);
+  }
 }
 
 // 💡 EXPOSE GLOBALLY
@@ -959,3 +1188,7 @@ window.printInvoice = printInvoice;
 window.updateIncKpiLabels = updateIncKpiLabels;
 window.adjustIncKpiFontSizes = adjustIncKpiFontSizes;
 window.preloadPromotionMatrix = preloadPromotionMatrix;
+window.onFyFilterChangeIncome = onFyFilterChangeIncome;
+window.setQuickDateIncome = setQuickDateIncome;
+window.toggleCustomDatePopoverIncome = toggleCustomDatePopoverIncome;
+window.onCustomDateChangeIncome = onCustomDateChangeIncome;

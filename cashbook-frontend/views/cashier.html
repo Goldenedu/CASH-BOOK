@@ -48,54 +48,148 @@
     </div>
   </div>
 
-  <!-- 💡 ၂။ Control Search & Action Bar (Main Bank Book စတိုင်အတိုင်း Border Slate-800 ဖြင့် ၁ တန်းတည်း ထားရှိသည်) -->
-  <div
-    class="flex items-center justify-between bg-[#0c1322] border border-slate-800 p-2.5 sm:p-3 rounded-xl gap-2.5 overflow-x-auto">
-    <div class="flex items-center gap-2.5 shrink-0">
+  <!-- 💡 ၂။ Control Search & Action Bar (International SaaS Standard — Zero White Borders) -->
+  <style>
+    .g-toolbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 8px; width: 100%; box-sizing: border-box;
+      background: #0c1322; border: 1px solid #1e293b; border-radius: 12px; padding: 8px 12px;
+    }
+    .g-toolbar-left {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0;
+    }
+    .g-search-wrap {
+      position: relative; flex: 1 1 200px; max-width: 265px; min-width: 165px;
+    }
+    .g-search-icon {
+      position: absolute; left: 11px; top: 50%; transform: translateY(-50%);
+      color: #64748b; font-size: 11px; pointer-events: none;
+    }
+    .g-search-input {
+      width: 100%; height: 34px; box-sizing: border-box;
+      padding: 0 10px 0 32px; font-size: 12px; color: #f8fafc;
+      background: #0f172a; border: 1px solid #1e293b; border-radius: 8px; outline: none;
+      transition: border-color 0.15s ease;
+    }
+    .g-search-input:focus { border-color: #6366f1; }
+    .g-search-input::placeholder { color: #64748b; }
+    .g-fy-pill {
+      position: relative; display: inline-flex; align-items: center; gap: 6px;
+      height: 34px; padding: 0 10px; background: #0f172a; border: 1px solid #1e293b;
+      border-radius: 8px; flex-shrink: 0; box-sizing: border-box;
+    }
+    .g-fy-select {
+      background: transparent; color: #f1f5f9; font-size: 12px; font-weight: 700;
+      border: none; outline: none; cursor: pointer; appearance: none; -webkit-appearance: none;
+      padding-right: 14px;
+    }
+    .g-fy-select option { background: #0f172a; color: #f1f5f9; }
+    .g-fy-caret {
+      position: absolute; right: 9px; top: 50%; transform: translateY(-50%);
+      color: #94a3b8; font-size: 9px; pointer-events: none;
+    }
+    .g-qdate-group {
+      position: relative; display: inline-flex; align-items: center; gap: 2px;
+      height: 34px; padding: 2px; background: #0f172a; border: 1px solid #1e293b;
+      border-radius: 8px; flex-shrink: 0; box-sizing: border-box;
+    }
+    .g-qdate-btn {
+      height: 28px; padding: 0 10px; border-radius: 6px; border: 1px solid transparent;
+      background: transparent; color: #94a3b8; font-size: 11px; font-weight: 700;
+      cursor: pointer; white-space: nowrap; transition: all 0.15s ease; outline: none;
+      display: inline-flex; align-items: center; justify-content: center;
+    }
+    .g-qdate-btn:hover { color: #f8fafc; background: rgba(30, 41, 59, 0.5); }
+    .g-qdate-btn.is-active {
+      background: rgba(79, 70, 229, 0.25); color: #a5b4fc;
+      border: 1px solid rgba(99, 102, 241, 0.45);
+    }
+    .g-date-popover {
+      display: none; position: absolute; left: 0; top: calc(100% + 8px); z-index: 60;
+      background: #0e172a; border: 1px solid #334155; border-radius: 12px; padding: 10px 12px;
+      box-shadow: 0 20px 40px rgba(0, 0, 0, 0.65); align-items: center; gap: 8px;
+      flex-wrap: wrap; width: max-content; max-width: 92vw;
+    }
+    .g-date-field {
+      display: inline-flex; align-items: center; gap: 6px; background: #090d16;
+      border: 1px solid #1e293b; border-radius: 8px; padding: 4px 8px;
+    }
+    .g-date-field span { font-size: 10px; font-weight: 700; color: #94a3b8; text-transform: uppercase; }
+    .g-date-field input {
+      background: transparent; border: none; color: #f8fafc; font-size: 11px; outline: none; cursor: pointer;
+    }
+    .g-popover-reset {
+      background: transparent; border: none; color: #fb7185; font-size: 11px; font-weight: 700;
+      padding: 4px 8px; cursor: pointer; outline: none;
+    }
+    .g-toolbar-right {
+      display: flex; align-items: center; gap: 6px; flex-shrink: 0; margin-left: auto;
+    }
+    .g-act-btn {
+      height: 34px; padding: 0 10px; border-radius: 8px; border: none; background: transparent;
+      color: #cbd5e1; font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap;
+      display: inline-flex; align-items: center; gap: 6px; transition: all 0.15s ease; outline: none;
+    }
+    .g-act-btn:hover { color: #ffffff; background: rgba(30, 41, 59, 0.65); }
+    .g-add-btn {
+      height: 34px; padding: 0 14px; border-radius: 8px; border: none; background: #4f46e5;
+      color: #ffffff; font-size: 12px; font-weight: 800; cursor: pointer; white-space: nowrap;
+      display: inline-flex; align-items: center; gap: 6px; transition: all 0.15s ease; outline: none;
+      box-shadow: 0 4px 12px rgba(79, 70, 229, 0.3);
+    }
+    .g-add-btn:hover { background: #6366f1; }
+    @media (max-width: 640px) {
+      .g-search-wrap { flex: 1 1 100%; max-width: 100%; }
+      .g-toolbar-right { width: 100%; justify-content: flex-end; }
+    }
+  </style>
 
-      <!-- 🎯 Search Input (Main Bank Book အတိုင်း အကျယ် min-w-[250px]) -->
-      <div class="relative w-full sm:w-64 shrink-0" style="min-width: 250px;">
-        <span class="absolute inset-y-0 left-0 flex items-center pl-3 text-slate-500 pointer-events-none">
-          <i class="fa-solid fa-magnifying-glass text-xs"></i>
-        </span>
+  <div class="g-toolbar">
+    <div class="g-toolbar-left">
+      <div class="g-search-wrap">
+        <i class="fa-solid fa-magnifying-glass g-search-icon"></i>
         <input type="text" id="cashier-search" oninput="onSearchInputCashier()"
-          placeholder="Search description, category, debit..."
-          class="w-full pl-9 pr-4 py-2 text-xs rounded-lg bg-[#0f172a] border border-slate-800 text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 transition-all">
+          placeholder="Search description, category..." class="g-search-input">
       </div>
 
-      <!-- 💡 DATE RANGE FILTER CONTROLS -->
-      <div
-        class="flex items-center gap-1.5 bg-[#0f172a] border border-slate-800 px-2 py-1.5 rounded-lg text-xs shrink-0">
-        <span class="text-[10px] text-slate-400 font-bold px-1 uppercase">From:</span>
-        <input type="date" id="ca-date-from" onchange="onSearchInputCashier()"
-          class="bg-transparent text-white text-xs outline-none cursor-pointer">
-        <span class="text-[10px] text-slate-400 font-bold px-1 uppercase">To:</span>
-        <input type="date" id="ca-date-to" onchange="onSearchInputCashier()"
-          class="bg-transparent text-white text-xs outline-none cursor-pointer">
-        <button onclick="clearDateFilterCashier()" class="p-1 text-slate-400 hover:text-rose-400 transition"
-          title="Clear Date Filter"><i class="fa-solid fa-circle-xmark text-xs"></i></button>
+      <div class="g-fy-pill">
+        <i class="fa-regular fa-calendar-days" style="color: #818cf8; font-size: 12px;"></i>
+        <select id="ca-filter-fy" onchange="onFyFilterChangeCashier()" class="g-fy-select"></select>
+        <i class="fa-solid fa-chevron-down g-fy-caret"></i>
+      </div>
+
+      <div class="g-qdate-group">
+        <button type="button" id="ca-qdate-all" onclick="setQuickDateCashier('all')" class="g-qdate-btn is-active">All</button>
+        <button type="button" id="ca-qdate-today" onclick="setQuickDateCashier('today')" class="g-qdate-btn">Today</button>
+        <button type="button" id="ca-qdate-month" onclick="setQuickDateCashier('month')" class="g-qdate-btn">This Month</button>
+        <button type="button" id="ca-qdate-custom-btn" onclick="toggleCustomDatePopoverCashier(event)"
+          class="g-qdate-btn" style="padding: 0 8px;" title="Custom Date Range">
+          <i class="fa-regular fa-calendar"></i>
+        </button>
+
+        <div id="ca-custom-date-popover" class="g-date-popover" onclick="event.stopPropagation()">
+          <div class="g-date-field">
+            <span>From:</span>
+            <input type="date" id="ca-date-from" onchange="onCustomDateChangeCashier()">
+          </div>
+          <div class="g-date-field">
+            <span>To:</span>
+            <input type="date" id="ca-date-to" onchange="onCustomDateChangeCashier()">
+          </div>
+          <button type="button" onclick="clearDateFilterCashier()" class="g-popover-reset">Reset</button>
+        </div>
       </div>
     </div>
 
-    <!-- ညာဘက်ခြမ်း Actions (ဖောင်းကြွ 3D Raised စတိုင်၊ Border မပါ၊ အရောင်မပါ) -->
-    <div class="flex items-center gap-2 shrink-0">
-      <!-- 🎯 Embossed Refresh Button -->
-      <button onclick="loadCashierData(false)"
-        class="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-bold flex items-center gap-1.5 shadow-md shadow-slate-950/60 active:translate-y-0.5 transition-all whitespace-nowrap"
-        title="Refresh Data">
-        <i class="fa-solid fa-rotate text-xs"></i> Refresh
+    <div class="g-toolbar-right">
+      <button type="button" onclick="loadCashierData(false)" class="g-act-btn" title="Refresh Data">
+        <i class="fa-solid fa-rotate" style="font-size: 11px;"></i> Refresh
       </button>
-
-      <!-- 🎯 Embossed Export CSV Button -->
-      <button onclick="exportToCSVCashier()"
-        class="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-bold flex items-center gap-1.5 shadow-md shadow-slate-950/60 active:translate-y-0.5 transition-all whitespace-nowrap">
-        <i class="fa-solid fa-file-export text-xs"></i> Export CSV
+      <button type="button" onclick="exportToCSVCashier()" class="g-act-btn">
+        <i class="fa-solid fa-file-export" style="font-size: 11px;"></i> Export CSV
       </button>
-
-      <!-- Add Cashier Entry Button -->
-      <button onclick="openAddModalCashier()" id="ca-btn-add"
-        class="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-black flex items-center gap-1.5 shadow-lg shadow-indigo-600/20 active:translate-y-0.5 transition-all whitespace-nowrap">
-        <i class="fa-solid fa-plus text-xs"></i> Add New Entry
+      <button type="button" onclick="openAddModalCashier()" id="ca-btn-add" class="g-add-btn">
+        <i class="fa-solid fa-plus" style="font-size: 11px;"></i> Add New Entry
       </button>
     </div>
   </div>

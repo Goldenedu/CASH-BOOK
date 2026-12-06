@@ -75,6 +75,7 @@ var CASHIER_PAGE_SIZE = 20;
 var searchTimeoutCashier = null;
 var isCashierSubmitting = false;
 var currentCashierTotalRows = 0;
+var currentCashierFyFilter = ''; // 💡 Active FY Filter
 
 /**
  * 💡 Update Labels to include (MMK) automatically
@@ -161,17 +162,19 @@ function switchCashierSubTab(subTab, useCache) {
 }
 
 /**
- * 💡 Load Cashier Data (Fetches full dataset up to 2000 rows)
+ * 💡 Load Cashier Data (Scoped by Selected FY Filter + Accurate KPIs)
  */
 async function loadCashierData(useCache) {
   useCache = useCache !== undefined ? useCache : true;
   try {
+    const selectedFy = ensureCashierFyFilterDropdown();
+
     if (currentCashierSubBook === 'todayIncome') {
       await loadTodayIncomeForCashier(useCache);
       return;
     }
 
-    const cacheKey = `getCashierData_${JSON.stringify({ bookName: currentCashierSubBook })}`;
+    const cacheKey = `getCashierData_${JSON.stringify({ bookName: currentCashierSubBook, fy: selectedFy })}`;
     const hasCache = useCache && !!window.getApiCache(cacheKey);
 
     if (!hasCache && typeof toggleLoading === 'function') {
@@ -180,6 +183,7 @@ async function loadCashierData(useCache) {
 
     const response = await callApi('getCashierData', {
       bookName: currentCashierSubBook,
+      fy: selectedFy,
       page: 1,
       limit: 2000,
       forceRefresh: !useCache
@@ -202,11 +206,12 @@ async function loadCashierData(useCache) {
 }
 
 /**
- * 💡 Load Today's Student Income Entries Live Feed
+ * 💡 Load Today's Student Income Entries Live Feed (Filtered by Selected FY for KPIs & Table)
  */
 async function loadTodayIncomeForCashier(useCache) {
   useCache = useCache !== undefined ? useCache : true;
   try {
+    const selectedFy = ensureCashierFyFilterDropdown();
     if (typeof toggleLoading === 'function') toggleLoading(true);
 
     const response = await callApi('getTodayIncomeForCashier', {
@@ -216,9 +221,13 @@ async function loadTodayIncomeForCashier(useCache) {
     });
 
     if (response && response.success) {
-      allCashierData = response.data || [];
+      const rawTodayRows = response.data || [];
+      allCashierData = rawTodayRows.filter(r => {
+        const rowCleanFy = String(r.fy || '').replace(/^FY\s*/i, '').trim();
+        return !selectedFy || rowCleanFy === selectedFy;
+      });
       window.allCashierData = allCashierData;
-      currentCashierTotalRows = response.totalRows || allCashierData.length || 0;
+      currentCashierTotalRows = allCashierData.length;
 
       let totalInc = 0, totalExp = 0;
       allCashierData.forEach(r => {
@@ -289,12 +298,60 @@ function filterCashierData(list, searchVal, fromDate, toDate) {
   });
 }
 
-function clearDateFilterCashier() {
+function updateQuickDateButtonsCashier(activeMode) {
+  ['all', 'today', 'month'].forEach(m => {
+    const btn = document.getElementById(`ca-qdate-${m}`);
+    if (btn) btn.className = (m === activeMode) ? 'g-qdate-btn is-active' : 'g-qdate-btn';
+  });
+  const calBtn = document.getElementById('ca-qdate-custom-btn');
+  if (calBtn) calBtn.className = (activeMode === 'custom') ? 'g-qdate-btn is-active' : 'g-qdate-btn';
+}
+
+function setQuickDateCashier(mode) {
   const fromEl = document.getElementById('ca-date-from');
   const toEl = document.getElementById('ca-date-to');
-  if (fromEl) fromEl.value = '';
-  if (toEl) toEl.value = '';
+  const pop = document.getElementById('ca-custom-date-popover');
+  if (pop) pop.style.display = 'none';
+
+  const now = new Date(Date.now() + (6.5 * 3600 * 1000));
+  const todayStr = now.toISOString().slice(0, 10);
+
+  if (mode === 'today') {
+    if (fromEl) fromEl.value = todayStr;
+    if (toEl) toEl.value = todayStr;
+  } else if (mode === 'month') {
+    const y = now.getUTCFullYear();
+    const m = String(now.getUTCMonth() + 1).padStart(2, '0');
+    const lastDay = new Date(Date.UTC(y, now.getUTCMonth() + 1, 0)).getUTCDate();
+    if (fromEl) fromEl.value = `${y}-${m}-01`;
+    if (toEl) toEl.value = `${y}-${m}-${String(lastDay).padStart(2, '0')}`;
+  } else {
+    if (fromEl) fromEl.value = '';
+    if (toEl) toEl.value = '';
+    mode = 'all';
+  }
+
+  updateQuickDateButtonsCashier(mode);
   applyCashierSearchAndRender();
+}
+
+function toggleCustomDatePopoverCashier(e) {
+  if (e && e.stopPropagation) e.stopPropagation();
+  const pop = document.getElementById('ca-custom-date-popover');
+  if (!pop) return;
+  pop.style.display = (pop.style.display === 'flex') ? 'none' : 'flex';
+}
+
+function onCustomDateChangeCashier() {
+  const fromEl = document.getElementById('ca-date-from');
+  const toEl = document.getElementById('ca-date-to');
+  const hasCustom = Boolean((fromEl && fromEl.value) || (toEl && toEl.value));
+  updateQuickDateButtonsCashier(hasCustom ? 'custom' : 'all');
+  applyCashierSearchAndRender();
+}
+
+function clearDateFilterCashier() {
+  setQuickDateCashier('all');
 }
 
 function applyCashierSearchAndRender() {
@@ -695,6 +752,43 @@ async function deleteCashierEntry(uniqueId) {
 }
 
 /**
+ * 💡 Populate Cashier FY Filter Dropdown (Previous, Current, Next Year)
+ */
+function ensureCashierFyFilterDropdown() {
+  const currentFy = (typeof window.getCurrentAcademicYear === 'function')
+    ? window.getCurrentAcademicYear()
+    : '2026-2027';
+  const cleanCur = String(currentFy).replace(/^FY\s*/i, '').trim();
+  const startYear = parseInt(cleanCur.split('-')[0], 10) || 2026;
+
+  const options = [
+    `${startYear - 1}-${startYear}`,
+    `${startYear}-${startYear + 1}`,
+    `${startYear + 1}-${startYear + 2}`
+  ];
+
+  const select = document.getElementById('ca-filter-fy');
+  let activeFy = currentCashierFyFilter || (select && select.value) || cleanCur;
+  if (!options.includes(activeFy)) activeFy = cleanCur;
+  currentCashierFyFilter = activeFy;
+
+  if (select) {
+    select.innerHTML = options.map(fy => `<option value="${fy}" ${fy === activeFy ? 'selected' : ''}>${fy}</option>`).join('');
+    select.value = activeFy;
+  }
+  return activeFy;
+}
+
+function onFyFilterChangeCashier() {
+  const select = document.getElementById('ca-filter-fy');
+  if (select && select.value) {
+    currentCashierFyFilter = select.value;
+    currentCashierPage = 1;
+    loadCashierData(true);
+  }
+}
+
+/**
  * 💡 CONTEXT-AWARE CSV EXPORTER
  */
 function exportToCSVCashier() {
@@ -778,3 +872,7 @@ window.clearDateFilterCashier = clearDateFilterCashier;
 window.changePageCashier = changePageCashier;
 window.onCategoryChangeCashier = onCategoryChangeCashier;
 window.onTransferTargetChangeCashier = onTransferTargetChangeCashier;
+window.onFyFilterChangeCashier = onFyFilterChangeCashier;
+window.setQuickDateCashier = setQuickDateCashier;
+window.toggleCustomDatePopoverCashier = toggleCustomDatePopoverCashier;
+window.onCustomDateChangeCashier = onCustomDateChangeCashier;

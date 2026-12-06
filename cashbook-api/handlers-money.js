@@ -1,6 +1,6 @@
 /**
  * ==============================================================================
- * GOLDEN ERP SYSTEM - SPMMS HANDLERS (CLOUDFLARE D1 QUOTA-SHIELD V10.2 FULL)
+ * GOLDEN ERP SYSTEM - SPMMS HANDLERS (CLOUDFLARE D1 QUOTA-SHIELD V10.3 FULL)
  * File: handlers-money.js (Location: cashbook-api/handlers-money.js)
  *
  * 💡 Features:
@@ -9,13 +9,18 @@
  *   3. 👥 INDEXED ACTIVE DEPOSITORS: Instant FY, ID, Name, Grade, Debit, Credit, Balance view
  *   4. 📄 TRUE SERVER-SIDE PAGINATION: Both Student Money & PM Cashier Books (with CSV Export)
  *   5. 🛡️ ATOMIC EDIT & DELETE: Validates overdraft BEFORE mutation; recalculates `no` & `balances`
+ *   6. 🔄 AUTO YEAR-END OPENING BALANCE CARRY-FORWARD: Automatically carries remaining Student
+ *      Wallet Balances & PM Cashier Float Cash into the new Academic FY (`[Opening Balance]`)!
  * ==============================================================================
  */
 
 import {
-  getMyanmarDateString, normalizeFyStr, sanitizeFyidStr, generateUniqueId,
+  getMyanmarDateString, normalizeFyStr, getFyShortCode, sanitizeFyidStr, generateUniqueId,
   generateVoucherNo, generateFyNo, recalculateLedgerBalances, getCurrentAcademicYear, verifyRecordMutationPolicy
 } from './utils.js';
+
+// In-Memory Isolate Cache for Year-End Carry-Forward Verification (0 D1 reads after initial check)
+const gCarriedForwardVerifiedFys = new Set();
 
 function computeAcademicFy(dateStr) {
   const cleanDate = dateStr || getMyanmarDateString();
@@ -48,7 +53,6 @@ async function readLedgerMetaRow(db, tableName, fy) {
         totalCredit: parseFloat(row.total_credit || 0)
       };
     }
-    // 🛡️ FIX Bug #2: သက်ဆိုင်ရာ baseTable အတွက် Backfill ရှိမှသာ 0 ဟု အတည်ယူမည် (အခြား table ရှိရုံဖြင့် False-Zero မပြန်စေရန်)
     const baseTable = String(tableName || '').split(':')[0];
     if (baseTable) {
       const existsCheck = await db.prepare(
@@ -122,7 +126,9 @@ async function readPmCashierMetaBundle(db, pmFy) {
         cashier2: pick('pm_cashier_book:Cashier 2')
       };
     }
-    const tableExists = await db.prepare(`SELECT 1 as ok FROM ledger_meta_stats WHERE table_name LIKE 'pm_cashier_book%' LIMIT 1`).first();
+    const tableExists = await db.prepare(
+      `SELECT 1 as ok FROM ledger_meta_stats WHERE table_name = 'pm_cashier_book' OR table_name LIKE 'pm_cashier_book:%' LIMIT 1`
+    ).first();
     if (tableExists) {
       const zero = { totalRows: 0, totalIn: 0, totalOut: 0, balance: 0 };
       return { found: true, all: { ...zero }, cashier1: { ...zero }, cashier2: { ...zero } };
@@ -160,7 +166,6 @@ async function getSchoolAndPmBalancesFast(db, cleanFy) {
     }
   } catch (e) { }
 
-  // Fail-Safe Fallback
   const [stuRes, pmRes] = await db.batch([
     db.prepare(`
       SELECT COUNT(id) as cnt,
@@ -187,7 +192,193 @@ async function getSchoolAndPmBalancesFast(db, cleanFy) {
 }
 
 // ==============================================================================
-// 💡 0. NEW LIGHTWEIGHT ENDPOINT: 1-ROW STUDENT WALLET BALANCE LOOKUP
+// 🔄 AUTO YEAR-END OPENING BALANCE CARRY-FORWARD ENGINE
+// ==============================================================================
+/**
+ * 💡 နှစ်ကုန်၍ ပညာသင်နှစ်သစ် (e.g. 2027-2028) သို့ ကူးပြောင်းသွားသည့်အခါ ယခင်နှစ် (2026-2027) ရှိ
+ *    လက်ကျန်ငွေ (> 0) ရှိသော ကျောင်းသားများနှင့် PM Cashier 1/2 လက်ကျန်ငွေများကို
+ *    နှစ်သစ်သို့ `[Opening Balance]` အဖြစ် အလိုအလျောက် ၁ ကြိမ်တည်း သယ်ယူဖွင့်လှစ်ပေးသည့် Function
+ */
+async function ensureStudentMoneyOpeningCarriedForward(db, targetCleanFy) {
+  try {
+    if (!targetCleanFy || gCarriedForwardVerifiedFys.has(targetCleanFy)) return;
+
+    const currentAcademicFy = getCurrentAcademicYear();
+    const targetStartYear = parseInt(String(targetCleanFy).split('-')[0], 10);
+    const currentStartYear = parseInt(String(currentAcademicFy).split('-')[0], 10);
+
+    // လက်ရှိ ပညာသင်နှစ် မစတင်သေးသော အနာဂတ်နှစ် (e.g. Dec 2026 တွင် 2027-2028 ကြိုကြည့်ခြင်း) အတွက်
+    // ယခုနှစ် မုန့်ဖိုးလက်ကျန်ကို ကြိုတင်မသယ်ယူသေးပါ (နှစ်သစ် March 1 ရောက်မှသာ အော်တိုသယ်ယူမည်)
+    if (isNaN(targetStartYear) || isNaN(currentStartYear) || targetStartYear > currentStartYear) {
+      return;
+    }
+
+    const prevCleanFy = `${targetStartYear - 1}-${targetStartYear}`;
+    const prevPmFy = `FY ${prevCleanFy}`;
+    const targetPmFy = `FY ${targetCleanFy}`;
+    const targetFyShort = getFyShortCode(targetCleanFy);
+    const openingDate = `${targetStartYear}-03-01`;
+    const openingMy = `Mar-${targetStartYear}`;
+
+    // 1. ယခင်နှစ်တွင် လက်ကျန် > 0 ရှိပြီး နှစ်သစ်တွင် Opening Balance မဖွင့်ရသေးသော ကျောင်းသားများ ရှာဖွေခြင်း
+    let unrolledStudents = [];
+    try {
+      const res = await db.prepare(`
+        SELECT swb.student_id, swb.fyid, swb.fyid_name, swb.class, swb.net_balance,
+               s_new.fyid as new_fyid, s_new.name as new_name, s_new.class as new_class
+        FROM student_wallet_balances swb
+        LEFT JOIN student s_new ON s_new.student_id = swb.student_id AND s_new.fy IN (?, ?)
+        WHERE swb.fy = ? AND ROUND(swb.net_balance, 2) > 0
+          AND NOT EXISTS (
+            SELECT 1 FROM student_money sm
+            WHERE sm.fy = ? AND sm.uniqueid = ('STM_OPEN_' || ? || '_STU_' || swb.student_id)
+          )
+        ORDER BY swb.student_id ASC
+      `).bind(targetCleanFy, targetPmFy, prevCleanFy, targetCleanFy, targetFyShort).all();
+      unrolledStudents = res?.results || [];
+    } catch (e) {
+      const fbRes = await db.prepare(`
+        SELECT sm.student_id, MAX(sm.fyid) as fyid, MAX(sm.fyid_name) as fyid_name, MAX(sm.class) as class,
+               ROUND(SUM(sm.debit - sm.credit), 2) as net_balance
+        FROM student_money sm
+        WHERE sm.fy = ? AND sm.student_id > 0
+        GROUP BY sm.student_id
+        HAVING ROUND(SUM(sm.debit - sm.credit), 2) > 0
+      `).bind(prevCleanFy).all();
+      const candidates = fbRes?.results || [];
+      if (candidates.length > 0) {
+        const existingOpenRes = await db.prepare(
+          `SELECT uniqueid FROM student_money WHERE fy = ? AND uniqueid LIKE ?`
+        ).bind(targetCleanFy, `STM_OPEN_${targetFyShort}_STU_%`).all();
+        const existingSet = new Set((existingOpenRes?.results || []).map(r => r.uniqueid));
+        unrolledStudents = candidates.filter(c => !existingSet.has(`STM_OPEN_${targetFyShort}_STU_${c.student_id}`));
+      }
+    }
+
+    // 2. PM Cashier 1 & Cashier 2 တို့၏ ယခင်နှစ် လက်ကျန်အရင်းငွေ (Float) စစ်ဆေးခြင်း
+    const prevPmMeta = await readPmCashierMetaBundle(db, prevPmFy);
+    const cashierCandidates = [];
+    if (prevPmMeta.found) {
+      const c1Bal = Math.round((prevPmMeta.cashier1?.balance || 0) * 100) / 100;
+      const c2Bal = Math.round((prevPmMeta.cashier2?.balance || 0) * 100) / 100;
+      if (c1Bal > 0) cashierCandidates.push({ person: 'Cashier 1', code: 'C1', balance: c1Bal });
+      if (c2Bal > 0) cashierCandidates.push({ person: 'Cashier 2', code: 'C2', balance: c2Bal });
+    } else {
+      const pmFb = await db.prepare(`
+        SELECT responsibility_person, ROUND(COALESCE(SUM(debit - credit), 0), 2) as bal
+        FROM pm_cashier_book
+        WHERE fy = ? AND responsibility_person IN ('Cashier 1', 'Cashier 2')
+        GROUP BY responsibility_person
+        HAVING ROUND(COALESCE(SUM(debit - credit), 0), 2) > 0
+      `).bind(prevPmFy).all();
+      (pmFb?.results || []).forEach(r => {
+        const code = r.responsibility_person === 'Cashier 2' ? 'C2' : 'C1';
+        cashierCandidates.push({ person: r.responsibility_person, code, balance: parseFloat(r.bal || 0) });
+      });
+    }
+
+    const unrolledCashiers = [];
+    for (const c of cashierCandidates) {
+      const pmOpenUid = `PMC_OPEN_${targetFyShort}_${c.code}`;
+      const existsPm = await db.prepare(
+        `SELECT 1 as ok FROM pm_cashier_book WHERE fy = ? AND uniqueid = ? LIMIT 1`
+      ).bind(targetPmFy, pmOpenUid).first();
+      if (!existsPm) {
+        unrolledCashiers.push({
+          ...c,
+          pmOpenUid,
+          stmOpenUid: `STM_OPEN_${targetFyShort}_PMC_${c.code}`
+        });
+      }
+    }
+
+    if (unrolledStudents.length === 0 && unrolledCashiers.length === 0) {
+      gCarriedForwardVerifiedFys.add(targetCleanFy);
+      return;
+    }
+
+    // 3. Generate sequential `no` & Prepare Opening Balance INSERT Statements
+    let nextStmNo = await generateFyNo(db, 'student_money', targetCleanFy);
+    let nextPmNo = unrolledCashiers.length > 0 ? await generateFyNo(db, 'pm_cashier_book', targetPmFy) : 1;
+    const stmStartNo = nextStmNo;
+    const pmStartNo = nextPmNo;
+
+    const allStmts = [];
+    const carriedStudentIds = [];
+
+    const seenStuIds = new Set();
+    for (const stu of unrolledStudents) {
+      const sid = parseInt(stu.student_id, 10);
+      const bal = Math.round(parseFloat(stu.net_balance || 0) * 100) / 100;
+      if (!sid || sid <= 0 || bal <= 0 || seenStuIds.has(sid)) continue;
+      seenStuIds.add(sid);
+
+      const paddedId = String(sid).padStart(4, '0');
+      const resolvedFyid = sanitizeFyidStr(stu.new_fyid || `${targetFyShort}-STU-${paddedId}`);
+      const rawName = String(stu.new_name || stu.fyid_name || '').replace(/^(\[[^\]]+\]\s*)+/, '').trim();
+      const resolvedFyidName = rawName ? `[${resolvedFyid}] ${rawName}` : `[${resolvedFyid}]`;
+      const resolvedClass = stu.new_class || stu.class || '';
+      const openUid = `STM_OPEN_${targetFyShort}_STU_${sid}`;
+      const openRemark = `[Opening Balance] FY ${prevCleanFy} မှ မုန့်ဖိုးလက်ကျန် သယ်ယူခြင်း`;
+
+      allStmts.push(
+        db.prepare(`
+          INSERT OR IGNORE INTO student_money (
+            no, date, fy, student_id, fyid, fyid_name, class, method, debit, credit, balances, remark, created_by, uniqueid
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'Cash', ?, 0, ?, ?, 'System Auto-Open', ?)
+        `).bind(
+          nextStmNo++, openingDate, targetCleanFy, sid, resolvedFyid, resolvedFyidName,
+          resolvedClass, bal, bal, openRemark, openUid
+        )
+      );
+      carriedStudentIds.push(sid);
+    }
+
+    for (const c of unrolledCashiers) {
+      const vrNo = `PMC-${openingDate.slice(8, 10)}${openingDate.slice(5, 7)}${openingDate.slice(2, 4)}-OPEN-${c.code}`;
+      const pmDesc = `[Opening Balance] FY ${prevCleanFy} မှ ${c.person} လက်ကျန်အရင်းငွေ သယ်ယူခြင်း`;
+      const stmDesc = `[Finance Transfer] ${c.person} သို့ နှစ်ကူးလက်ကျန် အရင်းလွှဲ: ${pmDesc}`;
+
+      allStmts.push(
+        db.prepare(`
+          INSERT OR IGNORE INTO pm_cashier_book (
+            no, date, responsibility_person, category, description, method, debit, credit, balances, vr_no, my, fy, created_by, uniqueid
+          ) VALUES (?, ?, ?, 'Float Receive', ?, 'Cash', ?, 0, ?, ?, ?, ?, 'System Auto-Open', ?)
+        `).bind(
+          nextPmNo++, openingDate, c.person, pmDesc, c.balance, c.balance, vrNo, openingMy, targetPmFy, c.pmOpenUid
+        ),
+        db.prepare(`
+          INSERT OR IGNORE INTO student_money (
+            no, date, fy, student_id, fyid, fyid_name, class, method, debit, credit, balances, remark, created_by, uniqueid
+          ) VALUES (?, ?, ?, NULL, 'TRANSFER', ?, 'Vault Transfer', 'Cash', 0, ?, 0, ?, 'System Auto-Open', ?)
+        `).bind(
+          nextStmNo++, openingDate, targetCleanFy, `[Transfer] PM Cashier (${c.person})`, c.balance, stmDesc, c.stmOpenUid
+        )
+      );
+    }
+
+    // Chunked Atomic Batches (80 statements per batch for D1 safety)
+    const BATCH_CHUNK = 80;
+    for (let i = 0; i < allStmts.length; i += BATCH_CHUNK) {
+      await db.batch(allStmts.slice(i, i + BATCH_CHUNK));
+    }
+
+    // Recalculate running balances for newly opened records
+    if (carriedStudentIds.length > 0) {
+      await recalculateLedgerBalances(db, 'student_money', targetCleanFy, openingDate, { fromNo: stmStartNo });
+    }
+    if (unrolledCashiers.length > 0) {
+      await recalculateLedgerBalances(db, 'pm_cashier_book', targetPmFy, openingDate, { fromNo: pmStartNo });
+    }
+
+    gCarriedForwardVerifiedFys.add(targetCleanFy);
+  } catch (err) {
+    console.warn("[SPMMS Auto Opening Carry-Forward Warning]:", err.message);
+  }
+}
+
+// ==============================================================================
+// 💡 0. LIGHTWEIGHT ENDPOINT: 1-ROW STUDENT WALLET BALANCE LOOKUP
 // ==============================================================================
 
 export async function getStudentWalletBalance(db, body) {
@@ -198,6 +389,8 @@ export async function getStudentWalletBalance(db, body) {
     if (studentId <= 0) {
       return { success: false, message: "ကျောင်းသား ID မမှန်ကန်ပါ။" };
     }
+
+    await ensureStudentMoneyOpeningCarriedForward(db, cleanFy);
 
     const wallet = await readStudentWalletRow(db, cleanFy, studentId);
     if (wallet.found) {
@@ -261,10 +454,13 @@ export async function getStudentMoneyData(db, body) {
   try {
     const fy = normalizeFyStr(body.fy || getCurrentAcademicYear()).replace(/^FY\s*/i, '');
     const pmFy = `FY ${fy}`;
+
+    await ensureStudentMoneyOpeningCarriedForward(db, fy);
+
     const searchVal = String(body.searchVal || "").trim();
     const studentIdFilter = parseInt(body.studentId, 10) || 0;
-    const balanceFilter = String(body.balanceFilter || "").trim(); // 'has_balance' | 'zero_balance'
-    const viewMode = String(body.viewMode || "").trim().toLowerCase(); // 'depositors' | ''
+    const balanceFilter = String(body.balanceFilter || "").trim();
+    const viewMode = String(body.viewMode || "").trim().toLowerCase();
 
     const isExport = body.isExport === true || body.isExport === 'true';
     const page = Math.max(1, parseInt(body.page || 1, 10));
@@ -364,7 +560,6 @@ export async function getStudentMoneyData(db, body) {
           }
         };
       } catch (swbErr) {
-        // Fallback to student_money GROUP BY if student_wallet_balances hasn't been created yet
         let fbWhere = [`fy = ?`, `student_id > 0`];
         let fbParams = [fy];
         if (searchVal) {
@@ -606,6 +801,24 @@ export async function getStudentMoneyData(db, body) {
     }
 
     // 🎯 FILTERED MAIN TABLE PATH (Search or Date Range active; Vault Cash still comes from 2-row Meta Stats!)
+    const activeDepPromise = hasSearchOrBalFilter
+      ? db.prepare(`
+          SELECT COUNT(*) as active_depositors FROM (
+            SELECT student_id
+            FROM student_money
+            ${baseWhereSql} AND student_id > 0
+            GROUP BY student_id
+            HAVING ROUND(SUM(debit - credit), 2) > 0
+          )
+        `).bind(...baseParams).first()
+      : db.prepare(`SELECT COUNT(*) as active_depositors FROM student_wallet_balances WHERE fy = ? AND net_balance > 0`).bind(fy).first()
+          .catch(() => db.prepare(`
+            SELECT COUNT(*) as active_depositors FROM (
+              SELECT student_id FROM student_money WHERE fy = ? AND student_id > 0
+              GROUP BY student_id HAVING ROUND(SUM(debit - credit), 2) > 0
+            )
+          `).bind(fy).first());
+
     const [statsRes, rowsRes, activeDepRes, metaBundle] = await Promise.all([
       db.prepare(`
         SELECT COUNT(id) as c,
@@ -614,15 +827,7 @@ export async function getStudentMoneyData(db, body) {
         FROM student_money ${whereSql}
       `).bind(...params).first(),
       db.prepare(dataQuery).bind(...params, limit, offset).all(),
-      db.prepare(`
-        SELECT COUNT(*) as active_depositors FROM (
-          SELECT student_id
-          FROM student_money
-          ${baseWhereSql} AND student_id > 0
-          GROUP BY student_id
-          HAVING ROUND(SUM(debit - credit), 2) > 0
-        )
-      `).bind(...baseParams).first(),
+      activeDepPromise,
       getSchoolAndPmBalancesFast(db, fy)
     ]);
 
@@ -659,6 +864,8 @@ export async function getStudentMoneyData(db, body) {
 export async function getStudentMoneySummary(db, body) {
   try {
     const fy = normalizeFyStr(body.fy || getCurrentAcademicYear()).replace(/^FY\s*/i, '');
+    await ensureStudentMoneyOpeningCarriedForward(db, fy);
+
     const targetDateStr = getMyanmarDateString(body.date);
     const searchVal = String(body.searchVal || "").trim();
     const studentIdFilter = parseInt(body.studentId, 10) || 0;
@@ -781,6 +988,8 @@ export async function saveStudentMoneyEntry(db, session, body) {
     const fy = normalizeFyStr(body.fy || computeAcademicFy(entryDate));
     const cleanFy = fy.replace(/^FY\s*/i, '');
 
+    await ensureStudentMoneyOpeningCarriedForward(db, cleanFy);
+
     const rawInputUid = body.uniqueId ? String(body.uniqueId).trim() : '';
     const rawCore = rawInputUid ? rawInputUid.replace(/^(STM_|PMC_|CAN_|POS_)+/i, '') : generateUniqueId('').replace(/^_/, '');
     const stmUniqueId = `STM_${rawCore}`;
@@ -869,6 +1078,19 @@ export async function saveStudentMoneyEntry(db, session, body) {
         };
       }
 
+      const isAutoOpeningRow =
+        exUid.startsWith('STM_OPEN_') ||
+        exUid.startsWith('PMC_OPEN_') ||
+        exRemark.startsWith('[Opening Balance]');
+
+      if (isAutoOpeningRow) {
+        return {
+          success: false,
+          message: "ပြင်ဆင်ခွင့် မရှိပါ! နှစ်ကူး အလိုအလျောက် သယ်ယူထားသော Opening Balance စာရင်းဖြစ်သဖြင့် တိုက်ရိုက်ပြင်ဆင်ခွင့် မရှိပါ။"
+        };
+      }
+
+
       oldStmDate = existingStm.date || entryDate;
       oldStmCleanFy = existingStm.fy ? String(existingStm.fy).replace(/^FY\s*/i, '') : cleanFy;
       oldStmNo = existingStm.no ? parseInt(existingStm.no, 10) : null;
@@ -949,7 +1171,6 @@ export async function saveStudentMoneyEntry(db, session, body) {
       const metaBundle = await getSchoolAndPmBalancesFast(db, cleanFy);
       let availableFinanceCash = metaBundle.schoolTrustBal - metaBundle.pmCashierCash;
 
-      // Edit ဖြစ်ပါက မူလ Row ၏ သက်ရောက်မှုကို ပြန်နှုတ်/ပေါင်း၍ အမှန်တကယ် Available Cash တွက်သည်
       if (existingStm && oldStmCleanFy === cleanFy) {
         if (hadOldPmc && oldPmcFy === fy) availableFinanceCash += oldPmcDebit;
         if (oldStudentId) availableFinanceCash -= (oldStmDebit - oldStmCredit);
@@ -987,10 +1208,25 @@ export async function saveStudentMoneyEntry(db, session, body) {
         debit = 0;
         if (credit <= 0) return { success: false, message: "ထုတ်ယူမည့်ငွေ (Withdraw) ပမာဏ ထည့်သွင်းပေးပါ။" };
 
+        // 🛡️ Rollover Double-Withdraw Guard: နှစ်ဟောင်းမှ လက်ကျန်ကို နှစ်သစ်သို့ Opening သယ်ယူပြီးသားဖြစ်ပါက နှစ်ဟောင်းမှ ထပ်ထုတ်ခွင့် မပြုပါ
+        const fyStartYr = parseInt(String(cleanFy).split('-')[0], 10);
+        if (!isNaN(fyStartYr)) {
+          const nextCleanFy = `${fyStartYr + 1}-${fyStartYr + 2}`;
+          const nextFyShort = getFyShortCode(nextCleanFy);
+          const carriedRow = await db.prepare(
+            `SELECT 1 as ok FROM student_money WHERE fy = ? AND uniqueid = ? LIMIT 1`
+          ).bind(nextCleanFy, `STM_OPEN_${nextFyShort}_STU_${studentId}`).first();
+          if (carriedRow) {
+            return {
+              success: false,
+              message: `ငွေထုတ်ယူခွင့် မပြုပါ! ဤကျောင်းသား၏ (${cleanFy}) လက်ကျန်ငွေကို (${nextCleanFy}) ပညာသင်နှစ်သို့ Opening Balance အဖြစ် သယ်ယူပြီးဖြစ်ပါသည်။ (${nextCleanFy}) တွင်သာ ထုတ်ယူပါ။`
+            };
+          }
+        }
+
         const walletRes = await getStudentWalletBalance(db, { fy: cleanFy, studentId });
         let curStuBal = parseFloat(walletRes?.data?.netBalance || 0);
 
-        // Edit ဖြစ်ပြီး တူညီသော ကျောင်းသား/FY ဖြစ်ပါက မူလ Row ၏ သက်ရောက်မှုကို ပြန်ညှိစစ်သည်
         if (existingStm && oldStmCleanFy === cleanFy && oldStudentId === studentId) {
           curStuBal = curStuBal - oldStmDebit + oldStmCredit;
         }
@@ -1150,6 +1386,9 @@ export async function getPmCashierBookData(db, body, session) {
   try {
     const cleanFy = normalizeFyStr(body.fy || getCurrentAcademicYear()).replace(/^FY\s*/i, '');
     const pmFy = `FY ${cleanFy}`;
+
+    await ensureStudentMoneyOpeningCarriedForward(db, cleanFy);
+
     const todayStr = getMyanmarDateString(body.date);
     const role = session?.role || '';
 
@@ -1236,7 +1475,6 @@ export async function getPmCashierBookData(db, body, session) {
       `).bind(...todayParams).first()
     ];
 
-    // Need filtered COUNT only when search/date filter is active OR meta table isn't migrated yet
     if (hasFilter || !metaBundle.found) {
       concurrentTasks.push(
         db.prepare(`SELECT COUNT(id) as c FROM pm_cashier_book ${whereSql}`).bind(...params).first()
@@ -1256,7 +1494,6 @@ export async function getPmCashierBookData(db, body, session) {
       c1Stats = metaBundle.cashier1;
       c2Stats = metaBundle.cashier2;
     } else {
-      // Fail-Safe Fallback if ledger_meta_stats isn't created yet
       const fbRes = await db.prepare(`
         SELECT
           COUNT(id) as totalRows,
@@ -1318,6 +1555,8 @@ export async function savePmCashierBookEntry(db, session, body) {
     const my = `${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getMonth()]}-${d.getFullYear()}`;
     const fy = normalizeFyStr(body.fy || computeAcademicFy(entryDate));
     const cleanFy = fy.replace(/^FY\s*/i, '');
+
+    await ensureStudentMoneyOpeningCarriedForward(db, cleanFy);
 
     const rawCore = body.uniqueId ? String(body.uniqueId).trim().replace(/^(STM_|PMC_|CAN_)+/i, '') : generateUniqueId('').replace(/^_/, '');
     const pmcUniqueId = `PMC_${rawCore}`;
@@ -1607,6 +1846,8 @@ export async function saveCanteenBookEntry(db, session, body) {
     const fy = normalizeFyStr(body.fy || computeAcademicFy(entryDate));
     const cleanFy = fy.replace(/^FY\s*/i, '');
 
+    await ensureStudentMoneyOpeningCarriedForward(db, cleanFy);
+
     const rawCore = body.uniqueId ? String(body.uniqueId).trim().replace(/^(STM_|PMC_|CAN_)+/i, '') : generateUniqueId('').replace(/^_/, '');
     const canUniqueId = `CAN_${rawCore}`;
     const stmUniqueId = `STM_${rawCore}`;
@@ -1728,6 +1969,8 @@ export async function deleteCanteenBookEntry(db, session, body) {
 export async function getSpmmsReconciliation(db, body) {
   try {
     const cleanFy = normalizeFyStr(body.fy || getCurrentAcademicYear()).replace(/^FY\s*/i, '');
+    await ensureStudentMoneyOpeningCarriedForward(db, cleanFy);
+
     const meta = await getSchoolAndPmBalancesFast(db, cleanFy);
 
     const totalVirtual = meta.schoolTrustBal;

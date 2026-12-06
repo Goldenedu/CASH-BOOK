@@ -15,6 +15,8 @@
  *   5. 🌙 RETROSPECTIVE SETTLEMENT RADAR + A4 Dual-Slip Print Vouchers
  * ==============================================================================
  */
+var gStmFyFilter = '';
+var gPmFyFilter = '';
 
 // 🕒 Pure Non-Recursive MMT Date Helper (UTC+06:30)
 function getMMTDateString(dInput) {
@@ -234,25 +236,9 @@ function renderTopKPIs(deposit, withdraw, bal, activeDepositors) {
 function updateDepositorsButtonUI() {
   const btn = document.getElementById('stm-btn-depositors');
   if (!btn) return;
-
-  btn.className = "px-3 py-2 rounded-lg text-xs flex items-center gap-1.5 transition-all whitespace-nowrap shrink-0 " +
-    (gIsDepositorsView ? "font-black" : "font-bold");
-
-  if (gIsDepositorsView) {
-    // ရွေးထားချိန်: ON စာသားမထည့်ဘဲ အပြာရောင်ဘောင်နှင့် နောက်ခံ ပိုတောက်သွားမည်
-    btn.style.backgroundColor = "rgba(56, 189, 248, 0.22)";
-    btn.style.border = "1.5px solid #38bdf8";
-    btn.style.color = "#ffffff";
-    btn.style.boxShadow = "0 0 12px rgba(56, 189, 248, 0.35)";
-    btn.innerHTML = `<i class="fa-solid fa-users text-xs" style="color: #7dd3fc;"></i><span>Depositors</span>`;
-  } else {
-    // ပုံမှန်အခြေအနေ: အပြာရောင်ဘောင် ခပ်ရေးရေးလေးသာ ပေါ်မည်
-    btn.style.backgroundColor = "rgba(15, 23, 42, 0.9)";
-    btn.style.border = "1px solid rgba(56, 189, 248, 0.35)";
-    btn.style.color = "#7dd3fc";
-    btn.style.boxShadow = "none";
-    btn.innerHTML = `<i class="fa-solid fa-users text-xs" style="color: #38bdf8;"></i><span>Depositors</span>`;
-  }
+  btn.removeAttribute('style');
+  btn.className = gIsDepositorsView ? 'g-dep-btn is-active' : 'g-dep-btn';
+  btn.innerHTML = `<i class="fa-solid fa-users" style="font-size: 11px; color: ${gIsDepositorsView ? '#7dd3fc' : '#38bdf8'};"></i><span>Depositors</span>`;
 }
 
 async function toggleDepositorsViewStudentMoney() {
@@ -337,7 +323,9 @@ async function loadStudentMoneyData(isSilent = false, forceRefresh = false) {
     const dateFrom = document.getElementById('stm-date-from')?.value || '';
     const dateTo = document.getElementById('stm-date-to')?.value || '';
 
+    const selectedFy = ensureStmFyFilterDropdown();
     const res = await callApi('getStudentMoneyData', {
+      fy: selectedFy,
       page: gStudentMoneyPage,
       limit: gStudentMoneyLimit,
       viewMode: gIsDepositorsView ? 'depositors' : '',
@@ -417,7 +405,7 @@ function renderStudentMoneyTable() {
   } else {
     // 📋 MODE B: STANDARD STUDENT MONEY LEDGER TABLE
     const userRole = localStorage.getItem('golden_user_role') || '';
-    const isAdmin = (userRole === 'Admin' || userRole === 'Owner' || userRole === 'Finance' || userRole === 'Accountant');
+    const isAdmin = (userRole === 'Admin' || userRole === 'Finance' || userRole === 'Accountant');
 
     const activeEditStyle = "color: #818cf8; cursor: pointer;";
     const disabledEditStyle = "color: #475569; opacity: 0.2; cursor: not-allowed; pointer-events: none;";
@@ -436,14 +424,21 @@ function renderStudentMoneyTable() {
         ? '<span class="text-slate-500 font-mono">-</span>'
         : Number(row.balances || 0).toLocaleString('en-US', { minimumFractionDigits: 2 });
 
-      // 🎯 Finance Transfer ကို Admin/Finance ပြင်/ဖျက်ခွင့်ရှိပြီး PM Cashier စာရင်းများကိုသာ Lock ထားသည်
+      // 🎯 Finance Transfer ကို Admin/Finance ပြင်/ဖျက်ခွင့်ရှိပြီး PM Cashier နှင့် Canteen POS စာရင်းများကိုသာ Edit Lock ထားသည်
       const isFinanceTransfer = String(row.remark || '').startsWith('[Finance Transfer]');
       const isPmCashierTx = !isFinanceTransfer && (
         String(row.remark || '').includes('[PM Cashier') ||
-        String(row.class || '').includes('Vault Return')
+        String(row.class || '').includes('Vault Return') ||
+        String(row.fyid || '').toUpperCase() === 'RETURN'
       );
+      const isCanteenPosTx =
+        String(row.remark || '').includes('[Canteen') ||
+        String(row.remark || '').includes('POS Sales') ||
+        String(row.uniqueId || '').startsWith('STM_CAN_') ||
+        String(row.uniqueId || '').startsWith('STM_POS_') ||
+        String(row.uniqueId || '').startsWith('POS_');
 
-      const canEdit = isAdmin && !isPmCashierTx;
+      const canEdit = isAdmin && !isPmCashierTx && !isCanteenPosTx;
       const canDelete = isAdmin && !isPmCashierTx;
 
       rowsHtml += `
@@ -519,14 +514,172 @@ function onSearchInputStudentMoney() {
   }, 450);
 }
 
-function clearDateFilterStudentMoney() {
-  const f = document.getElementById('stm-date-from');
-  const t = document.getElementById('stm-date-to');
-  if (f) f.value = '';
-  if (t) t.value = '';
+function buildFyDropdownOptions(selectId, currentStateVal) {
+  const currentFy = (typeof window.getCurrentAcademicYear === 'function')
+    ? window.getCurrentAcademicYear()
+    : '2026-2027';
+  const cleanCur = String(currentFy).replace(/^FY\s*/i, '').trim();
+  const startYear = parseInt(cleanCur.split('-')[0], 10) || 2026;
+  const options = [
+    `${startYear - 1}-${startYear}`,
+    `${startYear}-${startYear + 1}`,
+    `${startYear + 1}-${startYear + 2}`
+  ];
+
+  const select = document.getElementById(selectId);
+  let activeFy = currentStateVal || (select && select.value) || cleanCur;
+  if (!options.includes(activeFy)) activeFy = cleanCur;
+
+  if (select) {
+    select.innerHTML = options.map(fy => `<option value="${fy}" ${fy === activeFy ? 'selected' : ''}>${fy}</option>`).join('');
+    select.value = activeFy;
+  }
+  return activeFy;
+}
+
+function ensureStmFyFilterDropdown() {
+  gStmFyFilter = buildFyDropdownOptions('stm-filter-fy', gStmFyFilter);
+  return gStmFyFilter;
+}
+
+function ensurePmFyFilterDropdown() {
+  gPmFyFilter = buildFyDropdownOptions('pm-filter-fy', gPmFyFilter);
+  return gPmFyFilter;
+}
+
+function onFyFilterChangeStudentMoney() {
+  const sel = document.getElementById('stm-filter-fy');
+  if (sel && sel.value) {
+    gStmFyFilter = sel.value;
+    gStudentMoneyPage = 1;
+    loadStudentMoneyData(false, true);
+  }
+}
+
+function onFyFilterChangePmCashier() {
+  const sel = document.getElementById('pm-filter-fy');
+  if (sel && sel.value) {
+    gPmFyFilter = sel.value;
+    gPmCashierPage = 1;
+    loadPmCashierBookData(false, true);
+  }
+}
+
+function applyQuickDateHelper(prefix, fromId, toId, popId, mode, onDone) {
+  const fromEl = document.getElementById(fromId);
+  const toEl = document.getElementById(toId);
+  const pop = document.getElementById(popId);
+  if (pop) pop.style.display = 'none';
+
+  const now = new Date(Date.now() + (6.5 * 3600 * 1000));
+  const todayStr = now.toISOString().slice(0, 10);
+
+  if (mode === 'today') {
+    if (fromEl) fromEl.value = todayStr;
+    if (toEl) toEl.value = todayStr;
+  } else if (mode === 'month') {
+    const y = now.getUTCFullYear();
+    const m = String(now.getUTCMonth() + 1).padStart(2, '0');
+    const lastDay = new Date(Date.UTC(y, now.getUTCMonth() + 1, 0)).getUTCDate();
+    if (fromEl) fromEl.value = `${y}-${m}-01`;
+    if (toEl) toEl.value = `${y}-${m}-${String(lastDay).padStart(2, '0')}`;
+  } else {
+    if (fromEl) fromEl.value = '';
+    if (toEl) toEl.value = '';
+    mode = 'all';
+  }
+
+  ['all', 'today', 'month'].forEach(m => {
+    const b = document.getElementById(`${prefix}-qdate-${m}`);
+    if (b) b.className = (m === mode) ? 'g-qdate-btn is-active' : 'g-qdate-btn';
+  });
+  const cBtn = document.getElementById(`${prefix}-qdate-custom-btn`);
+  if (cBtn) cBtn.className = (mode === 'custom') ? 'g-qdate-btn is-active' : 'g-qdate-btn';
+
+  if (typeof onDone === 'function') onDone();
+}
+
+function updateCustomDateActiveState(prefix, fromId, toId) {
+  const f = document.getElementById(fromId);
+  const t = document.getElementById(toId);
+  const mode = Boolean((f && f.value) || (t && t.value)) ? 'custom' : 'all';
+  ['all', 'today', 'month'].forEach(m => {
+    const b = document.getElementById(`${prefix}-qdate-${m}`);
+    if (b) b.className = (m === mode) ? 'g-qdate-btn is-active' : 'g-qdate-btn';
+  });
+  const cBtn = document.getElementById(`${prefix}-qdate-custom-btn`);
+  if (cBtn) cBtn.className = (mode === 'custom') ? 'g-qdate-btn is-active' : 'g-qdate-btn';
+}
+
+// Tab 1: Student Money Quick Date
+function setQuickDateStudentMoney(mode) {
+  applyQuickDateHelper('stm', 'stm-date-from', 'stm-date-to', 'stm-custom-date-popover', mode, () => {
+    gStudentMoneyPage = 1;
+    loadStudentMoneyData(false, false);
+  });
+}
+function toggleCustomDatePopoverStudentMoney(e) {
+  if (e && e.stopPropagation) e.stopPropagation();
+  const pop = document.getElementById('stm-custom-date-popover');
+  if (pop) pop.style.display = (pop.style.display === 'flex') ? 'none' : 'flex';
+}
+function onCustomDateChangeStudentMoney() {
+  updateCustomDateActiveState('stm', 'stm-date-from', 'stm-date-to');
   gStudentMoneyPage = 1;
   loadStudentMoneyData(false, false);
 }
+function clearDateFilterStudentMoney() {
+  setQuickDateStudentMoney('all');
+}
+
+// Tab 2: Settlement Quick Date
+function setQuickDateSettlement(mode) {
+  applyQuickDateHelper('settle', 'settle-history-date-from', 'settle-history-date-to', 'settle-custom-date-popover', mode, () => {
+    gSettlePage = 1;
+    loadAdminSettlementHistory(false, false);
+  });
+}
+function toggleCustomDatePopoverSettlement(e) {
+  if (e && e.stopPropagation) e.stopPropagation();
+  const pop = document.getElementById('settle-custom-date-popover');
+  if (pop) pop.style.display = (pop.style.display === 'flex') ? 'none' : 'flex';
+}
+function onCustomDateChangeSettlement() {
+  updateCustomDateActiveState('settle', 'settle-history-date-from', 'settle-history-date-to');
+  gSettlePage = 1;
+  loadAdminSettlementHistory(false, false);
+}
+function clearDateFilterSettlement() {
+  setQuickDateSettlement('all');
+}
+
+// Tab 3: PM Cashier Quick Date
+function setQuickDatePmCashier(mode) {
+  applyQuickDateHelper('pm', 'pm-cashier-date-from', 'pm-cashier-date-to', 'pm-custom-date-popover', mode, () => {
+    gPmCashierPage = 1;
+    loadPmCashierBookData(false, false);
+  });
+}
+function toggleCustomDatePopoverPmCashier(e) {
+  if (e && e.stopPropagation) e.stopPropagation();
+  const pop = document.getElementById('pm-custom-date-popover');
+  if (pop) pop.style.display = (pop.style.display === 'flex') ? 'none' : 'flex';
+}
+function onCustomDateChangePmCashier() {
+  updateCustomDateActiveState('pm', 'pm-cashier-date-from', 'pm-cashier-date-to');
+  gPmCashierPage = 1;
+  loadPmCashierBookData(false, false);
+}
+function clearDateFilterPmCashierBook() {
+  setQuickDatePmCashier('all');
+}
+
+document.addEventListener('click', function () {
+  ['stm-custom-date-popover', 'settle-custom-date-popover', 'pm-custom-date-popover'].forEach(id => {
+    const pop = document.getElementById(id);
+    if (pop) pop.style.display = 'none';
+  });
+});
 
 function changePageStudentMoney(delta) {
   gStudentMoneyPage = Math.max(1, gStudentMoneyPage + delta);
@@ -547,6 +700,7 @@ function populateFYDropdownMoney() {
     <option value="${currentFY}" ${currentFY === currentVal ? 'selected' : ''}>${currentFY}</option>
     <option value="${nextFY}" ${nextFY === currentVal ? 'selected' : ''}>${nextFY}</option>
   `;
+  select.onchange = onStudentIdOrFYChangeMoney;
 }
 
 function openAddModalStudentMoney() {
@@ -655,7 +809,8 @@ function onCreditInputStudentMoney() {
  * 💡 Student ID / FY Change Handler (Instant Cache Name + Debounced 1-Row Wallet Balance Lookup)
  */
 async function onStudentIdOrFYChangeMoney() {
-  const fyVal = document.getElementById('stm-fy')?.value || (typeof window.getCurrentAcademicYear === 'function' ? window.getCurrentAcademicYear() : '2026-2027');
+  const rawFy = document.getElementById('stm-fy')?.value || (typeof window.getCurrentAcademicYear === 'function' ? window.getCurrentAcademicYear() : '2026-2027');
+  const fyVal = String(rawFy).trim().replace(/^FY\s*/i, '');
   const idVal = document.getElementById('stm-id-search')?.value.trim();
 
   const fyidShow = document.getElementById('stm-fyid-show');
@@ -687,10 +842,18 @@ async function onStudentIdOrFYChangeMoney() {
   }
 
   const list = gStudentCacheForMoney[fyVal] || [];
-  let matched = list.find(s => parseInt(s.studentId || s.student_id || s.id, 10) === targetIdNum);
+  let matched = list.find(s => {
+    const sFy = String(s.fy || '').trim().replace(/^FY\s*/i, '');
+    const sId = parseInt(s.studentId || s.student_id || s.id, 10);
+    return (!sFy || sFy === fyVal) && sId === targetIdNum;
+  });
 
   const applyMatchedStudentUI = (stu) => {
-    const actualFyid = typeof window.sanitizeFyidStr === 'function' ? window.sanitizeFyidStr(stu.fyid || '') : (stu.fyid || '');
+    const fyShort = (typeof window.getFyShortCode === 'function') ? window.getFyShortCode(fyVal) : '2627';
+    const paddedId = String(targetIdNum).padStart(4, '0');
+    const stuFyClean = String(stu.fy || fyVal).trim().replace(/^FY\s*/i, '');
+    const rawFyid = (stuFyClean === fyVal && stu.fyid) ? stu.fyid : `${fyShort}-STU-${paddedId}`;
+    const actualFyid = typeof window.sanitizeFyidStr === 'function' ? window.sanitizeFyidStr(rawFyid) : rawFyid;
     const rawName = stu.name || stu.fyidName || '';
     const cleanName = rawName.replace(/^(\[[^\]]+\]\s*)+/, '').trim();
 
@@ -717,6 +880,8 @@ async function onStudentIdOrFYChangeMoney() {
         const singleRes = await callApi('lookupStudentById', { studentId: targetIdNum, fy: fyVal }, 'GET');
         if (singleRes && singleRes.success && singleRes.data) {
           matched = singleRes.data;
+          if (!Array.isArray(gStudentCacheForMoney[fyVal])) gStudentCacheForMoney[fyVal] = [];
+          gStudentCacheForMoney[fyVal].push(matched);
           actualFyid = applyMatchedStudentUI(matched);
         }
       } catch (e) { }
@@ -882,7 +1047,9 @@ async function exportToCSVStudentMoney() {
     let allRecords = [];
 
     while (true) {
+      const selectedFy = ensureStmFyFilterDropdown();
       const res = await callApi('getStudentMoneyData', {
+        fy: selectedFy,
         page,
         limit: chunkSize,
         isExport: true,
@@ -1287,15 +1454,6 @@ function onSearchInputSettlement() {
   }, 450);
 }
 
-function clearDateFilterSettlement() {
-  const dFrom = document.getElementById('settle-history-date-from');
-  const dTo = document.getElementById('settle-history-date-to');
-  if (dFrom) dFrom.value = '';
-  if (dTo) dTo.value = '';
-  gSettlePage = 1;
-  loadAdminSettlementHistory(false, false);
-}
-
 function changePageSettlement(delta) {
   gSettlePage = Math.max(1, gSettlePage + delta);
   loadAdminSettlementHistory(false, false);
@@ -1561,7 +1719,9 @@ async function loadPmCashierBookData(isSilent = false, forceRefresh = false) {
     const responsibilityPerson = document.getElementById('pm-cashier-resp-filter')?.value || '';
 
     // 🚀 PHASE 4.1: Server-Side 20-Row Pagination (No more LIMIT 5000 on page load)
+    const selectedFy = ensurePmFyFilterDropdown();
     const res = await callApi('getPmCashierBookData', {
+      fy: selectedFy,
       page: gPmCashierPage,
       limit: gPmCashierLimit,
       searchVal,
@@ -1687,15 +1847,6 @@ function onSearchInputPmCashierBook() {
 }
 
 function onPmCashierFilterChange() {
-  gPmCashierPage = 1;
-  loadPmCashierBookData(false, false);
-}
-
-function clearDateFilterPmCashierBook() {
-  const f = document.getElementById('pm-cashier-date-from');
-  const t = document.getElementById('pm-cashier-date-to');
-  if (f) f.value = '';
-  if (t) t.value = '';
   gPmCashierPage = 1;
   loadPmCashierBookData(false, false);
 }
@@ -1932,7 +2083,9 @@ async function exportToCSVPmCashierBook() {
     const dateTo = document.getElementById('pm-cashier-date-to')?.value || '';
     const responsibilityPerson = document.getElementById('pm-cashier-resp-filter')?.value || '';
 
+    const selectedFy = ensurePmFyFilterDropdown();
     const res = await callApi('getPmCashierBookData', {
+      fy: selectedFy,
       page: 1,
       limit: 5000,
       isExport: true,
@@ -2501,3 +2654,15 @@ window.exportToCSVSettlements = exportToCSVSettlements;
 
 window.openSettlementActionModal = openSettlementActionModal;
 window.closeSettlementActionModal = closeSettlementActionModal;
+
+window.onFyFilterChangeStudentMoney = onFyFilterChangeStudentMoney;
+window.onFyFilterChangePmCashier = onFyFilterChangePmCashier;
+window.setQuickDateStudentMoney = setQuickDateStudentMoney;
+window.toggleCustomDatePopoverStudentMoney = toggleCustomDatePopoverStudentMoney;
+window.onCustomDateChangeStudentMoney = onCustomDateChangeStudentMoney;
+window.setQuickDateSettlement = setQuickDateSettlement;
+window.toggleCustomDatePopoverSettlement = toggleCustomDatePopoverSettlement;
+window.onCustomDateChangeSettlement = onCustomDateChangeSettlement;
+window.setQuickDatePmCashier = setQuickDatePmCashier;
+window.toggleCustomDatePopoverPmCashier = toggleCustomDatePopoverPmCashier;
+window.onCustomDateChangePmCashier = onCustomDateChangePmCashier;
