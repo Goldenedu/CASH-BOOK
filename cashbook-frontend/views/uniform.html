@@ -49,37 +49,25 @@
   </div>
 
   <!-- 💡 ၂။ Control Search & Action Bar (Main Bank Book စတိုင်အတိုင်း အကျယ် ညှိထားသည်) -->
-  <div
-    class="flex items-center justify-between bg-[#0c1322] border border-slate-800 p-2.5 sm:p-3 rounded-xl gap-2.5 overflow-x-auto">
-    <div class="flex items-center gap-2.5 shrink-0">
-
-      <!-- 🎯 Search Input (Main Bank Book အတိုင်း sm:w-64, min-w-[250px] အတိအကျ ညှိထားသည်) -->
-      <div class="relative w-full sm:w-64 shrink-0" style="min-width: 250px;">
-        <span class="absolute inset-y-0 left-0 flex items-center pl-3 text-slate-500 pointer-events-none">
-          <i class="fa-solid fa-magnifying-glass text-xs"></i>
-        </span>
+  <!-- 💡 ၂။ Control Search & Action Bar (Unified International Standard) -->
+  <div class="g-toolbar">
+    <div class="g-toolbar-left">
+      <div class="g-search-wrap">
+        <i class="fa-solid fa-magnifying-glass g-search-icon"></i>
         <input type="text" id="uniform-search" oninput="onSearchInputUniform()"
-          placeholder="Search product ID, name, type, size..."
-          class="w-full pl-9 pr-4 py-2 text-xs rounded-lg bg-[#0f172a] border border-slate-800 text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 transition-all">
+          placeholder="Search product ID, name, type, size..." class="g-search-input">
       </div>
     </div>
 
-    <!-- ညာဘက်ခြမ်း Action Buttons (ဖောင်းကြွ 3D Raised စတိုင်၊ Border မပါ၊ အရောင်မပါ) -->
-    <div class="flex items-center gap-2.5 shrink-0">
-      <button onclick="loadUniformData(false)"
-        class="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-bold flex items-center gap-1.5 shadow-md shadow-slate-950/60 active:translate-y-0.5 transition-all whitespace-nowrap"
-        title="Refresh Data">
-        <i class="fa-solid fa-rotate text-xs"></i> Refresh
+    <div class="g-toolbar-right">
+      <button type="button" onclick="loadUniformData(true)" class="g-act-btn" title="Refresh Data">
+        <i class="fa-solid fa-rotate" style="font-size: 11px;"></i> Refresh
       </button>
-
-      <button onclick="exportToCSVUniform()"
-        class="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-bold flex items-center gap-1.5 shadow-md shadow-slate-950/60 active:translate-y-0.5 transition-all whitespace-nowrap">
-        <i class="fa-solid fa-file-export text-xs"></i> Export CSV
+      <button type="button" onclick="exportToCSVUniform()" class="g-act-btn">
+        <i class="fa-solid fa-file-export" style="font-size: 11px;"></i> Export CSV
       </button>
-
-      <button onclick="openAddModalUniform()"
-        class="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-black flex items-center gap-1.5 shadow-lg shadow-indigo-600/20 active:translate-y-0.5 transition-all whitespace-nowrap">
-        <i class="fa-solid fa-plus text-xs"></i> Add New Entry
+      <button type="button" onclick="openAddModalUniform()" class="g-add-btn">
+        <i class="fa-solid fa-plus" style="font-size: 11px;"></i> Add New Entry
       </button>
     </div>
   </div>

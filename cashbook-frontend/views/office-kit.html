@@ -43,51 +43,55 @@
     </div>
   </div>
 
-  <!-- 💡 ၂။ Control Search & Action Bar (Main Bank Book စတိုင်အတိုင်း ခလုတ်အရွယ်အစား ၁၀၀% ထပ်တူညီသည်) -->
-  <div
-    class="flex flex-col lg:flex-row justify-between items-center bg-[#0c1322] border border-slate-800 p-4 rounded-xl gap-4">
-    <div class="flex flex-col sm:flex-row items-center gap-2.5 w-full lg:w-auto">
-
-      <!-- 🎯 Search Input (Bank Book အတိုင်း sm:w-64 min-w-[250px]) -->
-      <div class="relative w-full sm:w-64 shrink-0" style="min-width: 250px;">
-        <span class="absolute inset-y-0 left-0 flex items-center pl-3 text-slate-500 pointer-events-none">
-          <i class="fa-solid fa-magnifying-glass text-xs"></i>
-        </span>
+  <!-- 💡 ၂။ Control Search & Action Bar (Unified International Standard) -->
+  <div class="g-toolbar">
+    <div class="g-toolbar-left">
+      <div class="g-search-wrap">
+        <i class="fa-solid fa-magnifying-glass g-search-icon"></i>
         <input type="text" id="office-search" oninput="onSearchInputOffice()"
-          placeholder="Search description, category, debit, credit..."
-          class="w-full pl-9 pr-4 py-2 text-xs rounded-lg bg-[#0f172a] border border-slate-800 text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 transition-all">
+          placeholder="Search description, category..." class="g-search-input">
       </div>
 
-      <!-- 💡 DATE RANGE FILTER CONTROLS -->
-      <div
-        class="flex items-center gap-1.5 w-full sm:w-auto bg-[#0f172a] border border-slate-800 p-1 rounded-lg text-xs">
-        <span class="text-[10px] text-slate-400 font-bold px-1.5 uppercase">From:</span>
-        <input type="date" id="office-date-from" onchange="onSearchInputOffice()"
-          class="bg-transparent text-white text-xs outline-none cursor-pointer">
-        <span class="text-[10px] text-slate-400 font-bold px-1.5 uppercase">To:</span>
-        <input type="date" id="office-date-to" onchange="onSearchInputOffice()"
-          class="bg-transparent text-white text-xs outline-none cursor-pointer">
-        <button onclick="clearDateFilterOffice()" class="p-1 text-slate-400 hover:text-rose-400 transition"
-          title="Clear Date Filter"><i class="fa-solid fa-circle-xmark text-xs"></i></button>
+      <!-- FY Pill Dropdown -->
+      <div class="g-fy-pill">
+        <i class="fa-regular fa-calendar-days" style="color: #818cf8; font-size: 12px;"></i>
+        <select id="office-filter-fy" onchange="onFyFilterChangeOffice()" class="g-fy-select"></select>
+        <i class="fa-solid fa-chevron-down g-fy-caret"></i>
+      </div>
+
+      <!-- Quick Date Segmented Filter -->
+      <div class="g-qdate-group">
+        <button type="button" id="off-qdate-all" onclick="setQuickDateOffice('all')" class="g-qdate-btn is-active">All</button>
+        <button type="button" id="off-qdate-today" onclick="setQuickDateOffice('today')" class="g-qdate-btn">Today</button>
+        <button type="button" id="off-qdate-month" onclick="setQuickDateOffice('month')" class="g-qdate-btn">This Month</button>
+        <button type="button" id="off-qdate-custom-btn" onclick="toggleCustomDatePopoverOffice(event)"
+          class="g-qdate-btn" style="padding: 0 8px;" title="Custom Date Range">
+          <i class="fa-regular fa-calendar"></i>
+        </button>
+
+        <div id="office-custom-date-popover" class="g-date-popover" onclick="event.stopPropagation()">
+          <div class="g-date-field">
+            <span>From:</span>
+            <input type="date" id="office-date-from" onchange="onCustomDateChangeOffice()">
+          </div>
+          <div class="g-date-field">
+            <span>To:</span>
+            <input type="date" id="office-date-to" onchange="onCustomDateChangeOffice()">
+          </div>
+          <button type="button" onclick="clearDateFilterOffice()" class="g-popover-reset">Reset</button>
+        </div>
       </div>
     </div>
 
-    <!-- 🎯 ညာဘက်ခြမ်း Action Buttons (ဖောင်းကြွ 3D Raised စတိုင်၊ Border မပါ၊ အရောင်မပါ) -->
-    <div class="flex items-center gap-2.5 w-full lg:w-auto justify-end">
-      <button onclick="loadOfficeData(false)"
-        class="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-bold flex items-center gap-1.5 shadow-md shadow-slate-950/60 active:translate-y-0.5 transition-all whitespace-nowrap"
-        title="Refresh Data">
-        <i class="fa-solid fa-rotate text-xs"></i> Refresh
+    <div class="g-toolbar-right">
+      <button type="button" onclick="loadOfficeData(false, true)" class="g-act-btn" title="Refresh Data">
+        <i class="fa-solid fa-rotate" style="font-size: 11px;"></i> Refresh
       </button>
-
-      <button onclick="exportToCSVOffice()"
-        class="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-bold flex items-center gap-1.5 shadow-md shadow-slate-950/60 active:translate-y-0.5 transition-all whitespace-nowrap">
-        <i class="fa-solid fa-file-export text-xs"></i> Export CSV
+      <button type="button" onclick="exportToCSVOffice()" class="g-act-btn">
+        <i class="fa-solid fa-file-export" style="font-size: 11px;"></i> Export CSV
       </button>
-
-      <button onclick="openAddModalOffice()"
-        class="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-black flex items-center gap-1.5 shadow-lg shadow-indigo-600/20 active:translate-y-0.5 transition-all whitespace-nowrap">
-        <i class="fa-solid fa-plus text-xs"></i> <span id="office-add-btn-label">Add New Entry</span>
+      <button type="button" onclick="openAddModalOffice()" class="g-add-btn">
+        <i class="fa-solid fa-plus" style="font-size: 11px;"></i> <span id="office-add-btn-label">Add New Entry</span>
       </button>
     </div>
   </div>

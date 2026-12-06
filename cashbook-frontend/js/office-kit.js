@@ -12,6 +12,7 @@
 // ==============================================================================
 // 💡 SAFE PURE LOGIC HELPERS (Crash-Proof Fallbacks)
 // ==============================================================================
+var officeFyFilter = '';
 
 function escapeHtml(str) {
   if (str === null || str === undefined) return '';
@@ -335,14 +336,105 @@ function filterOfficeData(list, searchVal, fromDate, toDate) {
   });
 }
 
-function clearDateFilterOffice() {
+var officeFyFilter = '';
+
+function ensureOfficeFyFilterDropdown() {
+  var currentFy = (typeof window.getCurrentAcademicYear === 'function')
+    ? window.getCurrentAcademicYear()
+    : '2026-2027';
+  var cleanCur = String(currentFy).replace(/^FY\s*/i, '').trim();
+  var startYear = parseInt(cleanCur.split('-')[0], 10) || 2026;
+  var options = [
+    (startYear - 1) + '-' + startYear,
+    startYear + '-' + (startYear + 1),
+    (startYear + 1) + '-' + (startYear + 2)
+  ];
+
+  var select = document.getElementById('office-filter-fy');
+  var activeFy = officeFyFilter || (select && select.value) || cleanCur;
+  if (options.indexOf(activeFy) === -1) activeFy = cleanCur;
+  officeFyFilter = activeFy;
+
+  if (select) {
+    select.innerHTML = options.map(function (fy) {
+      return '<option value="' + fy + '"' + (fy === activeFy ? ' selected' : '') + '>' + fy + '</option>';
+    }).join('');
+    select.value = activeFy;
+  }
+  return activeFy;
+}
+
+function onFyFilterChangeOffice() {
+  var select = document.getElementById('office-filter-fy');
+  if (select && select.value) {
+    officeFyFilter = select.value;
+    window.OfficeState.page = 1;
+    loadOfficeData(false, false);
+  }
+}
+
+function updateQuickDateButtonsOffice(activeMode) {
+  ['all', 'today', 'month'].forEach(function (m) {
+    var btn = document.getElementById('off-qdate-' + m);
+    if (btn) btn.className = (m === activeMode) ? 'g-qdate-btn is-active' : 'g-qdate-btn';
+  });
+  var calBtn = document.getElementById('off-qdate-custom-btn');
+  if (calBtn) calBtn.className = (activeMode === 'custom') ? 'g-qdate-btn is-active' : 'g-qdate-btn';
+}
+
+function setQuickDateOffice(mode) {
   var fromEl = document.getElementById('office-date-from');
   var toEl = document.getElementById('office-date-to');
-  if (fromEl) fromEl.value = '';
-  if (toEl) toEl.value = '';
+  var pop = document.getElementById('office-custom-date-popover');
+  if (pop) pop.style.display = 'none';
+
+  var now = new Date(Date.now() + (6.5 * 3600 * 1000));
+  var todayStr = now.toISOString().slice(0, 10);
+
+  if (mode === 'today') {
+    if (fromEl) fromEl.value = todayStr;
+    if (toEl) toEl.value = todayStr;
+  } else if (mode === 'month') {
+    var y = now.getUTCFullYear();
+    var m = String(now.getUTCMonth() + 1).padStart(2, '0');
+    var lastDay = new Date(Date.UTC(y, now.getUTCMonth() + 1, 0)).getUTCDate();
+    if (fromEl) fromEl.value = y + '-' + m + '-01';
+    if (toEl) toEl.value = y + '-' + m + '-' + String(lastDay).padStart(2, '0');
+  } else {
+    if (fromEl) fromEl.value = '';
+    if (toEl) toEl.value = '';
+    mode = 'all';
+  }
+
+  updateQuickDateButtonsOffice(mode);
   window.OfficeState.page = 1;
-  loadOfficeData(true, true);
+  renderOfficeTable();
 }
+
+function toggleCustomDatePopoverOffice(e) {
+  if (e && e.stopPropagation) e.stopPropagation();
+  var pop = document.getElementById('office-custom-date-popover');
+  if (!pop) return;
+  pop.style.display = (pop.style.display === 'flex') ? 'none' : 'flex';
+}
+
+function onCustomDateChangeOffice() {
+  var fromEl = document.getElementById('office-date-from');
+  var toEl = document.getElementById('office-date-to');
+  var hasCustom = Boolean((fromEl && fromEl.value) || (toEl && toEl.value));
+  updateQuickDateButtonsOffice(hasCustom ? 'custom' : 'all');
+  window.OfficeState.page = 1;
+  renderOfficeTable();
+}
+
+function clearDateFilterOffice() {
+  setQuickDateOffice('all');
+}
+
+document.addEventListener('click', function () {
+  var pop = document.getElementById('office-custom-date-popover');
+  if (pop) pop.style.display = 'none';
+});
 
 /**
  * 💡 Populate Dropdown Options from Config
@@ -558,8 +650,10 @@ async function loadOfficeData(isSilent, forceRefresh) {
       toggleLoading(true);
     }
 
+    var selectedFy = ensureOfficeFyFilterDropdown();
     var response = await callApi('getExpenseData', {
       bookName: bookName,
+      fy: selectedFy,
       page: 1,
       limit: 2000,
       searchVal: '',
@@ -1100,3 +1194,7 @@ window.getExpenseBookContext = getExpenseBookContext;
 window.updateOfficeAddButtonLabel = updateOfficeAddButtonLabel;
 window.fetchUniformProductsListOffice = fetchUniformProductsListOffice;
 window.toggleOfficeLiabilitiesColumn = toggleOfficeLiabilitiesColumn;
+window.onFyFilterChangeOffice = onFyFilterChangeOffice;
+window.setQuickDateOffice = setQuickDateOffice;
+window.toggleCustomDatePopoverOffice = toggleCustomDatePopoverOffice;
+window.onCustomDateChangeOffice = onCustomDateChangeOffice;

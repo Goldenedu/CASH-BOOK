@@ -145,17 +145,14 @@ async function switchStaffCategory(category) {
   const btnPT = document.getElementById('staff-tab-pt');
   const btnEditGrade = document.getElementById('btn-edit-grade');
 
-  const activeTabClass = "px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all bg-indigo-600 text-white shadow-md shadow-indigo-600/20 flex items-center gap-1.5 whitespace-nowrap";
-  const inactiveTabClass = "px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all text-slate-400 hover:text-white flex items-center gap-1.5 whitespace-nowrap";
-
   if (category === 'Full Time') {
-    if (btnFT) btnFT.className = activeTabClass;
-    if (btnPT) btnPT.className = inactiveTabClass;
-    if (btnEditGrade) btnEditGrade.classList.remove('hidden');
+    if (btnFT) btnFT.className = 'g-qdate-btn is-active';
+    if (btnPT) btnPT.className = 'g-qdate-btn';
+    if (btnEditGrade) btnEditGrade.style.display = 'inline-flex';
   } else {
-    if (btnFT) btnFT.className = inactiveTabClass;
-    if (btnPT) btnPT.className = activeTabClass;
-    if (btnEditGrade) btnEditGrade.classList.add('hidden');
+    if (btnFT) btnFT.className = 'g-qdate-btn';
+    if (btnPT) btnPT.className = 'g-qdate-btn is-active';
+    if (btnEditGrade) btnEditGrade.style.display = 'none';
   }
 
   renderStaffTableHead();
