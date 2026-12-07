@@ -443,6 +443,13 @@ function renderHrPayrollTable() {
     const staffIdHtml = isNormal 
       ? '<span class="font-mono text-slate-400 font-semibold">Normal</span>'
       : `<span class="font-mono font-bold text-amber-300">${escapeHtml(rawStaffId)}</span>`;
+    
+    const unpaidBonusHtml = unpaidBonus > 0
+      ? `<span class="text-emerald-400">${Number(unpaidBonus).toLocaleString('en-US')}</span>`
+      : (unpaidBonus < 0 ? `<span class="text-rose-400">${Number(unpaidBonus).toLocaleString('en-US')}</span>` : '-');
+    const unpaidFundHtml = unpaidFund > 0
+      ? `<span class="text-teal-400">${Number(unpaidFund).toLocaleString('en-US')}</span>`
+      : (unpaidFund < 0 ? `<span class="text-rose-400">${Number(unpaidFund).toLocaleString('en-US')}</span>` : '-');
 
     tr.innerHTML = `
       <td class="text-center font-mono font-semibold text-slate-400 py-3 px-2">${displayNo}</td>
@@ -454,8 +461,8 @@ function renderHrPayrollTable() {
       <td class="text-right font-mono font-bold text-emerald-400 py-3 px-2">${item.debit > 0 ? Number(item.debit).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '-'}</td>
       <td class="text-right font-mono font-bold text-rose-400 py-3 px-2">${item.credit > 0 ? Number(item.credit).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '-'}</td>
       <td class="text-right font-mono font-bold text-slate-400 py-3 px-2">${Number(item.balances || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
-      <td class="text-right font-mono font-bold text-emerald-400 py-3 px-2">${unpaidBonus > 0 ? Number(unpaidBonus).toLocaleString('en-US') : '-'}</td>
-      <td class="text-right font-mono font-bold text-teal-400 py-3 px-2">${unpaidFund > 0 ? Number(unpaidFund).toLocaleString('en-US') : '-'}</td>
+      <td class="text-right font-mono font-bold text-emerald-400 py-3 px-2">${unpaidBonusHtml}</td>
+      <td class="text-right font-mono font-bold text-teal-400 py-3 px-2">${unpaidFundHtml}</td>
       <td class="font-mono text-slate-400 py-3 px-2">${escapeHtml(vrNo)}</td>
       <td class="font-mono py-3 px-2">${escapeHtml(item.my) || '-'}</td>
       <td class="font-mono font-bold text-indigo-300 py-3 px-2">${escapeHtml(item.fy) || '-'}</td>
@@ -618,57 +625,67 @@ async function onStaffIdChangePayroll() {
   const myStr = !isNaN(dObj.getTime()) ? `${months[dObj.getMonth()]}-${String(dObj.getFullYear()).slice(-2)}` : fallbackMY;
 
   const totalSalaryVal = Number(matchedStaff.total_salary ?? matchedStaff.totalSalary ?? 0);
-  
-  // 🎯 ၁။ ဝန်ထမ်း၏ ၁ လစာ ပုံမှန်ခံစားခွင့် Bonus & Fund နှုန်းထား (မရှိပါက Settings မှ Auto တွက်သည်)
-  let bonusAmt = Number(matchedStaff.bonus ?? 0);
-  let fundAmt = Number(matchedStaff.fund ?? 0);
 
-  if (bonusAmt === 0 && window.gPayrollSettings?.bonus) {
-    bonusAmt = Number(window.gPayrollSettings.bonus || 0);
-  }
-  if (fundAmt === 0 && totalSalaryVal > 0) {
-    const fRate = Number(window.gPayrollSettings?.fundRate || 0.05);
-    fundAmt = Math.round(totalSalaryVal * fRate);
-  }
+  // 🎯 FIX: Full Time Staff အတွက်သာ Bonus & Fund တွက်ချက်မည် (Part Time အတွက် လုံးဝ 0)
+  let bonusAmt = 0;
+  let fundAmt = 0;
+  let accruedBonus = 0;
+  let accruedFund = 0;
 
-  // 🎯 ၂။ ဝန်ထမ်း စုဆောင်းရရှိထားသော စုစုပေါင်း လက်ကျန် (Accrued Unpaid Balances)
-  const accruedBonus = Number(matchedStaff.unpaid_bonus ?? matchedStaff.unpaidBonus ?? 0);
-  const accruedFund = Number(matchedStaff.unpaid_fund ?? matchedStaff.unpaidFund ?? 0);
+  if (!isPartTime) {
+    bonusAmt = Number(matchedStaff.bonus ?? 0);
+    fundAmt = Number(matchedStaff.fund ?? 0);
+
+    if (bonusAmt === 0 && window.gPayrollSettings?.bonus) {
+      bonusAmt = Number(window.gPayrollSettings.bonus || 0);
+    }
+    if (fundAmt === 0 && totalSalaryVal > 0) {
+      const fRate = Number(window.gPayrollSettings?.fundRate || 0.05);
+      fundAmt = Math.round(totalSalaryVal * fRate);
+    }
+
+    accruedBonus = Number(matchedStaff.unpaid_bonus ?? matchedStaff.unpaidBonus ?? 0);
+    accruedFund = Number(matchedStaff.unpaid_fund ?? matchedStaff.unpaidFund ?? 0);
+  }
 
   let creditVal = 0;
   let bonusFieldVal = 0;
   let fundFieldVal = 0;
 
-  if (category === 'Full Time Salary' || category === 'Part Time Salary') {
-    // 💡 က။ လစဉ်လစာ ပေးချေခြင်း: လစာငွေ အပြည့်ပေးပြီး၊ ယခုလအတွက် ရရှိမည့် လစဉ် Bonus & Fund ကို အလိုအလျောက် ပြသပေးသည်
+  if (category === 'Full Time Salary') {
+    // 💡 Full Time လစဉ်လစာ: လစာ + လစဉ် Bonus & Fund စုဆောင်းငွေ
     creditVal = totalSalaryVal;
-    bonusFieldVal = bonusAmt; // U Ba ရရှိမည့် လစဉ် Bonus ပမာဏ (Auto ပေါ်လာမည်)
-    fundFieldVal = fundAmt;   // U Ba ရရှိမည့် လစဉ် Fund ပမာဏ (Auto ပေါ်လာမည်)
+    bonusFieldVal = bonusAmt;
+    fundFieldVal = fundAmt;
+    if (elCredit) elCredit.readOnly = true;
+
+  } else if (category === 'Part Time Salary') {
+    // 🎯 FIX: Part Time လစဉ်လစာ: Bonus နှင့် Fund လုံးဝ မပေးပါ (0)
+    creditVal = totalSalaryVal;
+    bonusFieldVal = 0;
+    fundFieldVal = 0;
     if (elCredit) elCredit.readOnly = true;
 
   } else if (category === 'Full Time Bonus' || category === 'Part Time Bonus') {
-    // 🎯 ခ။ Bonus ထုတ်ပေးခြင်း: စုဆောင်းရရှိပြီးသမျှ Bonus အားလုံးကို တစ်ခါတည်း အပြေအကျေ အကုန်ထုတ်ပေးသည်
-    creditVal = accruedBonus > 0 ? accruedBonus : bonusAmt;
-    bonusFieldVal = creditVal;
-    fundFieldVal = 0; // Bonus သီးသန့် ထုတ်ပေးခြင်းဖြစ်၍ Fund မပါဝင်ပါ
+    // 🎯 Bonus ထုတ်ပေးခြင်း: Credit တွင် ထုတ်ပေးငွေထည့်ပြီး Unpaid Bonus Input တွင် 0 ထားမည် (Backend မှ -creditVal ဖြင့် နှုတ်သိမ်းပေးမည်)
+    creditVal = isPartTime ? 0 : (accruedBonus > 0 ? accruedBonus : bonusAmt);
+    bonusFieldVal = 0;
+    fundFieldVal = 0;
 
-    if (accruedBonus <= 0) {
+    if (!isPartTime && accruedBonus <= 0) {
       if (typeof showToast === 'function') showToast("WARNING", "ဤဝန်ထမ်းတွင် ထုတ်ယူရန် စုဆောင်းထားသော Bonus လက်ကျန် မရှိသေးပါ။");
     }
-
-    // လိုအပ်ပါက လက်ကျန်ထဲမှ တစ်စိတ်တစ်ပိုင်းသာ ခွဲထုတ်နိုင်ရန် readOnly ဖြုတ်ပေးသည်
     if (elCredit) elCredit.readOnly = false;
 
   } else if (category === 'Full Time Fund' || category === 'Part Time Fund') {
-    // 🎯 ဂ။ Fund ထုတ်ပေးခြင်း: စုဆောင်းရရှိပြီးသမျှ Fund အားလုံးကို တစ်ခါတည်း အပြေအကျေ အကုန်ထုတ်ပေးသည်
-    creditVal = accruedFund > 0 ? accruedFund : fundAmt;
-    fundFieldVal = creditVal;
-    bonusFieldVal = 0; // Fund သီးသန့် ထုတ်ပေးခြင်းဖြစ်၍ Bonus မပါဝင်ပါ
+    // 🎯 Fund ထုတ်ပေးခြင်း: Credit တွင် ထုတ်ပေးငွေထည့်ပြီး Unpaid Fund Input တွင် 0 ထားမည် (Backend မှ -creditVal ဖြင့် နှုတ်သိမ်းပေးမည်)
+    creditVal = isPartTime ? 0 : (accruedFund > 0 ? accruedFund : fundAmt);
+    bonusFieldVal = 0;
+    fundFieldVal = 0;
 
-    if (accruedFund <= 0) {
+    if (!isPartTime && accruedFund <= 0) {
       if (typeof showToast === 'function') showToast("WARNING", "ဤဝန်ထမ်းတွင် ထုတ်ယူရန် စုဆောင်းထားသော Fund လက်ကျန် မရှိသေးပါ။");
     }
-
     if (elCredit) elCredit.readOnly = false;
   }
 
@@ -757,17 +774,28 @@ async function saveHrPayrollForm(e) {
   const currentAcademic = typeof window.getCurrentAcademicYear === 'function' ? window.getCurrentAcademicYear(entryDate) : '2026-2027';
   const dynamicFy = `FY ${currentAcademic}`;
 
+  const isPartTimeCat = categoryVal.toLowerCase().includes('part time');
+  const isFullTimeSalary = categoryVal === 'Full Time Salary';
+
+  // Full Time Salary ဖြစ်မှသာ unpaidBonus/unpaidFund တန်ဖိုး ပို့မည် (Bonus/Fund Payout ကို Backend မှ -creditVal ဖြင့် တွက်သိမ်းမည်)
+  const payloadUnpaidBonus = (isFullTimeSalary && !isPartTimeCat && !isNonStaffCategory)
+    ? Math.abs(parseFloat(document.getElementById('hr-pay-unpaid-bonus')?.value || 0))
+    : 0;
+  const payloadUnpaidFund = (isFullTimeSalary && !isPartTimeCat && !isNonStaffCategory)
+    ? Math.abs(parseFloat(document.getElementById('hr-pay-unpaid-fund')?.value || 0))
+    : 0;
+
   const payload = {
     bookName: 'HR Payroll Exp Book',
     uniqueId: document.getElementById('hr-pay-uniqueId')?.value || '',
     date: entryDate,
     category: categoryVal,
-    staffId: formattedStaffId, // 🎯 Formatted Staff ID ပို့ပေးသည်
+    staffId: formattedStaffId,
     method: document.getElementById('hr-pay-method')?.value || 'Cash',
     debit: debitVal,
     credit: creditVal,
-    unpaidBonus: parseFloat(document.getElementById('hr-pay-unpaid-bonus')?.value || 0),
-    unpaidFund: parseFloat(document.getElementById('hr-pay-unpaid-fund')?.value || 0),
+    unpaidBonus: payloadUnpaidBonus,
+    unpaidFund: payloadUnpaidFund,
     description: document.getElementById('hr-pay-description')?.value || '',
     fy: dynamicFy
   };
@@ -809,6 +837,10 @@ function editHrPayrollEntry(uniqueId) {
     return;
   }
 
+  const catLower = String(row.category || '').toLowerCase();
+  const isFullTimeSalaryRow = (catLower === 'full time salary');
+  const isNonStaffRow = ['Bank Interest', 'Other', 'Opening', 'Closing', 'Transfer'].includes(row.category);
+
   openAddModalHrPayroll();
 
   const elId = document.getElementById('hr-pay-uniqueId');
@@ -826,19 +858,25 @@ function editHrPayrollEntry(uniqueId) {
   const elDeb = document.getElementById('hr-pay-debit');
   if (elDeb) elDeb.value = row.debit || 0;
 
-  const elCred = document.getElementById('hr-pay-credit');
-  if (elCred) elCred.value = row.credit || 0;
+  if (elCred) {
+    elCred.readOnly = (row.category === 'Bank Interest');
+    elCred.classList.toggle('cursor-not-allowed', row.category === 'Bank Interest');
+  }
 
   const elBonus = document.getElementById('hr-pay-unpaid-bonus');
-  if (elBonus) elBonus.value = row.unpaid_bonus ?? row.unpaidBonus ?? 0;
+  if (elBonus) elBonus.value = isFullTimeSalaryRow ? Math.abs(Number(row.unpaid_bonus ?? row.unpaidBonus ?? 0)) : 0;
 
   const elFund = document.getElementById('hr-pay-unpaid-fund');
-  if (elFund) elFund.value = row.unpaid_fund ?? row.unpaidFund ?? 0;
+  if (elFund) elFund.value = isFullTimeSalaryRow ? Math.abs(Number(row.unpaid_fund ?? row.unpaidFund ?? 0)) : 0;
 
   const elStaffId = document.getElementById('hr-pay-staff-id');
   if (elStaffId) {
+    elStaffId.disabled = isNonStaffRow;
+    elStaffId.required = !isNonStaffRow;
+    elStaffId.classList.toggle('opacity-40', isNonStaffRow);
+    elStaffId.classList.toggle('cursor-not-allowed', isNonStaffRow);
     const matchId = String(row.description || '').match(/(?:FID|PID)\s*0*(\d+)/i);
-    elStaffId.value = row.staff_id || row.staffId || (matchId ? matchId[1] : '');
+    elStaffId.value = isNonStaffRow ? '' : (row.staff_id || row.staffId || (matchId ? matchId[1] : ''));
   }
 
   const elDesc = document.getElementById('hr-pay-description');
