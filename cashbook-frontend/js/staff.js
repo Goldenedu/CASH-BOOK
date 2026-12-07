@@ -255,7 +255,11 @@ async function loadStaffData(useCache = false) {
             maleCount++;
           }
 
-          netPayroll += Number(item.total_net_amt ?? item.totalNetAmt ?? item.total_salary ?? item.totalSalary ?? 0);
+          if (gStaffCategory === 'Part Time') {
+            netPayroll += Number(item.total_salary ?? item.totalSalary ?? 0);
+          } else {
+            netPayroll += Number(item.total_net_amt ?? item.totalNetAmt ?? item.total_salary ?? item.totalSalary ?? 0);
+          }
         }
       });
 

@@ -120,7 +120,10 @@ export async function getStaffData(db, body, userSession) {
 
       if (!isInactive) {
         activeCount++;
-        const rowNet = Number(item.total_net_amt ?? item.totalNetAmt ?? item.total_salary ?? item.totalSalary ?? 0);
+        // 🎯 FIX: Part Time Staff အတွက် Total Salary ဖြင့်သာ တွက်ချက်မည်
+        const rowNet = isPartTime
+          ? Number(item.total_salary ?? item.totalSalary ?? 0)
+          : Number(item.total_net_amt ?? item.totalNetAmt ?? item.total_salary ?? item.totalSalary ?? 0);
         totalNetAmt += rowNet;
 
         const gender = (item.gender || 'Male').toLowerCase();
@@ -505,11 +508,32 @@ export async function saveHrPayrollForm(db, userSession, body) {
 
     const debitVal = parseFloat(body.debit || 0);
     const creditVal = parseFloat(body.credit || 0);
+    const catLower = String(category || '').toLowerCase();
+    const isPartTimeCat = catLower.includes('part time');
+    const isFullTimeCat = catLower.includes('full time') && !isPartTimeCat;
 
-    const unpaidBonus = parseFloat(body.unpaidBonus || 0);
-    const unpaidFund = parseFloat(body.unpaidFund || 0);
+    // 🎯 FIX: Full Time အတွက်သာ Bonus/Fund တွက်ချက်မည်
+    // - Full Time Salary -> (+unpaidBonus, +unpaidFund)
+    // - Full Time Bonus Payout -> (-creditVal, 0) [Dashboard & Financial Report တွင် နှုတ်ပေးစေရန်]
+    // - Full Time Fund Payout  -> (0, -creditVal) [Dashboard & Financial Report တွင် နှုတ်ပေးစေရန်]
+    // - Part Time & Non-Staff  -> (0, 0) လုံးဝ မပေးပါ
+    let dbUnpaidBonus = 0;
+    let dbUnpaidFund = 0;
 
-    // 🎯 D1 SCHEMA: staff_id column အသစ် ထည့်သွင်းသိမ်းဆည်းခြင်း (17 Question Marks)
+    if (isFullTimeCat && !isNonStaffCategory) {
+      if (catLower.includes('salary')) {
+        dbUnpaidBonus = Math.abs(parseFloat(body.unpaidBonus || 0));
+        dbUnpaidFund = Math.abs(parseFloat(body.unpaidFund || 0));
+      } else if (catLower.includes('bonus')) {
+        dbUnpaidBonus = creditVal > 0 ? -Math.abs(creditVal) : 0;
+        dbUnpaidFund = 0;
+      } else if (catLower.includes('fund')) {
+        dbUnpaidBonus = 0;
+        dbUnpaidFund = creditVal > 0 ? -Math.abs(creditVal) : 0;
+      }
+    }
+
+    // 🎯 D1 SCHEMA: staff_id column အသစ် ထည့်သွင်းသိမ်းဆည်းခြင်း
     const sqlVerb = isMigration ? "INSERT OR REPLACE INTO" : "INSERT INTO";
     const expenseStmt = db.prepare(`${sqlVerb} payroll (
       no, date, category, staff_id, description, method, debit, credit, balances,
@@ -517,20 +541,23 @@ export async function saveHrPayrollForm(db, userSession, body) {
       created_by, created_at, uniqueid
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?)`).bind(
       newNo, dateStr, category, dbStaffId, body.description || '', body.method || 'Cash',
-      debitVal, creditVal, unpaidBonus, unpaidFund,
+      debitVal, creditVal, dbUnpaidBonus, dbUnpaidFund,
       body.transfer || '', vrNoVal, myVal, fy,
       'HR Payroll Exp Book', userSession?.name || 'Admin', uniqueid
     );
 
     const batchStatements = [expenseStmt];
 
-    if (!isMigration && targetStaffId) {
+    // 🛡️ Full Time Staff စာရင်းဖြစ်မှသာ staff_fulltime ၏ unpaid_bonus / unpaid_fund ကို Update လုပ်မည်
+    if (!isMigration && isFullTimeCat && !isNonStaffCategory && targetStaffId) {
       const staffRow = await db.prepare("SELECT id, unpaid_bonus, unpaid_fund, bonus, fund FROM staff_fulltime WHERE staff_id = ? LIMIT 1").bind(targetStaffId).first();
 
       if (staffRow) {
         if (category === 'Full Time Salary') {
-          const newUnpaidBonus = (parseFloat(staffRow.unpaid_bonus || 0)) + parseFloat(staffRow.bonus || 0);
-          const newUnpaidFund = (parseFloat(staffRow.unpaid_fund || 0)) + parseFloat(staffRow.fund || 0);
+          const bonusToAdd = dbUnpaidBonus > 0 ? dbUnpaidBonus : parseFloat(staffRow.bonus || 0);
+          const fundToAdd = dbUnpaidFund > 0 ? dbUnpaidFund : parseFloat(staffRow.fund || 0);
+          const newUnpaidBonus = parseFloat(staffRow.unpaid_bonus || 0) + bonusToAdd;
+          const newUnpaidFund = parseFloat(staffRow.unpaid_fund || 0) + fundToAdd;
           batchStatements.push(
             db.prepare(`UPDATE staff_fulltime SET unpaid_bonus = ?, unpaid_fund = ? WHERE id = ?`).bind(newUnpaidBonus, newUnpaidFund, staffRow.id)
           );
@@ -552,7 +579,8 @@ export async function saveHrPayrollForm(db, userSession, body) {
 
     await db.batch(batchStatements);
 
-    await recalculateLedgerBalances(db, 'payroll', fy, dateStr);
+    // ⚡ Incremental Recalc (no နှင့် balances အတိအကျ ပြန်တွက်ပေးခြင်း)
+    await recalculateLedgerBalances(db, 'payroll', fy, dateStr, { fromNo: newNo });
 
     return {
       success: true,
