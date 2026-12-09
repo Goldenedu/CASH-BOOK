@@ -1,22 +1,18 @@
 /**
  * ==============================================================================
- * GOLDEN ERP SYSTEM - DASHBOARD HANDLER (CLOUDFLARE D1 - PHASE 4.2 QUOTA-SHIELD)
+ * GOLDEN ERP SYSTEM - DASHBOARD HANDLER (CLOUDFLARE D1 - PHASE 4.2 V2 FULL META)
  * File: handlers-dashboard.js (Location: cashbook-api/handlers-dashboard.js)
  * 💡 Features:
- *   - 🚀 37 Separate Queries -> 15 Batched Queries in 1 Single D1 Round-Trip (`db.batch`)
- *   - ⚡ 2-Row Materialized Read for `income` & `student_money` via `ledger_meta_stats` (with fail-safe fallback)
- *   - 🔄 Single-Pass Table Scans: `bank` (3->1), `cash` (3->1), `office` (5->1), `kitchen` (3->1), `payroll` (5->1)
- *   - 🧮 SQL-Side Demographics Aggregation (Zero full-row JS transfer; autoDetectGender fallback ONLY if unknown gender > 0)
- *   - 🎯 Index-Only `WHERE fy = ?` COUNT(id) for Cashier Sub-Ledgers & Master Tables
- *   - 💯 100% Identical Response Shape & Accounting Logic (Zero Breaking Changes)
+ *   - 🎯 100% FY-SCOPED BALANCES: Bank/Cash/Office/Kitchen/Payroll Balances match
+ *     Bank Page, Cash Page, Expense Pages & Settings Balances Control to the exact Kyat!
+ *   - 🛡️ STRICT SEPARATION: `Total Income` comes ONLY from `income` table (`student_money` NEVER added)
+ *   - 🚀 POWERED BY `ledger_meta_stats`: Reads 11 ledger stats in 1 single query (with automatic fallback)
+ *   - 🧮 SQL-Side Demographics Aggregation + 1-Wave `db.batch()`
  * ==============================================================================
  */
 
 import { normalizeFyClean, getCurrentAcademicYear, autoDetectGender } from './utils.js';
 
-/**
- * 💡 Fallback Gender Detector (Runs ONLY when rows have empty/unknown `gender` in D1)
- */
 function countUnknownGenderRows(rows = []) {
   let m = 0, f = 0;
   rows.forEach(r => {
@@ -28,50 +24,54 @@ function countUnknownGenderRows(rows = []) {
   return { m, f };
 }
 
-/**
- * 💡 Fetch Dashboard Executive Summary & Analytics Data (Phase 4.2 Ultra-Optimized)
- */
 export async function getDashboardData(db, body) {
   try {
     const activeFy = normalizeFyClean(body.fy || getCurrentAcademicYear());
     const fyPrefixed = `FY ${activeFy}`;
 
     // =========================================================================
-    // 🚀 WAVE 1: 15 QUERIES IN ONE SINGLE ATOMIC `db.batch()` ROUND-TRIP
+    // 🚀 WAVE 1: 11 QUERIES IN ONE SINGLE `db.batch()` ROUND-TRIP
     // =========================================================================
     const batchResults = await db.batch([
-      // [0] Materialized Stats for `income` & `student_money` (2 Rows Read vs ~21,000 Rows!)
+      // [0] Materialized Stats for ALL Main + Cashier Ledgers + Student Money count (<= 12 rows!)
       db.prepare(`
         SELECT table_name, total_rows, total_debit, total_credit
         FROM ledger_meta_stats
-        WHERE (table_name = 'income' AND fy = ?)
+        WHERE (table_name IN ('income', 'bank', 'cash', 'office', 'kitchen', 'payroll', 'ca_bank', 'ca_cash', 'ca_office', 'ca_kitchen', 'ca_payroll') AND fy = ?)
            OR (table_name = 'student_money' AND fy = ?)
       `).bind(fyPrefixed, activeFy),
 
-      // [1] BANK (Single Pass: FY Count + All-Time Balance + Bank Loan)
+      // [1] Check if Wave-2 (10-table) Meta Migration has been backfilled (1 row seek)
+      db.prepare(`
+        SELECT 1 as ok FROM ledger_meta_stats
+        WHERE table_name IN ('bank', 'cash', 'office', 'kitchen', 'payroll')
+        LIMIT 1
+      `),
+
+      // [2] BANK (Active FY Balance + Bank Loan)
       db.prepare(`
         SELECT
-          COALESCE(SUM(CASE WHEN fy IN (?, ?) THEN 1 ELSE 0 END), 0) as fyCnt,
-          COALESCE(SUM(debit - credit), 0) as allBal,
+          COALESCE(SUM(CASE WHEN fy = ? THEN 1 ELSE 0 END), 0) as fyCnt,
+          COALESCE(SUM(CASE WHEN fy = ? THEN (debit - credit) ELSE 0 END), 0) as fyBal,
           COALESCE(SUM(CASE WHEN LOWER(COALESCE(category, '')) LIKE '%loan%' THEN (debit - credit) ELSE 0 END), 0) as loanBal
         FROM bank
-      `).bind(activeFy, fyPrefixed),
+      `).bind(fyPrefixed, fyPrefixed),
 
-      // [2] CASH (Single Pass: FY Count + All-Time Balance + Cash Loan)
+      // [3] CASH (Active FY Balance + Cash Loan)
       db.prepare(`
         SELECT
-          COALESCE(SUM(CASE WHEN fy IN (?, ?) THEN 1 ELSE 0 END), 0) as fyCnt,
-          COALESCE(SUM(debit - credit), 0) as allBal,
+          COALESCE(SUM(CASE WHEN fy = ? THEN 1 ELSE 0 END), 0) as fyCnt,
+          COALESCE(SUM(CASE WHEN fy = ? THEN (debit - credit) ELSE 0 END), 0) as fyBal,
           COALESCE(SUM(CASE WHEN LOWER(COALESCE(category, '')) LIKE '%loan%' THEN (debit - credit) ELSE 0 END), 0) as loanBal
         FROM cash
-      `).bind(activeFy, fyPrefixed),
+      `).bind(fyPrefixed, fyPrefixed),
 
-      // [3] OFFICE (Single Pass: FY Count + FY Exp + All-Time Balance + Liabilities + 3 Receivables)
+      // [4] OFFICE (Active FY Balance/Exp + Liabilities + 3 Receivables)
       db.prepare(`
         SELECT
-          COALESCE(SUM(CASE WHEN fy IN (?, ?) THEN 1 ELSE 0 END), 0) as fyCnt,
-          COALESCE(SUM(CASE WHEN fy IN (?, ?) THEN credit ELSE 0 END), 0) as fyExp,
-          COALESCE(SUM(debit - credit), 0) as allBal,
+          COALESCE(SUM(CASE WHEN fy = ? THEN 1 ELSE 0 END), 0) as fyCnt,
+          COALESCE(SUM(CASE WHEN fy = ? THEN credit ELSE 0 END), 0) as fyExp,
+          COALESCE(SUM(CASE WHEN fy = ? THEN (debit - credit) ELSE 0 END), 0) as fyBal,
           COALESCE(SUM(COALESCE(liabilities, 0)), 0) as allLiab,
           COALESCE(SUM(CASE WHEN LOWER(COALESCE(category, '')) LIKE '%snack%' THEN (credit - debit) ELSE 0 END), 0) as advSnack,
           COALESCE(SUM(CASE WHEN LOWER(COALESCE(category, '')) LIKE '%unif%' THEN (credit - debit) ELSE 0 END), 0) as advUniform,
@@ -81,43 +81,27 @@ export async function getDashboardData(db, body) {
              AND LOWER(COALESCE(category, '')) NOT LIKE '%unif%'
             THEN (credit - debit) ELSE 0 END), 0) as othersAdv
         FROM office
-      `).bind(activeFy, fyPrefixed, activeFy, fyPrefixed),
+      `).bind(fyPrefixed, fyPrefixed, fyPrefixed),
 
-      // [4] KITCHEN (Single Pass: FY Count + FY Exp + All-Time Balance)
+      // [5] PAYROLL (Active FY Balance/Exp + HR Unpaid Bonus/Fund + Bank Interest/Other)
       db.prepare(`
         SELECT
-          COALESCE(SUM(CASE WHEN fy IN (?, ?) THEN 1 ELSE 0 END), 0) as fyCnt,
-          COALESCE(SUM(CASE WHEN fy IN (?, ?) THEN credit ELSE 0 END), 0) as fyExp,
-          COALESCE(SUM(debit - credit), 0) as allBal
-        FROM kitchen
-      `).bind(activeFy, fyPrefixed, activeFy, fyPrefixed),
-
-      // [5] PAYROLL (Single Pass: FY Count + FY Exp + All-Time Balance + HR Unpaid Bonus/Fund + Bank Interest/Other)
-      db.prepare(`
-        SELECT
-          COALESCE(SUM(CASE WHEN fy IN (?, ?) THEN 1 ELSE 0 END), 0) as fyCnt,
-          COALESCE(SUM(CASE WHEN fy IN (?, ?) THEN credit ELSE 0 END), 0) as fyExp,
-          COALESCE(SUM(debit - credit), 0) as allBal,
+          COALESCE(SUM(CASE WHEN fy = ? THEN 1 ELSE 0 END), 0) as fyCnt,
+          COALESCE(SUM(CASE WHEN fy = ? THEN credit ELSE 0 END), 0) as fyExp,
+          COALESCE(SUM(CASE WHEN fy = ? THEN (debit - credit) ELSE 0 END), 0) as fyBal,
           COALESCE(SUM(COALESCE(unpaid_bonus, 0) + COALESCE(unpaid_fund, 0)), 0) as hrUnpaidTotal,
           COALESCE(SUM(CASE
             WHEN category = 'Bank Interest' THEN debit
             WHEN category = 'Other' THEN (debit - credit)
             ELSE 0 END), 0) as hrBankInterestAndOther
         FROM payroll
-      `).bind(activeFy, fyPrefixed, activeFy, fyPrefixed),
+      `).bind(fyPrefixed, fyPrefixed, fyPrefixed),
 
-      // [6..10] CASHIER SUB-LEDGERS (Index-Only COUNT via idx_ca_*_fy_no_id)
-      db.prepare(`SELECT COUNT(id) as cnt FROM ca_bank WHERE fy = ?`).bind(fyPrefixed),
-      db.prepare(`SELECT COUNT(id) as cnt FROM ca_cash WHERE fy = ?`).bind(fyPrefixed),
-      db.prepare(`SELECT COUNT(id) as cnt FROM ca_office WHERE fy = ?`).bind(fyPrefixed),
-      db.prepare(`SELECT COUNT(id) as cnt FROM ca_kitchen WHERE fy = ?`).bind(fyPrefixed),
-      db.prepare(`SELECT COUNT(id) as cnt FROM ca_payroll WHERE fy = ?`).bind(fyPrefixed),
-
-      // [11] PROMOTION & UNIFORM MASTER COUNTS
+      // [6] PROMOTION & [7] UNIFORM MASTER COUNTS
       db.prepare(`SELECT COUNT(id) as cnt FROM promotion WHERE fy = ?`).bind(activeFy),
       db.prepare(`SELECT COUNT(product_id) as cnt FROM uniform_ledger`),
 
-      // [13] STUDENT (Single Pass: Total FY Count + Active Gender Counts in SQL!)
+      // [8] STUDENT (Single Pass: Total FY Count + Active Gender Counts in SQL)
       db.prepare(`
         SELECT
           COUNT(id) as totalCnt,
@@ -134,7 +118,7 @@ export async function getDashboardData(db, body) {
         WHERE fy = ?
       `).bind(activeFy),
 
-      // [14] STAFF FULL-TIME (Single Pass: Active Count + Gender Counts in SQL!)
+      // [9] STAFF FULL-TIME (Single Pass: Active Count + Gender Counts)
       db.prepare(`
         SELECT
           COUNT(id) as activeCnt,
@@ -148,7 +132,7 @@ export async function getDashboardData(db, body) {
         WHERE status = 'Active' AND COALESCE(resigned_date, '') = ''
       `),
 
-      // [15] STAFF PART-TIME (Single Pass: Active Count + Gender Counts in SQL!)
+      // [10] STAFF PART-TIME (Single Pass: Active Count + Gender Counts)
       db.prepare(`
         SELECT
           COUNT(id) as activeCnt,
@@ -165,14 +149,22 @@ export async function getDashboardData(db, body) {
 
     const firstRow = (idx) => (batchResults[idx]?.results?.[0] || {});
 
-    // 1. Parse Materialized Meta Stats (`income` & `student_money`) with Safe Fallback
+    // 1. Parse Materialized Meta Map
     const metaRows = batchResults[0]?.results || [];
-    const incMeta = metaRows.find(r => r.table_name === 'income');
-    const stmMeta = metaRows.find(r => r.table_name === 'student_money');
+    const metaMap = new Map(metaRows.map(r => [r.table_name, r]));
+    const hasWave2Meta = Boolean(firstRow(1).ok);
 
+    const incMeta = metaMap.get('income');
+    const stmMeta = metaMap.get('student_money');
+    const kitMeta = metaMap.get('kitchen');
+
+    // 🛡️ STRICT SEPARATION: Total Income = `income` table ONLY (NEVER includes `student_money`)
     let totalIncome = 0;
     let incCnt = 0;
     let stmCnt = 0;
+
+    let kitCnt = 0, kitExp = 0, kitchenBal = 0;
+    let caBankCnt = 0, caCashCnt = 0, caOffCnt = 0, caKitCnt = 0, caPayCnt = 0;
 
     const fallbackTasks = [];
     const fallbackTags = [];
@@ -196,10 +188,33 @@ export async function getDashboardData(db, body) {
       );
     }
 
-    // 2. Parse Demographics & Check if ANY Rows Have Empty/Unknown Gender (Usually 0!)
-    const stuRow = firstRow(13);
-    const ftRow = firstRow(14);
-    const ptRow = firstRow(15);
+    // Kitchen & 5 Cashier Books: Read 0 rows from source tables once Wave-2 Meta SQL is applied!
+    if (hasWave2Meta) {
+      kitCnt = parseInt(kitMeta?.total_rows || 0, 10);
+      kitExp = parseFloat(kitMeta?.total_credit || 0);
+      kitchenBal = parseFloat(kitMeta?.total_debit || 0) - parseFloat(kitMeta?.total_credit || 0);
+
+      caBankCnt = parseInt(metaMap.get('ca_bank')?.total_rows || 0, 10);
+      caCashCnt = parseInt(metaMap.get('ca_cash')?.total_rows || 0, 10);
+      caOffCnt = parseInt(metaMap.get('ca_office')?.total_rows || 0, 10);
+      caKitCnt = parseInt(metaMap.get('ca_kitchen')?.total_rows || 0, 10);
+      caPayCnt = parseInt(metaMap.get('ca_payroll')?.total_rows || 0, 10);
+    } else {
+      fallbackTags.push('kitchen', 'ca_bank', 'ca_cash', 'ca_office', 'ca_kitchen', 'ca_payroll');
+      fallbackTasks.push(
+        db.prepare(`SELECT COUNT(id) as fyCnt, COALESCE(SUM(credit), 0) as fyExp, COALESCE(SUM(debit - credit), 0) as fyBal FROM kitchen WHERE fy = ?`).bind(fyPrefixed),
+        db.prepare(`SELECT COUNT(id) as cnt FROM ca_bank WHERE fy = ?`).bind(fyPrefixed),
+        db.prepare(`SELECT COUNT(id) as cnt FROM ca_cash WHERE fy = ?`).bind(fyPrefixed),
+        db.prepare(`SELECT COUNT(id) as cnt FROM ca_office WHERE fy = ?`).bind(fyPrefixed),
+        db.prepare(`SELECT COUNT(id) as cnt FROM ca_kitchen WHERE fy = ?`).bind(fyPrefixed),
+        db.prepare(`SELECT COUNT(id) as cnt FROM ca_payroll WHERE fy = ?`).bind(fyPrefixed)
+      );
+    }
+
+    // 2. Parse Demographics & Check for Unknown Gender Rows
+    const stuRow = firstRow(8);
+    const ftRow = firstRow(9);
+    const ptRow = firstRow(10);
 
     const stuCnt = parseInt(stuRow.totalCnt || 0, 10);
     let stuTotal = parseInt(stuRow.activeCnt || 0, 10);
@@ -254,17 +269,26 @@ export async function getDashboardData(db, body) {
       );
     }
 
-    // Only runs if meta stats missing or unknown genders exist (Normally 0 extra queries!)
     if (fallbackTasks.length > 0) {
       const fbResults = await db.batch(fallbackTasks);
       fallbackTags.forEach((tag, i) => {
         const resRows = fbResults[i]?.results || [];
+        const r0 = resRows[0] || {};
         if (tag === 'income') {
-          incCnt = parseInt(resRows[0]?.cnt || 0, 10);
-          totalIncome = parseFloat(resRows[0]?.total || 0);
+          incCnt = parseInt(r0.cnt || 0, 10);
+          totalIncome = parseFloat(r0.total || 0);
         } else if (tag === 'student_money') {
-          stmCnt = parseInt(resRows[0]?.cnt || 0, 10);
-        } else if (tag === 'stuUnknown') {
+          stmCnt = parseInt(r0.cnt || 0, 10);
+        } else if (tag === 'kitchen') {
+          kitCnt = parseInt(r0.fyCnt || 0, 10);
+          kitExp = parseFloat(r0.fyExp || 0);
+          kitchenBal = parseFloat(r0.fyBal || 0);
+        } else if (tag === 'ca_bank') caBankCnt = parseInt(r0.cnt || 0, 10);
+        else if (tag === 'ca_cash') caCashCnt = parseInt(r0.cnt || 0, 10);
+        else if (tag === 'ca_office') caOffCnt = parseInt(r0.cnt || 0, 10);
+        else if (tag === 'ca_kitchen') caKitCnt = parseInt(r0.cnt || 0, 10);
+        else if (tag === 'ca_payroll') caPayCnt = parseInt(r0.cnt || 0, 10);
+        else if (tag === 'stuUnknown') {
           const c = countUnknownGenderRows(resRows);
           stuMale += c.m; stuFemale += c.f;
         } else if (tag === 'ftUnknown') {
@@ -277,29 +301,21 @@ export async function getDashboardData(db, body) {
       });
     }
 
-    // 3. Extract Single-Pass Ledger Aggregations
-    const bankRow = firstRow(1);
-    const cashRow = firstRow(2);
-    const officeRow = firstRow(3);
-    const kitchenRow = firstRow(4);
+    // 3. Extract Active-FY Balances & Financials (100% Matched with Bank/Cash/Office/Kitchen/Payroll Pages & Settings!)
+    const bankRow = firstRow(2);
+    const cashRow = firstRow(3);
+    const officeRow = firstRow(4);
     const payrollRow = firstRow(5);
 
     const bankCnt = parseInt(bankRow.fyCnt || 0, 10);
     const cashCnt = parseInt(cashRow.fyCnt || 0, 10);
     const offCnt = parseInt(officeRow.fyCnt || 0, 10);
-    const kitCnt = parseInt(kitchenRow.fyCnt || 0, 10);
     const payCnt = parseInt(payrollRow.fyCnt || 0, 10);
 
-    const caBankCnt = parseInt(firstRow(6).cnt || 0, 10);
-    const caCashCnt = parseInt(firstRow(7).cnt || 0, 10);
-    const caOffCnt = parseInt(firstRow(8).cnt || 0, 10);
-    const caKitCnt = parseInt(firstRow(9).cnt || 0, 10);
-    const caPayCnt = parseInt(firstRow(10).cnt || 0, 10);
-    const promoCnt = parseInt(firstRow(11).cnt || 0, 10);
-    const uniCnt = parseInt(firstRow(12).cnt || 0, 10);
+    const promoCnt = parseInt(firstRow(6).cnt || 0, 10);
+    const uniCnt = parseInt(firstRow(7).cnt || 0, 10);
 
     const offExp = parseFloat(officeRow.fyExp || 0);
-    const kitExp = parseFloat(kitchenRow.fyExp || 0);
     const payExp = parseFloat(payrollRow.fyExp || 0);
     const totalExpense = offExp + kitExp + payExp;
     const netProfit = totalIncome - totalExpense;
@@ -308,11 +324,11 @@ export async function getDashboardData(db, body) {
       caBankCnt + caCashCnt + caOffCnt + caKitCnt + caPayCnt +
       stuCnt + promoCnt + uniCnt + ftTotal + ptTotal;
 
-    const bankBal = parseFloat(bankRow.allBal || 0);
-    const cashBal = parseFloat(cashRow.allBal || 0);
-    const officeBal = parseFloat(officeRow.allBal || 0);
-    const kitchenBal = parseFloat(kitchenRow.allBal || 0);
-    const payrollBal = parseFloat(payrollRow.allBal || 0);
+    // 🎯 FIX: Active-FY Scoped Balances (Matches Bank Page, Cash Page, Expense Pages & Settings 100%)
+    const bankBal = parseFloat(bankRow.fyBal || 0);
+    const cashBal = parseFloat(cashRow.fyBal || 0);
+    const officeBal = parseFloat(officeRow.fyBal || 0);
+    const payrollBal = parseFloat(payrollRow.fyBal || 0);
 
     const bankLoan = parseFloat(bankRow.loanBal || 0);
     const cashLoan = parseFloat(cashRow.loanBal || 0);

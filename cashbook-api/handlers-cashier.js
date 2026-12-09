@@ -1,11 +1,13 @@
 /**
  * ==============================================================================
- * GOLDEN ERP SYSTEM - CASHIER SUB-LEDGER HANDLER (CLOUDFLARE D1)
- * File: handlers-cashier.js  
- * 💡 Features: Refactored with utils.js for DRY Principle,
- *              🚀 OPTIMIZED: Aggregations natively in SQL (SUM/COUNT), Avoided SELECT *
- *              🚀 ULTRA-OPTIMIZED: Prevented Full Table Scans. Replaced OR with IN().
- *              🚀 PHASE 1 (INCREMENTAL RECALC): Passed fromDate to cut 95% of row reads
+ * GOLDEN ERP SYSTEM - CASHIER SUB-LEDGER HANDLER (CLOUDFLARE D1 - WAVE 2)
+ * File: handlers-cashier.js (Location: cashbook-api/handlers-cashier.js)
+ * 💡 Features:
+ *   - 🚀 1-Row Materialized KPI Stats & Count via `ledger_meta_stats` (with fail-safe fallback)
+ *   - ⚡ Index-Only Pagination (`WHERE fy = ? ORDER BY no DESC, id DESC`, Zero Temp B-Tree Sort)
+ *   - 🔍 Single-Pass Filtered Search (`COUNT(*) OVER()`)
+ *   - 🎯 Exact `{ fromNo }` Incremental Recalc on Save / Edit / FY-Change / Transfer-Change / Delete
+ *   - 🛡️ 100% Preserved Features: Today Income Feed, Linked Transfers, `no`/`vr_no` Preservation, Idempotency
  * ==============================================================================
  */
 
@@ -73,7 +75,52 @@ function getCashierMeta(rawBook) {
 }
 
 /**
- * 💡 Cashier Target Transfer Statement Factory (Preserves `no` & `vr_no` on Edit)
+ * 🚀 1-Row Materialized Stats Reader (Fail-Safe Fallback)
+ */
+async function readCashierMetaStats(db, tableName, isAllFy, activeFy) {
+  try {
+    if (!isAllFy) {
+      const row = await db.prepare(
+        `SELECT total_rows, total_debit, total_credit FROM ledger_meta_stats WHERE table_name = ? AND fy = ?`
+      ).bind(tableName, activeFy).first();
+      if (row) {
+        return {
+          found: true,
+          totalRows: parseInt(row.total_rows || 0, 10),
+          totalIncome: parseFloat(row.total_debit || 0),
+          totalExpense: parseFloat(row.total_credit || 0)
+        };
+      }
+      const anyStat = await db.prepare(
+        `SELECT 1 as ok FROM ledger_meta_stats WHERE table_name = ? LIMIT 1`
+      ).bind(tableName).first();
+      if (anyStat) {
+        return { found: true, totalRows: 0, totalIncome: 0, totalExpense: 0 };
+      }
+    } else {
+      const row = await db.prepare(`
+        SELECT COUNT(fy) as fyCnt,
+               COALESCE(SUM(total_rows), 0) as total_rows,
+               COALESCE(SUM(total_debit), 0) as total_debit,
+               COALESCE(SUM(total_credit), 0) as total_credit
+        FROM ledger_meta_stats
+        WHERE table_name = ?
+      `).bind(tableName).first();
+      if (row && parseInt(row.fyCnt || 0, 10) > 0) {
+        return {
+          found: true,
+          totalRows: parseInt(row.total_rows || 0, 10),
+          totalIncome: parseFloat(row.total_debit || 0),
+          totalExpense: parseFloat(row.total_credit || 0)
+        };
+      }
+    }
+  } catch (e) { }
+  return { found: false };
+}
+
+/**
+ * 💡 Cashier Target Transfer Statement Factory (Returns `{ stmt, targetNo }`)
  */
 async function createTargetCashierTransferStatement(db, body, sourceBookTitle, targetTable, targetPrefix, targetBookTitle, entryDate, my, normFy, createdBy, transferUid, preservedMeta = null) {
   const debit = parseFloat(body.debit || 0);
@@ -83,11 +130,11 @@ async function createTargetCashierTransferStatement(db, body, sourceBookTitle, t
   const targetCredit = debit;
 
   const targetVrNo = preservedMeta?.vrNo || await generateVoucherNo(db, targetTable, targetPrefix, entryDate);
-  const targetNo = preservedMeta?.no || await generateFyNo(db, targetTable, normFy);
+  const targetNo = preservedMeta?.no ? parseInt(preservedMeta.no, 10) : await generateFyNo(db, targetTable, normFy);
   const targetDesc = `[Transfer from ${sourceBookTitle}] ${body.description || ''}`.trim();
   const respPersonVal = body.respPerson || body.responsibility_person || '';
 
-  return db.prepare(`
+  const stmt = db.prepare(`
     INSERT INTO ${targetTable} (
       no, date, responsibility_person, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid
     ) VALUES (?, ?, ?, 'Transfer', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, datetime('now'), ?)
@@ -96,76 +143,89 @@ async function createTargetCashierTransferStatement(db, body, sourceBookTitle, t
     targetDebit, targetCredit, sourceBookTitle, targetVrNo, my, normFy,
     targetBookTitle, createdBy, transferUid
   );
+
+  return { stmt, targetNo };
 }
 
 /**
- * 💡 Fetch Cashier Sub-Ledger Data
+ * 💡 Fetch Cashier Sub-Ledger Data (Wave 2: 1-Row Meta Stats + Index-Only Pagination)
  */
 export async function getCashierData(db, body) {
   try {
     const rawBook = body.bookName || "CABank";
     const { tableName, bookTitle } = getCashierMeta(rawBook);
     const searchVal = String(body.searchVal || "").trim();
-    const page = parseInt(body.page || 1, 10);
-    const limit = parseInt(body.limit || 50, 10);
+    const page = Math.max(1, parseInt(body.page || 1, 10) || 1);
+    const limit = Math.min(2000, Math.max(1, parseInt(body.limit || 50, 10) || 50));
     const offset = (page - 1) * limit;
 
     const activeFy = normalizeFyStr(body.fy || `FY ${getCurrentAcademicYear()}`);
-    const fyClean = activeFy.replace(/^FY\s*/i, '');
-    const isAllFy = String(body.fy || '').toLowerCase() === 'all';
+    const isAllFy = String(body.fy || '').trim().toLowerCase() === 'all';
 
-    // 🚀 ULTRA-OPTIMIZATION: Scoped Stats by Fiscal Year (Zero Full-Table Scan)
-    let statsResult;
-    if (!isAllFy) {
-      statsResult = await db.prepare(`
-        SELECT 
-          COALESCE(SUM(debit), 0) as totalIncome,
-          COALESCE(SUM(credit), 0) as totalExpense
-        FROM ${tableName}
-        WHERE fy IN (?, ?)
-      `).bind(activeFy, fyClean).first();
+    // 🚀 1. Stats & Unfiltered Count via `ledger_meta_stats` (1 Row Read!)
+    let totalIncome = 0;
+    let totalExpense = 0;
+    let metaTotalRows = null;
+
+    const metaStats = await readCashierMetaStats(db, tableName, isAllFy, activeFy);
+    if (metaStats.found) {
+      totalIncome = metaStats.totalIncome;
+      totalExpense = metaStats.totalExpense;
+      metaTotalRows = metaStats.totalRows;
     } else {
-      statsResult = await db.prepare(`
-        SELECT 
-          COALESCE(SUM(debit), 0) as totalIncome,
-          COALESCE(SUM(credit), 0) as totalExpense
-        FROM ${tableName}
-      `).first();
+      const fallbackStats = !isAllFy
+        ? await db.prepare(`
+            SELECT COUNT(id) as cnt, COALESCE(SUM(debit), 0) as totalIncome, COALESCE(SUM(credit), 0) as totalExpense
+            FROM ${tableName} WHERE fy = ?
+          `).bind(activeFy).first()
+        : await db.prepare(`
+            SELECT COUNT(id) as cnt, COALESCE(SUM(debit), 0) as totalIncome, COALESCE(SUM(credit), 0) as totalExpense
+            FROM ${tableName}
+          `).first();
+
+      totalIncome = parseFloat(fallbackStats?.totalIncome || 0);
+      totalExpense = parseFloat(fallbackStats?.totalExpense || 0);
+      metaTotalRows = parseInt(fallbackStats?.cnt || 0, 10);
     }
 
-    const totalIncome = parseFloat(statsResult?.totalIncome || 0);
-    const totalExpense = parseFloat(statsResult?.totalExpense || 0);
     const balance = totalIncome - totalExpense;
 
-    let whereClauses = [];
-    let params = [];
+    const baseWhere = !isAllFy ? [`fy = ?`] : [];
+    const baseParams = !isAllFy ? [activeFy] : [];
+    const selectCols = `id, no, date, responsibility_person as respPerson, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, created_by, created_at, is_locked, uniqueid`;
 
-    // 🚀 Default Scoped by Active FY (Index Range Scan သာ ဖတ်စေခြင်း)
-    if (!isAllFy) {
-      whereClauses.push(`fy IN (?, ?)`);
-      params.push(activeFy, fyClean);
-    }
+    let rawRows = [];
+    let totalRows = 0;
 
-    if (searchVal) {
-      whereClauses.push(`(description LIKE ? OR category LIKE ? OR responsibility_person LIKE ? OR vr_no LIKE ? OR method LIKE ? OR transfer LIKE ? OR CAST(debit AS TEXT) LIKE ? OR CAST(credit AS TEXT) LIKE ?)`);
+    if (!searchVal) {
+      totalRows = metaTotalRows || 0;
+      const whereSql = baseWhere.length > 0 ? `WHERE ${baseWhere.join(' AND ')}` : '';
+      const rowsRes = await db.prepare(`
+        SELECT ${selectCols}
+        FROM ${tableName}
+        ${whereSql}
+        ORDER BY no DESC, id DESC
+        LIMIT ? OFFSET ?
+      `).bind(...baseParams, limit, offset).all();
+      rawRows = rowsRes.results || [];
+    } else {
       const p = `%${searchVal}%`;
-      params.push(p, p, p, p, p, p, p, p);
+      const whereClauses = [
+        ...baseWhere,
+        `(description LIKE ? OR category LIKE ? OR responsibility_person LIKE ? OR vr_no LIKE ? OR method LIKE ? OR transfer LIKE ? OR CAST(debit AS TEXT) LIKE ? OR CAST(credit AS TEXT) LIKE ?)`
+      ];
+      const params = [...baseParams, p, p, p, p, p, p, p, p];
+
+      const rowsRes = await db.prepare(`
+        SELECT COUNT(*) OVER() as _total_count, ${selectCols}
+        FROM ${tableName}
+        WHERE ${whereClauses.join(' AND ')}
+        ORDER BY no DESC, id DESC
+        LIMIT ? OFFSET ?
+      `).bind(...params, limit, offset).all();
+      rawRows = rowsRes.results || [];
+      totalRows = rawRows.length > 0 ? parseInt(rawRows[0]._total_count || 0, 10) : 0;
     }
-
-    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
-
-    const countRow = await db.prepare(`SELECT COUNT(id) as count FROM ${tableName} ${whereSql}`).bind(...params).first();
-    const totalRows = countRow ? countRow.count : 0;
-
-    const dataQuery = `
-      SELECT id, no, date, responsibility_person as respPerson, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, created_by, created_at, is_locked, uniqueid 
-      FROM ${tableName} 
-      ${whereSql} 
-      ORDER BY CAST(no AS INTEGER) DESC, id DESC 
-      LIMIT ? OFFSET ?
-    `;
-    const rowsRes = await db.prepare(dataQuery).bind(...params, limit, offset).all();
-    const rawRows = rowsRes.results || [];
 
     const formattedRows = rawRows.map(row => {
       const uid = String(row.uniqueid || '');
@@ -204,14 +264,10 @@ export async function getCashierData(db, body) {
     return {
       success: true,
       data: formattedRows,
-      totalRows: totalRows,
-      page: page,
-      limit: limit,
-      stats: {
-        totalIncome: totalIncome,
-        totalExpense: totalExpense,
-        balance: balance
-      }
+      totalRows,
+      page,
+      limit,
+      stats: { totalIncome, totalExpense, balance }
     };
   } catch (err) {
     console.error("Error in getCashierData handler:", err);
@@ -241,12 +297,13 @@ export async function getTodayIncomeForCashier(db, body) {
     ).bind(todayDate, limit, offset).all();
 
     const rawRows = rowsRes.results || [];
+    const fallbackFy = `FY ${getCurrentAcademicYear()}`;
     const formattedRows = rawRows.map(row => ({
       id: row.student_id || row.id,
       no: Math.floor(parseFloat(row.no || row.id || 1)),
       effDate: row.effect_date || row.date || '',
       date: row.date || '',
-      fy: normalizeFyStr(row.fy || 'FY 2026-2027'),
+      fy: normalizeFyStr(row.fy || fallbackFy),
       fyid: row.fyid || '',
       fyidName: row.fyid_name || '',
       class: row.class || '',
@@ -279,7 +336,7 @@ export async function getTodayIncomeForCashier(db, body) {
 }
 
 /**
- * 💡 Save Cashier Entry (🛡️ 100% Atomic Batch Transaction Engine)
+ * 💡 Save Cashier Entry (Atomic Batch + Exact `{ fromNo }` Incremental Recalc)
  */
 export async function saveCashierEntry(db, session, body) {
   try {
@@ -287,7 +344,6 @@ export async function saveCashierEntry(db, session, body) {
     const { tableName, prefix, bookTitle } = getCashierMeta(rawBook);
     const createdBy = session?.name || body.createdBy || "Cashier";
 
-    // 🎯 Myanmar Standard Date & March Boundary Fiscal Year
     const entryDate = getMyanmarDateString(body.date);
     const d = new Date(entryDate);
     const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -301,12 +357,11 @@ export async function saveCashierEntry(db, session, body) {
     const isPrivilegedAdmin = ['Owner', 'Admin', 'Finance', 'Accountant'].includes(session?.role || '');
     const isMigration = isPrivilegedAdmin && Boolean(body.isMigration || body.directImport || body.skipAutoPost);
 
-    // 🎯 FIX 1: Frontend (Offline Queue) မှ uniqueId ပါလာပါက ၎င်းကို အတည်ယူသုံးမည်
     const uniqueid = body.uniqueId
       ? String(body.uniqueId).trim()
       : generateUniqueId(prefix || 'CAS');
 
-    // 🎯 FIX 2: 🛡️ IDEMPOTENCY GUARD (၂ ကြောင်း ထပ်မဝင်စေရန် စစ်ဆေးခြင်း)
+    // 🛡️ IDEMPOTENCY GUARD
     const existingCheck = await db.prepare(`SELECT id, vr_no FROM ${tableName} WHERE uniqueid = ?`).bind(uniqueid).first();
     if (existingCheck && !body.isUpdate && !isMigration) {
       return {
@@ -318,14 +373,11 @@ export async function saveCashierEntry(db, session, body) {
     }
 
     const newNo = (isMigration && body.no) ? parseInt(body.no, 10) : await generateFyNo(db, tableName, fy);
-
-    // 🎯 FIX 3: ယာယီဘောင်ချာနံပါတ် (TEMP- / OFF-) ဖြစ်နေပါက D1 မှ တရားဝင်ဘောင်ချာ အသစ်ထုတ်ပေးသည်
     const isTempVr = !body.vrNo || body.isOfflineTempVr || String(body.vrNo).startsWith('TEMP-') || /^OFF-\d{6}$/.test(String(body.vrNo));
     const vrNo = (!isTempVr && body.vrNo)
       ? body.vrNo
       : await generateVoucherNo(db, tableName, prefix, entryDate);
 
-    // ⚡ MIGRATION DIRECT IMPORT MODE
     if (isMigration) {
       await db.prepare(`
         INSERT OR REPLACE INTO ${tableName} (
@@ -341,14 +393,11 @@ export async function saveCashierEntry(db, session, body) {
         success: true,
         message: "Cashier စာရင်းသစ် အောင်မြင်စွာ တိုက်ရိုက် သွင်းယူပြီးပါပြီ။",
         uniqueId: uniqueid,
-        vrNo: vrNo
+        vrNo
       };
     }
 
-    // ⚡ LIVE OPERATIONAL MODE: D1 ATOMIC BATCH TRANSACTION
-    const batchStatements = [];
-
-    batchStatements.push(
+    const batchStatements = [
       db.prepare(`
         INSERT INTO ${tableName} (
           no, date, responsibility_person, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid
@@ -358,41 +407,41 @@ export async function saveCashierEntry(db, session, body) {
         body.method || 'Cash', debit, credit, body.transfer || '', vrNo, my, fy,
         bookTitle, createdBy, uniqueid
       )
-    );
+    ];
 
     const isTransfer = String(body.category || '').trim() === 'Transfer' && body.transfer;
     let targetTableName = null;
+    let targetInsertedNo = null;
 
     if (isTransfer) {
       const { tableName: targetTable, prefix: targetPrefix, bookTitle: targetBookTitle } = getCashierMeta(body.transfer);
       if (targetTable !== tableName) {
         targetTableName = targetTable;
         const transferUid = `TRANS_${uniqueid}`;
-
-        // Target table တွင် ထပ်မံမဝင်စေရန် စစ်ဆေးခြင်း
         const targetCheck = await db.prepare(`SELECT id FROM ${targetTable} WHERE uniqueid = ?`).bind(transferUid).first();
         if (!targetCheck) {
-          const targetStmt = await createTargetCashierTransferStatement(
+          const built = await createTargetCashierTransferStatement(
             db, body, bookTitle, targetTable, targetPrefix, targetBookTitle, entryDate, my, fy, createdBy, transferUid
           );
-          batchStatements.push(targetStmt);
+          batchStatements.push(built.stmt);
+          targetInsertedNo = built.targetNo;
         }
       }
     }
 
     await db.batch(batchStatements);
 
-    // ⚡ Quota-Shield Recalculate - Incremental (Phase 1)
-    await recalculateLedgerBalances(db, tableName, fy, entryDate);
+    // ⚡ Exact `{ fromNo }` Incremental Recalc (Touches ONLY 1 newly inserted row!)
+    await recalculateLedgerBalances(db, tableName, fy, entryDate, { fromNo: newNo });
     if (targetTableName && targetTableName !== tableName) {
-      await recalculateLedgerBalances(db, targetTableName, fy, entryDate);
+      await recalculateLedgerBalances(db, targetTableName, fy, entryDate, targetInsertedNo ? { fromNo: targetInsertedNo } : {});
     }
 
     return {
       success: true,
       message: "Cashier စာရင်းသစ် အောင်မြင်စွာ သိမ်းဆည်းပြီးပါပြီ။",
       uniqueId: uniqueid,
-      vrNo: vrNo
+      vrNo
     };
   } catch (err) {
     console.error("Error in saveCashierEntry handler:", err);
@@ -404,7 +453,7 @@ export async function saveCashierEntry(db, session, body) {
 }
 
 /**
- * 💡 Update Cashier Entry (With Linked Transfer `no` & `vr_no` Preservation)
+ * 💡 Update Cashier Entry (With FY-Change Auto-Sequence + Linked Transfer `no`/`vr_no` Preservation)
  */
 export async function updateCashierEntry(db, session, body) {
   try {
@@ -416,7 +465,9 @@ export async function updateCashierEntry(db, session, body) {
       return { success: false, message: "Unique ID မပါဝင်ပါ။" };
     }
 
-    const existing = await db.prepare(`SELECT fy, date, transfer, is_locked, uniqueid FROM ${tableName} WHERE uniqueid = ?`).bind(uniqueid).first();
+    const existing = await db.prepare(
+      `SELECT no, fy, date, transfer, is_locked, uniqueid FROM ${tableName} WHERE uniqueid = ?`
+    ).bind(uniqueid).first();
     if (!existing) {
       return { success: false, message: "ပြင်ဆင်မည့် စာရင်း ရှာမတွေ့ပါ။" };
     }
@@ -442,9 +493,9 @@ export async function updateCashierEntry(db, session, body) {
       };
     }
 
+    const oldNo = existing.no ? parseInt(existing.no, 10) : null;
     const oldFy = existing.fy ? normalizeFyStr(existing.fy) : null;
     const oldDate = existing.date || '9999-12-31';
-    const oldTargetTable = existing.transfer ? getCashierMeta(existing.transfer).tableName : null;
     const transferUid = `TRANS_${uniqueid}`;
 
     const entryDate = getMyanmarDateString(body.date || existing.date);
@@ -453,6 +504,8 @@ export async function updateCashierEntry(db, session, body) {
     const my = `${monthNames[d.getMonth()]}-${d.getFullYear()}`;
     const fy = normalizeFyStr(body.fy || calculateAcademicFyFromDate(entryDate));
 
+    const fyChanged = Boolean(oldFy && oldFy !== fy);
+    const assignedNo = fyChanged ? await generateFyNo(db, tableName, fy) : oldNo;
     const recalcDate = (entryDate < oldDate) ? entryDate : oldDate;
 
     const debit = parseFloat(body.debit || 0);
@@ -470,64 +523,78 @@ export async function updateCashierEntry(db, session, body) {
       }
     }
 
-    // 🛡️ Preserve existing `no` & `vr_no` in Target Cashier Transfer Book
-    let preservedTargetMeta = null;
-    if (targetTableName) {
-      const exTarget = await db.prepare(`SELECT no, vr_no, fy FROM ${targetTableName} WHERE uniqueid = ?`).bind(transferUid).first();
-      if (exTarget) {
-        const exTargetFy = exTarget.fy ? normalizeFyStr(exTarget.fy) : fy;
-        preservedTargetMeta = {
-          no: (exTargetFy === fy) ? exTarget.no : null,
-          vrNo: exTarget.vr_no || null
-        };
-      }
-    }
-
     const batchStatements = [];
+    const deletedTransferTables = new Map();
+    let preservedTargetMeta = null;
 
-    const tables = ['ca_bank', 'ca_cash', 'ca_office', 'ca_kitchen', 'ca_payroll'];
-    for (const tbl of tables) {
-      batchStatements.push(
-        db.prepare(`DELETE FROM ${tbl} WHERE uniqueid = ?`).bind(transferUid)
+    if (existing.transfer || isTransfer) {
+      const tables = ['ca_bank', 'ca_cash', 'ca_office', 'ca_kitchen', 'ca_payroll'];
+      const checks = await db.batch(
+        tables.map(tbl => db.prepare(`SELECT no, vr_no, fy FROM ${tbl} WHERE uniqueid = ?`).bind(transferUid))
       );
+      checks.forEach((res, idx) => {
+        const row = res?.results?.[0];
+        if (row) {
+          const tbl = tables[idx];
+          const rFy = row.fy ? normalizeFyStr(row.fy) : (oldFy || fy);
+          const rNo = row.no ? parseInt(row.no, 10) : null;
+          deletedTransferTables.set(tbl, { no: rNo, fy: rFy });
+          batchStatements.push(db.prepare(`DELETE FROM ${tbl} WHERE uniqueid = ?`).bind(transferUid));
+
+          if (targetTableName && tbl === targetTableName) {
+            preservedTargetMeta = {
+              no: (rFy === fy) ? rNo : null,
+              vrNo: row.vr_no || null
+            };
+          }
+        }
+      });
     }
 
     batchStatements.push(
       db.prepare(`
         UPDATE ${tableName} SET
-          date = ?, responsibility_person = ?, category = ?, description = ?, method = ?,
+          no = ?, date = ?, responsibility_person = ?, category = ?, description = ?, method = ?,
           debit = ?, credit = ?, transfer = ?, my = ?, fy = ?
         WHERE uniqueid = ?
       `).bind(
-        entryDate, respPersonVal, body.category || 'Income', body.description || '',
+        assignedNo, entryDate, respPersonVal, body.category || 'Income', body.description || '',
         body.method || 'Cash', debit, credit, body.transfer || '', my, fy, uniqueid
       )
     );
 
+    let targetInsertedNo = null;
     if (targetTableName && targetMetaObj) {
-      const targetStmt = await createTargetCashierTransferStatement(
-        db, body, bookTitle, targetMetaObj.tableName, targetMetaObj.prefix, targetMetaObj.bookTitle, entryDate, my, fy, session?.name || 'Cashier', transferUid, preservedTargetMeta
+      const built = await createTargetCashierTransferStatement(
+        db, body, bookTitle, targetMetaObj.tableName, targetMetaObj.prefix, targetMetaObj.bookTitle,
+        entryDate, my, fy, session?.name || 'Cashier', transferUid, preservedTargetMeta
       );
-      batchStatements.push(targetStmt);
+      batchStatements.push(built.stmt);
+      targetInsertedNo = built.targetNo;
     }
 
     await db.batch(batchStatements);
 
-    await recalculateLedgerBalances(db, tableName, fy, recalcDate);
-    if (oldFy && oldFy !== fy) {
-      await recalculateLedgerBalances(db, tableName, oldFy, oldDate);
+    // ⚡ Exact `{ fromNo }` Recalculate
+    await recalculateLedgerBalances(db, tableName, fy, recalcDate, assignedNo ? { fromNo: assignedNo } : {});
+    if (fyChanged) {
+      await recalculateLedgerBalances(db, tableName, oldFy, oldDate, oldNo ? { fromNo: oldNo + 1 } : {});
     }
 
     if (targetTableName && targetTableName !== tableName) {
-      await recalculateLedgerBalances(db, targetTableName, fy, recalcDate);
+      await recalculateLedgerBalances(db, targetTableName, fy, recalcDate, targetInsertedNo ? { fromNo: targetInsertedNo } : {});
     }
-    if (oldTargetTable && oldTargetTable !== tableName && oldTargetTable !== targetTableName) {
-      await recalculateLedgerBalances(db, oldTargetTable, oldFy || fy, oldDate);
+    for (const [delTbl, meta] of deletedTransferTables.entries()) {
+      if (delTbl === tableName) continue;
+      if (delTbl !== targetTableName || meta.fy !== fy) {
+        const nextNo = (meta.no && meta.no > 0) ? meta.no + 1 : null;
+        await recalculateLedgerBalances(db, delTbl, meta.fy, oldDate, nextNo ? { fromNo: nextNo } : {});
+      }
     }
 
     return {
       success: true,
-      message: "Cashier စာရင်း အောင်မြင်စွာ ပြင်ဆင်ပြီးပါပြီ."
+      message: "Cashier စာရင်း အောင်မြင်စွာ ပြင်ဆင်ပြီးပါပြီ။"
     };
   } catch (err) {
     console.error("Error in updateCashierEntry handler:", err);
@@ -539,7 +606,7 @@ export async function updateCashierEntry(db, session, body) {
 }
 
 /**
- * 💡 Delete Cashier Entry (🛡️ Atomic Batch Delete Engine)
+ * 💡 Delete Cashier Entry (Atomic Batch Delete + Exact `no` Gap-Closing & Balance Recalc)
  */
 export async function deleteCashierEntry(db, session, body) {
   try {
@@ -551,13 +618,13 @@ export async function deleteCashierEntry(db, session, body) {
       return { success: false, message: "Unique ID မပါဝင်ပါ။" };
     }
 
-    // 🚀 Fetch `no` & `date` for Incremental Recalc + Auto Re-numbering
-    const existing = await db.prepare(`SELECT no, fy, date, transfer, is_locked, uniqueid FROM ${tableName} WHERE uniqueid = ?`).bind(uniqueid).first();
+    const existing = await db.prepare(
+      `SELECT no, fy, date, transfer, is_locked, uniqueid FROM ${tableName} WHERE uniqueid = ?`
+    ).bind(uniqueid).first();
     if (!existing) {
       return { success: false, message: "ဖျက်သိမ်းမည့် စာရင်း ရှာမတွေ့ပါ။" };
     }
 
-    // 🎯 Phase 2: Mutation Policy Check
     const policy = verifyRecordMutationPolicy(session, existing.date);
     if (!policy.allowed) {
       return { success: false, message: policy.message };
@@ -583,35 +650,40 @@ export async function deleteCashierEntry(db, session, body) {
     const oldDate = existing.date || null;
     const transferUid = `TRANS_${uniqueid}`;
 
-    // Transfer စာရင်းဖြစ်ပါက တစ်ဖက်စာအုပ်၏ မူလ `no` ကို မဖျက်မီ ကြိုယူထားသည်
-    let linkedTable = null;
-    let linkedExistingNo = null;
-    if (existing.transfer) {
-      const meta = getCashierMeta(existing.transfer);
-      if (meta.tableName && meta.tableName !== tableName) {
-        linkedTable = meta.tableName;
-        const linkedRow = await db.prepare(`SELECT no FROM ${linkedTable} WHERE uniqueid = ?`).bind(transferUid).first();
-        if (linkedRow && linkedRow.no) linkedExistingNo = parseInt(linkedRow.no, 10);
-      }
-    }
-
     const batchStatements = [
-      db.prepare(`DELETE FROM ${tableName} WHERE uniqueid = ?`).bind(uniqueid),
-      db.prepare(`DELETE FROM ca_bank WHERE uniqueid = ?`).bind(transferUid),
-      db.prepare(`DELETE FROM ca_cash WHERE uniqueid = ?`).bind(transferUid),
-      db.prepare(`DELETE FROM ca_office WHERE uniqueid = ?`).bind(transferUid),
-      db.prepare(`DELETE FROM ca_kitchen WHERE uniqueid = ?`).bind(transferUid),
-      db.prepare(`DELETE FROM ca_payroll WHERE uniqueid = ?`).bind(transferUid)
+      db.prepare(`DELETE FROM ${tableName} WHERE uniqueid = ?`).bind(uniqueid)
     ];
+
+    const linkedRecalcs = [];
+    if (existing.transfer || uid.startsWith('TRANS_')) {
+      const tables = ['ca_bank', 'ca_cash', 'ca_office', 'ca_kitchen', 'ca_payroll'];
+      const checks = await db.batch(
+        tables.map(tbl => db.prepare(`SELECT no, fy FROM ${tbl} WHERE uniqueid = ?`).bind(transferUid))
+      );
+      checks.forEach((res, idx) => {
+        const row = res?.results?.[0];
+        if (row) {
+          const tbl = tables[idx];
+          batchStatements.push(db.prepare(`DELETE FROM ${tbl} WHERE uniqueid = ?`).bind(transferUid));
+          if (tbl !== tableName) {
+            linkedRecalcs.push({
+              tbl,
+              fy: row.fy ? normalizeFyStr(row.fy) : targetFy,
+              no: row.no ? parseInt(row.no, 10) : null
+            });
+          }
+        }
+      });
+    }
 
     await db.batch(batchStatements);
 
     const nextNo = (existing.no && parseInt(existing.no, 10) > 0) ? parseInt(existing.no, 10) + 1 : null;
     await recalculateLedgerBalances(db, tableName, targetFy, oldDate, nextNo ? { fromNo: nextNo } : {});
 
-    if (linkedTable) {
-      const linkedNextNo = (linkedExistingNo && linkedExistingNo > 0) ? linkedExistingNo + 1 : null;
-      await recalculateLedgerBalances(db, linkedTable, targetFy, oldDate, linkedNextNo ? { fromNo: linkedNextNo } : {});
+    for (const item of linkedRecalcs) {
+      const linkedNextNo = (item.no && item.no > 0) ? item.no + 1 : null;
+      await recalculateLedgerBalances(db, item.tbl, item.fy, oldDate, linkedNextNo ? { fromNo: linkedNextNo } : {});
     }
 
     return {

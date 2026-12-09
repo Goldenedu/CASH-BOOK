@@ -400,6 +400,94 @@ async function resetLoginAttempts(db, username) {
 }
 
 
+/**
+ * 🛡️ SELF-HEALING SUMMARY REBUILD ENGINE:
+ * Syncs `ledger_meta_stats` & `student_wallet_balances` atomically from source tables
+ */
+async function rebuildSummaryTables(db, tablesToRebuild = []) {
+  const uniqueTables = Array.from(new Set(tablesToRebuild));
+  const STANDARD_META_TABLES = [
+    'income', 'bank', 'cash', 'office', 'kitchen', 'payroll',
+    'ca_bank', 'ca_cash', 'ca_office', 'ca_kitchen', 'ca_payroll'
+  ];
+
+  const metaStmts = [];
+
+  for (const tbl of uniqueTables) {
+    if (STANDARD_META_TABLES.includes(tbl)) {
+      metaStmts.push(
+        db.prepare(`DELETE FROM ledger_meta_stats WHERE table_name = ?`).bind(tbl),
+        db.prepare(`
+          INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at)
+          SELECT ?, fy, COUNT(id), ROUND(COALESCE(SUM(debit), 0), 2), ROUND(COALESCE(SUM(credit), 0), 2), datetime('now')
+          FROM ${tbl}
+          GROUP BY fy
+        `).bind(tbl)
+      );
+    } else if (tbl === 'student_money') {
+      metaStmts.push(
+        db.prepare(`DELETE FROM ledger_meta_stats WHERE table_name = 'student_money'`),
+        db.prepare(`
+          INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at)
+          SELECT
+            'student_money',
+            fy,
+            COUNT(id),
+            ROUND(COALESCE(SUM(CASE WHEN COALESCE(student_id, 0) > 0 THEN debit ELSE 0 END), 0), 2),
+            ROUND(COALESCE(SUM(CASE WHEN COALESCE(student_id, 0) > 0 THEN credit ELSE 0 END), 0), 2),
+            datetime('now')
+          FROM student_money
+          GROUP BY fy
+        `),
+        db.prepare(`DELETE FROM student_wallet_balances`),
+        db.prepare(`
+          INSERT INTO student_wallet_balances (
+            fy, student_id, fyid, fyid_name, class, total_deposit, total_withdraw, net_balance, tx_count, updated_at
+          )
+          SELECT
+            fy,
+            student_id,
+            COALESCE(MAX(NULLIF(fyid, '')), ''),
+            COALESCE(MAX(NULLIF(fyid_name, '')), ''),
+            COALESCE(MAX(NULLIF(class, '')), ''),
+            ROUND(COALESCE(SUM(debit), 0), 2),
+            ROUND(COALESCE(SUM(credit), 0), 2),
+            ROUND(COALESCE(SUM(debit - credit), 0), 2),
+            COUNT(id),
+            datetime('now')
+          FROM student_money
+          WHERE student_id > 0
+          GROUP BY fy, student_id
+        `)
+      );
+    } else if (tbl === 'pm_cashier_book') {
+      metaStmts.push(
+        db.prepare(`DELETE FROM ledger_meta_stats WHERE table_name = 'pm_cashier_book' OR table_name LIKE 'pm_cashier_book:%'`),
+        db.prepare(`
+          INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at)
+          SELECT 'pm_cashier_book', fy, COUNT(id), ROUND(COALESCE(SUM(debit), 0), 2), ROUND(COALESCE(SUM(credit), 0), 2), datetime('now')
+          FROM pm_cashier_book
+          GROUP BY fy
+        `),
+        db.prepare(`
+          INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at)
+          SELECT 'pm_cashier_book:' || COALESCE(responsibility_person, ''), fy, COUNT(id), ROUND(COALESCE(SUM(debit), 0), 2), ROUND(COALESCE(SUM(credit), 0), 2), datetime('now')
+          FROM pm_cashier_book
+          GROUP BY fy, COALESCE(responsibility_person, '')
+        `)
+      );
+    }
+  }
+
+  if (metaStmts.length > 0) {
+    try {
+      await db.batch(metaStmts);
+    } catch (e) {
+      console.warn("[Summary Rebuild Warning]:", e.message);
+    }
+  }
+}
+
 async function executeAutoRecalculateAll(db, body = {}) {
   const rawBook = body.bookName || body.tableName || body.book || "";
   const targetFy = body.fy ? String(body.fy).trim().replace(/^FY\s*/i, "") : null;
@@ -423,19 +511,30 @@ async function executeAutoRecalculateAll(db, body = {}) {
   if (rawBook && tableMap[rawBook.toLowerCase().trim()]) {
     targetTables = [tableMap[rawBook.toLowerCase().trim()]];
   } else if (isExplicitAll) {
-    targetTables = ["bank", "cash", "office", "kitchen", "payroll", "student_money", "canteen_book", "pm_cashier_book", "pos_cash_book", "ca_bank", "ca_cash", "ca_office", "ca_kitchen", "ca_payroll"];
+    targetTables = [
+      "bank", "cash", "office", "kitchen", "payroll",
+      "student_money", "canteen_book", "pm_cashier_book", "pos_cash_book",
+      "ca_bank", "ca_cash", "ca_office", "ca_kitchen", "ca_payroll"
+    ];
   } else {
     return { success: false, message: "Target table name is required for recalculation." };
   }
 
   const updatedTables = [];
   for (const tbl of targetTables) {
-
-    await recalculateLedgerBalances(db, tbl, targetFy, fromDate);
-
+    await recalculateLedgerBalances(db, tbl, targetFy, fromDate, { forceFullHeal: !fromDate });
     updatedTables.push(tbl);
   }
-  return { success: true, message: `စာရင်းအုပ် (${updatedTables.length}) ခု၏ Balances ကို နံပါတ်စဉ် (NO) အလိုက် လုံခြုံစွာ ညှိယူပြီးပါပြီ။`, updatedTables };
+
+  // 🛡️ Auto-Heal Summary Tables (`ledger_meta_stats` & `student_wallet_balances`)
+  const summaryTargets = isExplicitAll ? [...updatedTables, 'income'] : updatedTables;
+  await rebuildSummaryTables(db, summaryTargets);
+
+  return {
+    success: true,
+    message: `စာရင်းအုပ် (${updatedTables.length}) ခု၏ Running Balances, NO စဉ် နှင့် Summary Stats များကို အောင်မြင်စွာ ပြန်လည်ညှိယူပြီးပါပြီ။`,
+    updatedTables
+  };
 }
 
 // ==============================================================================
@@ -747,6 +846,7 @@ export default {
           result = await CanteenPosHandlers.getCanteenSettlements(db, body); break;
 
         case 'getPosSuppliers':
+          if (!can(userSession, 'pos_read') && !can(userSession, 'ledger_read')) return forbidden(corsHeaders);
           result = await CanteenPosHandlers.getPosSuppliers(db); break;
 
         case 'savePosSupplier':
@@ -927,7 +1027,9 @@ export default {
           break;
 
         case 'getSettingsData':
+          if (!can(userSession, 'ledger_read')) return forbidden(corsHeaders, "System Settings အား ကြည့်ရှုခွင့် မရှိပါ။");
           result = await SettingsHandlers.getSettingsData(db, body); break;
+
         case 'exportBookDataByFy':
         case 'exportGroupDataByFy':
           if (!can(userSession, 'backup_dispatch')) return forbidden(corsHeaders);
@@ -940,7 +1042,7 @@ export default {
         case 'recalculateAllBalances':
         case 'recalculateLedgerBalances':
           if (!can(userSession, 'settings_write') && !can(userSession, 'ledger_write')) return forbidden(corsHeaders);
-          result = await executeAutoRecalculateAll(db, body); break;
+          result = await executeAutoRecalculateAll(db, { ...body, action }); break;
 
         default:
           return new Response(JSON.stringify({ success: false, message: `Action '${action}' မဟုတ်ပါ သို့မဟုတ် မပံ့ပိုးသေးပါ။` }), { headers: corsHeaders });

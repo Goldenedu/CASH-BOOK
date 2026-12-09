@@ -1,14 +1,14 @@
 /**
  * ==============================================================================
- * GOLDEN ERP SYSTEM - OFFICE & KITCHEN EXPENSE HANDLER (CLOUDFLARE D1)
+ * GOLDEN ERP SYSTEM - OFFICE, KITCHEN & PAYROLL EXPENSE HANDLER (CLOUDFLARE D1 - WAVE 2)
  * File: handlers-office-kit.js (Location: cashbook-api/handlers-office-kit.js)
- * 💡 Features: Refactored with utils.js for DRY Principle
- *              🚀 OPTIMIZED: Aggregations natively in SQL (SUM/COUNT)
- *              🎯 EXPLICIT SELECTS: Exact Column Mapping per table
- *              🚀 ULTRA-OPTIMIZED: Prevented Full Table Scans. Replaced OR with IN().
- *              🚀 PHASE 1 (INCREMENTAL RECALC): Passed fromDate to cut 95% of row reads
- *              🛠️ STRICT SCHEMA AUDIT: Completely removed non-existent 'unit' from kitchen/payroll
- *              ⚡ QUOTA-SHIELD: Eliminated redundant DELETE & Recalculate queries
+ * 💡 Features:
+ *   - 🚀 1-Row Materialized KPI Stats & Count via `ledger_meta_stats` (with fail-safe fallback)
+ *   - ⚡ Index-Only Pagination (`WHERE fy = ? ORDER BY no DESC, id DESC`, Zero Temp B-Tree Sort)
+ *   - 🔍 Single-Pass Filtered Search (`COUNT(*) OVER()`)
+ *   - 🎯 Exact `{ fromNo }` Incremental Recalc on Save / Edit / FY-Change / Delete (Primary + Uniform + Transfers)
+ *   - 🛡️ Targeted Uniform Cleanup: Only deletes & recalculates books that actually hold linked rows
+ *   - 💯 100% Preserved Features: Uniform Stock Sync, CACash/CABank/CAOffice Linked Entries, HR Bonus/Fund Sync
  * ==============================================================================
  */
 
@@ -53,8 +53,50 @@ function getTablePrefix(tableName) {
 }
 
 /**
- * 💡 Resilient Product ID Extractor (Uniform Inventory)
+ * 🚀 1-Row Materialized Stats Reader (Fail-Safe Fallback)
  */
+async function readExpenseMetaStats(db, tableName, isAllFy, activeFy) {
+  try {
+    if (!isAllFy) {
+      const row = await db.prepare(
+        `SELECT total_rows, total_debit, total_credit FROM ledger_meta_stats WHERE table_name = ? AND fy = ?`
+      ).bind(tableName, activeFy).first();
+      if (row) {
+        return {
+          found: true,
+          totalRows: parseInt(row.total_rows || 0, 10),
+          totalIncome: parseFloat(row.total_debit || 0),
+          totalExpense: parseFloat(row.total_credit || 0)
+        };
+      }
+      const anyStat = await db.prepare(
+        `SELECT 1 as ok FROM ledger_meta_stats WHERE table_name = ? LIMIT 1`
+      ).bind(tableName).first();
+      if (anyStat) {
+        return { found: true, totalRows: 0, totalIncome: 0, totalExpense: 0 };
+      }
+    } else {
+      const row = await db.prepare(`
+        SELECT COUNT(fy) as fyCnt,
+               COALESCE(SUM(total_rows), 0) as total_rows,
+               COALESCE(SUM(total_debit), 0) as total_debit,
+               COALESCE(SUM(total_credit), 0) as total_credit
+        FROM ledger_meta_stats
+        WHERE table_name = ?
+      `).bind(tableName).first();
+      if (row && parseInt(row.fyCnt || 0, 10) > 0) {
+        return {
+          found: true,
+          totalRows: parseInt(row.total_rows || 0, 10),
+          totalIncome: parseFloat(row.total_debit || 0),
+          totalExpense: parseFloat(row.total_credit || 0)
+        };
+      }
+    }
+  } catch (e) { }
+  return { found: false };
+}
+
 function extractProductId(body = {}, description = '', fallbackId = null) {
   if (body.id) return String(body.id).trim();
   if (body.productId) return String(body.productId).trim();
@@ -71,9 +113,6 @@ function extractProductId(body = {}, description = '', fallbackId = null) {
   return fallbackId ? String(fallbackId).trim() : null;
 }
 
-/**
- * 💡 Uniform Stock Synchronizer (Strictly for Office Uniform Ledger)
- */
 async function syncUniformStock(db, productId, unitDelta) {
   if (!productId || unitDelta === 0) return;
   try {
@@ -82,7 +121,6 @@ async function syncUniformStock(db, productId, unitDelta) {
     const formattedPid = `PID ${cleanNum.padStart(3, '0')}`;
     const numId = parseInt(cleanNum, 10) || 0;
 
-    // 🚀 ULTRA-OPTIMIZATION: Direct Equality Seek (Leverages idx_uniform_product_id & PK)
     const item = await db.prepare(`
       SELECT id, opening_stock, selling_unit, unit_price FROM uniform_ledger 
       WHERE product_id = ? OR product_id = ? OR id = ? OR uniqueid = ? 
@@ -111,93 +149,92 @@ async function syncUniformStock(db, productId, unitDelta) {
 }
 
 /**
- * 💡 Fetch Expense Data (Table-Specific Strict Column Selection)
+ * 💡 Fetch Expense Data (Wave 2: 1-Row Meta Stats + Index-Only Pagination)
  */
 export async function getExpenseData(db, body) {
   try {
     const rawBook = body.bookName || body.book || "office";
     const tableName = getTableName(rawBook);
     const searchVal = String(body.searchVal || "").trim();
-    const page = parseInt(body.page || 1, 10);
-    const limit = parseInt(body.limit || 30, 10);
+    const page = Math.max(1, parseInt(body.page || 1, 10) || 1);
+    const limit = Math.min(2000, Math.max(1, parseInt(body.limit || 30, 10) || 30));
     const offset = (page - 1) * limit;
 
     const activeFy = normalizeFyStr(body.fy || `FY ${getCurrentAcademicYear()}`);
-    const fyClean = activeFy.replace(/^FY\s*/i, '');
-    const isAllFy = String(body.fy || '').toLowerCase() === 'all';
+    const isAllFy = String(body.fy || '').trim().toLowerCase() === 'all';
 
-    // 🚀 ULTRA-OPTIMIZATION: Scoped Stats by Fiscal Year (Zero Full-Table Scan)
-    let statsResult;
-    if (!isAllFy) {
-      statsResult = await db.prepare(`
-        SELECT 
-          COALESCE(SUM(debit), 0) as totalIncome,
-          COALESCE(SUM(credit), 0) as totalExpense
-        FROM ${tableName}
-        WHERE fy IN (?, ?)
-      `).bind(activeFy, fyClean).first();
+    // 🚀 1. Stats & Unfiltered Count via `ledger_meta_stats` (1 Row Read!)
+    let totalIncome = 0;
+    let totalExpense = 0;
+    let metaTotalRows = null;
+
+    const metaStats = await readExpenseMetaStats(db, tableName, isAllFy, activeFy);
+    if (metaStats.found) {
+      totalIncome = metaStats.totalIncome;
+      totalExpense = metaStats.totalExpense;
+      metaTotalRows = metaStats.totalRows;
     } else {
-      statsResult = await db.prepare(`
-        SELECT 
-          COALESCE(SUM(debit), 0) as totalIncome,
-          COALESCE(SUM(credit), 0) as totalExpense
-        FROM ${tableName}
-      `).first();
+      const fallbackStats = !isAllFy
+        ? await db.prepare(`
+            SELECT COUNT(id) as cnt, COALESCE(SUM(debit), 0) as totalIncome, COALESCE(SUM(credit), 0) as totalExpense
+            FROM ${tableName} WHERE fy = ?
+          `).bind(activeFy).first()
+        : await db.prepare(`
+            SELECT COUNT(id) as cnt, COALESCE(SUM(debit), 0) as totalIncome, COALESCE(SUM(credit), 0) as totalExpense
+            FROM ${tableName}
+          `).first();
+
+      totalIncome = parseFloat(fallbackStats?.totalIncome || 0);
+      totalExpense = parseFloat(fallbackStats?.totalExpense || 0);
+      metaTotalRows = parseInt(fallbackStats?.cnt || 0, 10);
     }
 
-    const totalIncome = parseFloat(statsResult?.totalIncome || 0);
-    const totalExpense = parseFloat(statsResult?.totalExpense || 0);
     const balance = totalIncome - totalExpense;
 
-    let whereClauses = [];
-    let params = [];
+    const baseWhere = !isAllFy ? [`fy = ?`] : [];
+    const baseParams = !isAllFy ? [activeFy] : [];
 
-    // 🚀 Default Scoped by Active FY (Index Range Scan သာ ဖတ်စေခြင်း)
-    if (!isAllFy) {
-      whereClauses.push(`fy IN (?, ?)`);
-      params.push(activeFy, fyClean);
-    }
-
-    if (searchVal) {
-      whereClauses.push(`(description LIKE ? OR category LIKE ? OR vr_no LIKE ? OR method LIKE ? OR transfer LIKE ? OR CAST(debit AS TEXT) LIKE ? OR CAST(credit AS TEXT) LIKE ?)`);
-      const p = `%${searchVal}%`;
-      params.push(p, p, p, p, p, p, p);
-    }
-
-    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
-
-    const countRow = await db.prepare(`SELECT COUNT(id) as count FROM ${tableName} ${whereSql}`).bind(...params).first();
-    const totalRows = countRow ? countRow.count : 0;
-
-    let dataQuery = '';
+    let selectCols = '';
     if (tableName === 'payroll') {
-      dataQuery = `
-        SELECT id, no, date, category, staff_id, description, method, debit, credit, balances, unpaid_bonus, unpaid_fund, transfer, vr_no, my, fy, book_name, is_locked, uniqueid 
-        FROM payroll 
-        ${whereSql} 
-        ORDER BY CAST(no AS INTEGER) DESC, id DESC 
-        LIMIT ? OFFSET ?
-      `;
+      selectCols = `id, no, date, category, staff_id, description, method, debit, credit, balances, unpaid_bonus, unpaid_fund, transfer, vr_no, my, fy, book_name, is_locked, uniqueid`;
     } else if (tableName === 'office') {
-      dataQuery = `
-        SELECT id, no, date, category, description, unit, unit_price, method, debit, credit, balances, liabilities, transfer, vr_no, my, fy, book_name, is_locked, uniqueid 
-        FROM office 
-        ${whereSql} 
-        ORDER BY CAST(no AS INTEGER) DESC, id DESC 
-        LIMIT ? OFFSET ?
-      `;
-    } else { // kitchen
-      dataQuery = `
-        SELECT id, no, date, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, is_locked, uniqueid 
-        FROM kitchen 
-        ${whereSql} 
-        ORDER BY CAST(no AS INTEGER) DESC, id DESC 
-        LIMIT ? OFFSET ?
-      `;
+      selectCols = `id, no, date, category, description, unit, unit_price, method, debit, credit, balances, liabilities, transfer, vr_no, my, fy, book_name, is_locked, uniqueid`;
+    } else {
+      selectCols = `id, no, date, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, is_locked, uniqueid`;
     }
 
-    const rowsRes = await db.prepare(dataQuery).bind(...params, limit, offset).all();
-    const rawRows = rowsRes.results || [];
+    let rawRows = [];
+    let totalRows = 0;
+
+    if (!searchVal) {
+      totalRows = metaTotalRows || 0;
+      const whereSql = baseWhere.length > 0 ? `WHERE ${baseWhere.join(' AND ')}` : '';
+      const rowsRes = await db.prepare(`
+        SELECT ${selectCols}
+        FROM ${tableName}
+        ${whereSql}
+        ORDER BY no DESC, id DESC
+        LIMIT ? OFFSET ?
+      `).bind(...baseParams, limit, offset).all();
+      rawRows = rowsRes.results || [];
+    } else {
+      const p = `%${searchVal}%`;
+      const whereClauses = [
+        ...baseWhere,
+        `(description LIKE ? OR category LIKE ? OR vr_no LIKE ? OR method LIKE ? OR transfer LIKE ? OR CAST(debit AS TEXT) LIKE ? OR CAST(credit AS TEXT) LIKE ?)`
+      ];
+      const params = [...baseParams, p, p, p, p, p, p, p];
+
+      const rowsRes = await db.prepare(`
+        SELECT COUNT(*) OVER() as _total_count, ${selectCols}
+        FROM ${tableName}
+        WHERE ${whereClauses.join(' AND ')}
+        ORDER BY no DESC, id DESC
+        LIMIT ? OFFSET ?
+      `).bind(...params, limit, offset).all();
+      rawRows = rowsRes.results || [];
+      totalRows = rawRows.length > 0 ? parseInt(rawRows[0]._total_count || 0, 10) : 0;
+    }
 
     const formattedRows = rawRows.map(row => {
       const uid = String(row.uniqueid || '');
@@ -210,7 +247,6 @@ export async function getExpenseData(db, body) {
         uid.startsWith('INCMAIN_')
       );
 
-      // 🎯 Staff ID Field Mapping (Legacy fallback ပါ ထည့်သွင်းထားသည်)
       let staffIdVal = String(row.staff_id || '').trim();
       if (!staffIdVal || staffIdVal === '') {
         const descMatch = String(row.description || '').match(/(?:FID|PID)\s*0*(\d+)/i);
@@ -222,7 +258,7 @@ export async function getExpenseData(db, body) {
         no: Math.floor(parseFloat(row.no || row.id || 1)),
         date: row.date || '',
         category: row.category || '',
-        staffId: staffIdVal, // 🎯 Staff ID column ပါဝင်လာမည်
+        staffId: staffIdVal,
         description: row.description || '',
         unit: parseFloat(row.unit || 0),
         unitPrice: parseFloat(row.unit_price || 0),
@@ -246,9 +282,9 @@ export async function getExpenseData(db, body) {
     return {
       success: true,
       data: formattedRows,
-      totalRows: totalRows,
-      page: page,
-      limit: limit,
+      totalRows,
+      page,
+      limit,
       stats: { totalIncome, totalExpense, balance }
     };
   } catch (err) {
@@ -258,7 +294,7 @@ export async function getExpenseData(db, body) {
 }
 
 /**
- * 💡 Save New Expense Entry (Zero Waste Atomic Transaction)
+ * 💡 Save New Expense Entry (Atomic Batch + Exact `{ fromNo }` Incremental Recalc)
  */
 export async function saveExpenseEntry(db, session, body) {
   try {
@@ -282,14 +318,11 @@ export async function saveExpenseEntry(db, session, body) {
     const isMigration = isPrivilegedAdmin && Boolean(body.isMigration || body.directImport || body.skipAutoPost);
 
     const bookPrefix = getTablePrefix(tableName);
-
-    // 🎯 FIX 1: Frontend (Offline Queue သို့မဟုတ် Client Pre-generated) မှ uniqueId ပါလာပါက ၎င်းကို အတည်ယူသုံးမည်
     const uniqueid = body.uniqueId
       ? String(body.uniqueId).trim()
       : generateUniqueId(bookPrefix);
 
-    // 🎯 FIX 2: 🛡️ IDEMPOTENCY GUARD (Duplicate Entry ကာကွယ်ခြင်း)
-    // ဤ uniqueid ဖြင့် D1 တွင် စာရင်း ရှိနှင့်ပြီးသားဖြစ်ပါက ၂ ကြောင်း မဝင်စေရန် ချက်ချင်း Return ပေးသည်
+    // 🛡️ IDEMPOTENCY GUARD
     const existingCheck = await db.prepare(`SELECT id, vr_no FROM ${tableName} WHERE uniqueid = ?`).bind(uniqueid).first();
     if (existingCheck && !body.isUpdate && !isMigration) {
       return {
@@ -301,7 +334,6 @@ export async function saveExpenseEntry(db, session, body) {
     }
 
     const newNo = (isMigration && body.no) ? parseInt(body.no, 10) : await generateFyNo(db, tableName, fy);
-    // 🎯 FIX: Offline ယာယီဘောင်ချာနံပါတ် ဖြစ်နေပါက အသုံးမပြုဘဲ D1 ထဲမှ နောက်ဆုံးနံပါတ်ကို စစ်၍ အသစ်ထုတ်ယူစေမည်
     const isTempVr = !body.vrNo || body.isOfflineTempVr || String(body.vrNo).startsWith('TEMP-') || /^OFF-\d{6}$/.test(String(body.vrNo));
     const vrNo = (!isTempVr && body.vrNo)
       ? body.vrNo
@@ -320,7 +352,6 @@ export async function saveExpenseEntry(db, session, body) {
           vrNo, my, fy, rawBook, createdBy, uniqueid
         ).run();
       } else if (tableName === 'payroll') {
-        // 🎯 FIX: batchStatements မဟုတ်ဘဲ တိုက်ရိုက် INSERT OR REPLACE ဖြင့် D1 သို့ Run မည်
         const staffIdStr = String(body.staffId || '').trim();
         const isNonStaffCategory = ['Bank Interest', 'Other', 'Opening', 'Closing', 'Transfer'].includes(body.category);
         let dbStaffId = 'Normal';
@@ -357,7 +388,7 @@ export async function saveExpenseEntry(db, session, body) {
         success: true,
         message: "စာရင်းသစ် အောင်မြင်စွာ တိုက်ရိုက် သွင်းယူပြီးပါပြီ။",
         uniqueId: uniqueid,
-        vrNo: vrNo
+        vrNo
       };
     }
 
@@ -377,7 +408,6 @@ export async function saveExpenseEntry(db, session, body) {
         )
       );
     } else if (tableName === 'payroll') {
-      // 🎯 FIX: Live Mode တွင်လည်း staff_id ကော်လံ ထည့်သွင်းပေးခြင်း
       const staffIdStr = String(body.staffId || '').trim();
       const isNonStaffCategory = ['Bank Interest', 'Other', 'Opening', 'Closing', 'Transfer'].includes(body.category);
       let dbStaffId = 'Normal';
@@ -414,26 +444,24 @@ export async function saveExpenseEntry(db, session, body) {
       );
     }
 
-    // 🛡️ Uniform Logic is Strictly Constrained to Office Book Only
     const isUniform = (tableName === 'office') && (body.category === "Advance Uniform" || body.category === "Advance Unifrom");
     const method = String(body.method || 'Cash').toLowerCase();
     const profit = parseFloat(body.profit || 0);
     const costDebit = parseFloat(body.debit || 0);
-    const totalCashierIncome = profit; // 🎯 CACash/CABank တွင် အမြတ် (profit) သီးသန့်သာ ဝင်မည်
+    const totalCashierIncome = profit;
 
-    let hasLinkedMain = false;
-    let hasLinkedCashier = false;
-    let hasLinkedCaOffice = false;
     const mainTable = (method === 'bank') ? 'bank' : 'cash';
     const caTable = (method === 'bank') ? 'ca_bank' : 'ca_cash';
+    let mainInsertedNo = null;
+    let caInsertedNo = null;
+    let caOffInsertedNo = null;
 
     if (isUniform) {
-      // ၁။ Main Cash/Bank Book သို့ အမြတ် (Profit) သွင်းခြင်း
       if (profit > 0) {
-        hasLinkedMain = true;
         const mainPrefix = (method === 'bank') ? 'BNK' : 'CAH';
         const mainVrNo = await generateVoucherNo(db, mainTable, mainPrefix, entryDate);
         const mainNo = await generateFyNo(db, mainTable, fy);
+        mainInsertedNo = mainNo;
         const mainProfitUid = `UNIPROFIT_${uniqueid}`;
         const mainDesc = `[Uniform Profit] ${body.description || ''}`.trim();
 
@@ -449,12 +477,11 @@ export async function saveExpenseEntry(db, session, body) {
         );
       }
 
-      // ၂။ Cashier Cash/Bank Book (CACash / CABank) သို့ အမြတ် (Profit) သွင်းခြင်း
       if (totalCashierIncome > 0) {
-        hasLinkedCashier = true;
         const caPrefix = (method === 'bank') ? 'CAB' : 'CAC';
         const caVrNo = await generateVoucherNo(db, caTable, caPrefix, entryDate);
         const caNo = await generateFyNo(db, caTable, fy);
+        caInsertedNo = caNo;
         const caUid = `UNICASHIER_${uniqueid}`;
         const caDesc = String(body.description || '').trim();
 
@@ -470,11 +497,10 @@ export async function saveExpenseEntry(db, session, body) {
         );
       }
 
-      // 🎯 ၃။ Cashier Office Book (CAOffice) သို့ အရင်းငွေ (Debit/Credit) အလိုအလျောက် သွင်းခြင်း
       if (costDebit > 0 || credit > 0) {
-        hasLinkedCaOffice = true;
         const caOffVrNo = await generateVoucherNo(db, 'ca_office', 'CAO', entryDate);
         const caOffNo = await generateFyNo(db, 'ca_office', fy);
+        caOffInsertedNo = caOffNo;
         const caOffUid = `UNICASHIER_OFF_${uniqueid}`;
         const caOffDesc = String(body.description || '').trim();
 
@@ -500,17 +526,17 @@ export async function saveExpenseEntry(db, session, body) {
       }
     }
 
-    // ⚡ Quota-Shield Incremental Recalculate
-    await recalculateLedgerBalances(db, tableName, fy, entryDate);
-    if (hasLinkedMain) await recalculateLedgerBalances(db, mainTable, fy, entryDate);
-    if (hasLinkedCashier) await recalculateLedgerBalances(db, caTable, fy, entryDate);
-    if (hasLinkedCaOffice) await recalculateLedgerBalances(db, 'ca_office', fy, entryDate);
+    // ⚡ Exact `{ fromNo }` Incremental Recalc (Touches ONLY 1 row per affected table!)
+    await recalculateLedgerBalances(db, tableName, fy, entryDate, { fromNo: newNo });
+    if (mainInsertedNo) await recalculateLedgerBalances(db, mainTable, fy, entryDate, { fromNo: mainInsertedNo });
+    if (caInsertedNo) await recalculateLedgerBalances(db, caTable, fy, entryDate, { fromNo: caInsertedNo });
+    if (caOffInsertedNo) await recalculateLedgerBalances(db, 'ca_office', fy, entryDate, { fromNo: caOffInsertedNo });
 
     return {
       success: true,
       message: "စာရင်းသစ် အောင်မြင်စွာ သိမ်းဆည်းပြီးပါပြီ။",
       uniqueId: uniqueid,
-      vrNo: vrNo
+      vrNo
     };
   } catch (err) {
     console.error("Error in saveExpenseEntry handler:", err);
@@ -519,7 +545,7 @@ export async function saveExpenseEntry(db, session, body) {
 }
 
 /**
- * 💡 Update Expense Entry (Syncs Main Book, CACash/CABank & CAOffice with `no`/`vr_no` Preservation)
+ * 💡 Update Expense Entry (FY-Change Safe + Targeted Uniform Sync + HR Bonus/Fund Delta Sync)
  */
 export async function updateExpenseEntry(db, session, body) {
   try {
@@ -533,9 +559,9 @@ export async function updateExpenseEntry(db, session, body) {
     if (tableName === 'payroll') {
       existingQuery = `SELECT no, fy, date, category, staff_id, description, credit, unpaid_bonus, unpaid_fund, id, is_locked, uniqueid FROM payroll WHERE uniqueid = ?`;
     } else if (tableName === 'office') {
-      existingQuery = `SELECT fy, date, unit, description, id, category, is_locked, uniqueid FROM office WHERE uniqueid = ?`;
+      existingQuery = `SELECT no, fy, date, unit, description, id, category, is_locked, uniqueid FROM office WHERE uniqueid = ?`;
     } else {
-      existingQuery = `SELECT fy, date, description, id, category, is_locked, uniqueid FROM kitchen WHERE uniqueid = ?`;
+      existingQuery = `SELECT no, fy, date, description, id, category, is_locked, uniqueid FROM kitchen WHERE uniqueid = ?`;
     }
 
     const existing = await db.prepare(existingQuery).bind(uniqueid).first();
@@ -562,6 +588,7 @@ export async function updateExpenseEntry(db, session, body) {
       };
     }
 
+    const oldNo = existing.no ? parseInt(existing.no, 10) : null;
     const oldFy = existing.fy ? normalizeFyStr(existing.fy) : null;
     const oldDate = existing.date || '9999-12-31';
     const oldUnit = parseFloat(existing.unit || 0);
@@ -576,6 +603,8 @@ export async function updateExpenseEntry(db, session, body) {
     const my = `${monthNames[d.getMonth()]}-${d.getFullYear()}`;
     const fy = normalizeFyStr(body.fy || calculateAcademicFyFromDate(entryDate));
 
+    const fyChanged = Boolean(oldFy && oldFy !== fy);
+    const assignedNo = fyChanged ? await generateFyNo(db, tableName, fy) : oldNo;
     const recalcDate = (entryDate < oldDate) ? entryDate : oldDate;
 
     const debit = parseAccountingNum(body.debit);
@@ -587,7 +616,7 @@ export async function updateExpenseEntry(db, session, body) {
     const method = String(body.method || 'Cash').toLowerCase();
     const profit = parseFloat(body.profit || 0);
     const costDebit = parseFloat(body.debit || 0);
-    const totalCashierIncome = profit; // 🎯 CACash/CABank တွင် အမြတ် (profit) သာ ဝင်မည်
+    const totalCashierIncome = profit;
 
     const profitUid = `UNIPROFIT_${uniqueid}`;
     const cashierUid = `UNICASHIER_${uniqueid}`;
@@ -596,56 +625,48 @@ export async function updateExpenseEntry(db, session, body) {
     const caTable = (method === 'bank') ? 'ca_bank' : 'ca_cash';
     const createdBy = session?.name || 'Admin';
 
-    // 🛡️ Preserve existing `no` & `vr_no` for Linked Uniform Profit, Cashier & CAOffice entries
+    const batchStatements = [];
+
+    // 🛡️ Targeted Inspection of Uniform Linked Rows (Deletes & Recalculates ONLY tables that actually hold rows!)
+    const deletedUniRows = new Map(); // tbl -> { no, fy }
     let exMainMeta = null;
     let exCaMeta = null;
     let exCaOffMeta = null;
-    if (wasUniform && isUniform) {
-      const [mRow, cRow, coRow] = await db.batch([
-        db.prepare(`SELECT no, vr_no, fy FROM ${mainTable} WHERE uniqueid = ?`).bind(profitUid),
-        db.prepare(`SELECT no, vr_no, fy FROM ${caTable} WHERE uniqueid = ?`).bind(cashierUid),
-        db.prepare(`SELECT no, vr_no, fy FROM ca_office WHERE uniqueid = ?`).bind(caOfficeUid)
-      ]);
-      const mData = mRow?.results?.[0];
-      if (mData) {
-        exMainMeta = {
-          no: (normalizeFyStr(mData.fy || fy) === fy) ? mData.no : null,
-          vrNo: mData.vr_no || null
-        };
-      }
-      const cData = cRow?.results?.[0];
-      if (cData) {
-        exCaMeta = {
-          no: (normalizeFyStr(cData.fy || fy) === fy) ? cData.no : null,
-          vrNo: cData.vr_no || null
-        };
-      }
-      const coData = coRow?.results?.[0];
-      if (coData) {
-        exCaOffMeta = {
-          no: (normalizeFyStr(coData.fy || fy) === fy) ? coData.no : null,
-          vrNo: coData.vr_no || null
-        };
-      }
-    }
-
-    const batchStatements = [];
 
     if (wasUniform || isUniform) {
-      batchStatements.push(
-        db.prepare(`DELETE FROM cash WHERE uniqueid = ?`).bind(profitUid),
-        db.prepare(`DELETE FROM bank WHERE uniqueid = ?`).bind(profitUid),
-        db.prepare(`DELETE FROM ca_cash WHERE uniqueid = ?`).bind(cashierUid),
-        db.prepare(`DELETE FROM ca_bank WHERE uniqueid = ?`).bind(cashierUid),
-        db.prepare(`DELETE FROM ca_office WHERE uniqueid = ?`).bind(caOfficeUid)
+      const uniTargets = [
+        { tbl: 'cash', uid: profitUid },
+        { tbl: 'bank', uid: profitUid },
+        { tbl: 'ca_cash', uid: cashierUid },
+        { tbl: 'ca_bank', uid: cashierUid },
+        { tbl: 'ca_office', uid: caOfficeUid }
+      ];
+      const checks = await db.batch(
+        uniTargets.map(t => db.prepare(`SELECT no, vr_no, fy FROM ${t.tbl} WHERE uniqueid = ?`).bind(t.uid))
       );
+      checks.forEach((res, idx) => {
+        const row = res?.results?.[0];
+        if (row) {
+          const t = uniTargets[idx];
+          const rFy = row.fy ? normalizeFyStr(row.fy) : (oldFy || fy);
+          const rNo = row.no ? parseInt(row.no, 10) : null;
+          deletedUniRows.set(t.tbl, { no: rNo, fy: rFy });
+          batchStatements.push(db.prepare(`DELETE FROM ${t.tbl} WHERE uniqueid = ?`).bind(t.uid));
+
+          if (isUniform) {
+            if (t.tbl === mainTable) exMainMeta = { no: (rFy === fy) ? rNo : null, vrNo: row.vr_no || null };
+            if (t.tbl === caTable) exCaMeta = { no: (rFy === fy) ? rNo : null, vrNo: row.vr_no || null };
+            if (t.tbl === 'ca_office') exCaOffMeta = { no: (rFy === fy) ? rNo : null, vrNo: row.vr_no || null };
+          }
+        }
+      });
     }
 
     if (tableName === 'kitchen') {
       batchStatements.push(
         db.prepare(`
-          UPDATE kitchen SET date=?, category=?, description=?, method=?, debit=?, credit=?, transfer=?, my=?, fy=? WHERE uniqueid=?
-        `).bind(entryDate, body.category || 'General', body.description || '', body.method || 'Cash', debit, credit, body.transfer || '', my, fy, uniqueid)
+          UPDATE kitchen SET no=?, date=?, category=?, description=?, method=?, debit=?, credit=?, transfer=?, my=?, fy=? WHERE uniqueid=?
+        `).bind(assignedNo, entryDate, body.category || 'General', body.description || '', body.method || 'Cash', debit, credit, body.transfer || '', my, fy, uniqueid)
       );
     } else if (tableName === 'payroll') {
       const newCategory = body.category || 'Full Time Salary';
@@ -664,7 +685,6 @@ export async function updateExpenseEntry(db, session, body) {
         dbStaffId = newTargetStaffId ? `${prefix} ${String(newTargetStaffId).padStart(3, '0')}` : staffIdStr;
       }
 
-      // 🎯 Full Time အတွက်သာ Bonus/Fund တွက်ပြီး Payout ကို (-) ဖြင့် သိမ်းမည်
       let dbUnpaidBonus = 0;
       let dbUnpaidFund = 0;
       if (isNewFullTime && !isNonStaffCategory) {
@@ -680,11 +700,11 @@ export async function updateExpenseEntry(db, session, body) {
 
       batchStatements.push(
         db.prepare(`
-          UPDATE payroll SET date=?, category=?, staff_id=?, description=?, method=?, debit=?, credit=?, unpaid_bonus=?, unpaid_fund=?, transfer=?, my=?, fy=? WHERE uniqueid=?
-        `).bind(entryDate, newCategory, dbStaffId, body.description || '', body.method || 'Cash', debit, credit, dbUnpaidBonus, dbUnpaidFund, body.transfer || '', my, fy, uniqueid)
+          UPDATE payroll SET no=?, date=?, category=?, staff_id=?, description=?, method=?, debit=?, credit=?, unpaid_bonus=?, unpaid_fund=?, transfer=?, my=?, fy=? WHERE uniqueid=?
+        `).bind(assignedNo, entryDate, newCategory, dbStaffId, body.description || '', body.method || 'Cash', debit, credit, dbUnpaidBonus, dbUnpaidFund, body.transfer || '', my, fy, uniqueid)
       );
 
-      // 🛡️ Staff Directory (staff_fulltime) ရှိ unpaid_bonus & unpaid_fund ကို Old -> New Delta အတိအကျ Sync လုပ်ပေးခြင်း
+      // 🛡️ Staff Directory (staff_fulltime) Bonus & Fund Old -> New Delta Sync
       const extractFtId = (sIdStr, descStr) => {
         if (sIdStr && sIdStr !== 'Normal') {
           const m = String(sIdStr).match(/\d+/);
@@ -699,7 +719,6 @@ export async function updateExpenseEntry(db, session, body) {
       const oldTargetStaffId = isOldFullTime ? extractFtId(existing.staff_id, existing.description) : null;
       const newFtStaffId = (isNewFullTime && !isNonStaffCategory) ? newTargetStaffId : null;
 
-      // Map<staffId, { bonusDelta, fundDelta }>
       const staffDeltas = new Map();
       const addDelta = (sid, bDelta, fDelta) => {
         if (!sid || (bDelta === 0 && fDelta === 0)) return;
@@ -709,7 +728,6 @@ export async function updateExpenseEntry(db, session, body) {
         staffDeltas.set(sid, cur);
       };
 
-      // 1. မူလ Row ၏ သက်ရောက်မှုကို ပြန်နှုတ်/ပြန်ပေါင်း (Revert Old)
       if (oldTargetStaffId) {
         const oldCred = parseFloat(existing.credit || 0);
         if (oldCatLower.includes('salary')) {
@@ -721,7 +739,6 @@ export async function updateExpenseEntry(db, session, body) {
         }
       }
 
-      // 2. Row အသစ်၏ သက်ရောက်မှုကို ထည့်သွင်း (Apply New)
       if (newFtStaffId) {
         if (newCatLower.includes('salary')) {
           addDelta(newFtStaffId, dbUnpaidBonus, dbUnpaidFund);
@@ -744,25 +761,22 @@ export async function updateExpenseEntry(db, session, body) {
           );
         }
       }
-    } else { // office
+    } else {
       batchStatements.push(
         db.prepare(`
-          UPDATE office SET date=?, category=?, description=?, unit=?, unit_price=?, method=?, debit=?, credit=?, liabilities=?, transfer=?, my=?, fy=? WHERE uniqueid=?
-        `).bind(entryDate, body.category || 'General', body.description || '', unit, unitPrice, body.method || 'Cash', debit, credit, liabilities, body.transfer || '', my, fy, uniqueid)
+          UPDATE office SET no=?, date=?, category=?, description=?, unit=?, unit_price=?, method=?, debit=?, credit=?, liabilities=?, transfer=?, my=?, fy=? WHERE uniqueid=?
+        `).bind(assignedNo, entryDate, body.category || 'General', body.description || '', unit, unitPrice, body.method || 'Cash', debit, credit, liabilities, body.transfer || '', my, fy, uniqueid)
       );
     }
 
-    let hasLinkedMain = false;
-    let hasLinkedCashier = false;
-    let hasLinkedCaOffice = false;
+    const insertedUniTables = new Map(); // tbl -> no
 
     if (isUniform) {
-      // ၁။ Main Cash/Bank Book (Profit)
       if (profit > 0) {
-        hasLinkedMain = true;
         const mainPrefix = (method === 'bank') ? 'BNK' : 'CAH';
         const mainVrNo = exMainMeta?.vrNo || await generateVoucherNo(db, mainTable, mainPrefix, entryDate);
         const mainNo = exMainMeta?.no || await generateFyNo(db, mainTable, fy);
+        insertedUniTables.set(mainTable, mainNo);
         const mainDesc = `[Uniform Profit] ${body.description || ''}`.trim();
 
         batchStatements.push(
@@ -777,12 +791,11 @@ export async function updateExpenseEntry(db, session, body) {
         );
       }
 
-      // ၂။ Cashier Cash/Bank Book (Profit)
       if (totalCashierIncome > 0) {
-        hasLinkedCashier = true;
         const caPrefix = (method === 'bank') ? 'CAB' : 'CAC';
         const caVrNo = exCaMeta?.vrNo || await generateVoucherNo(db, caTable, caPrefix, entryDate);
         const caNo = exCaMeta?.no || await generateFyNo(db, caTable, fy);
+        insertedUniTables.set(caTable, caNo);
         const caDesc = String(body.description || '').trim();
 
         batchStatements.push(
@@ -797,11 +810,10 @@ export async function updateExpenseEntry(db, session, body) {
         );
       }
 
-      // 🎯 ၃။ Cashier Office Book (CAOffice) သို့ အရင်းငွေ (Debit/Credit) အလိုအလျောက် သွင်းခြင်း
       if (costDebit > 0 || credit > 0) {
-        hasLinkedCaOffice = true;
         const caOffVrNo = exCaOffMeta?.vrNo || await generateVoucherNo(db, 'ca_office', 'CAO', entryDate);
         const caOffNo = exCaOffMeta?.no || await generateFyNo(db, 'ca_office', fy);
+        insertedUniTables.set('ca_office', caOffNo);
         const caOffDesc = String(body.description || '').trim();
 
         batchStatements.push(
@@ -829,25 +841,20 @@ export async function updateExpenseEntry(db, session, body) {
       }
     }
 
-    await recalculateLedgerBalances(db, tableName, fy, recalcDate);
-    if (oldFy && oldFy !== fy) {
-      await recalculateLedgerBalances(db, tableName, oldFy, oldDate);
+    // ⚡ Exact `{ fromNo }` Recalc for Primary Book
+    await recalculateLedgerBalances(db, tableName, fy, recalcDate, assignedNo ? { fromNo: assignedNo } : {});
+    if (fyChanged) {
+      await recalculateLedgerBalances(db, tableName, oldFy, oldDate, oldNo ? { fromNo: oldNo + 1 } : {});
     }
 
-    if (wasUniform || isUniform) {
-      if (hasLinkedMain || wasUniform) {
-        await recalculateLedgerBalances(db, 'cash', fy, recalcDate);
-        await recalculateLedgerBalances(db, 'bank', fy, recalcDate);
-      }
-      if (hasLinkedCashier || wasUniform) {
-        await recalculateLedgerBalances(db, 'ca_cash', fy, recalcDate);
-        await recalculateLedgerBalances(db, 'ca_bank', fy, recalcDate);
-      }
-      if (hasLinkedCaOffice || wasUniform) {
-        await recalculateLedgerBalances(db, 'ca_office', fy, recalcDate);
-        if (oldFy && oldFy !== fy) {
-          await recalculateLedgerBalances(db, 'ca_office', oldFy, oldDate);
-        }
+    // ⚡ Targeted Recalc for ONLY Uniform-Affected Books (Zero wasted recalculations!)
+    for (const [tbl, insNo] of insertedUniTables.entries()) {
+      await recalculateLedgerBalances(db, tbl, fy, recalcDate, insNo ? { fromNo: insNo } : {});
+    }
+    for (const [delTbl, meta] of deletedUniRows.entries()) {
+      if (!insertedUniTables.has(delTbl) || meta.fy !== fy) {
+        const nextNo = (meta.no && meta.no > 0) ? meta.no + 1 : null;
+        await recalculateLedgerBalances(db, delTbl, meta.fy, oldDate, nextNo ? { fromNo: nextNo } : {});
       }
     }
 
@@ -859,7 +866,7 @@ export async function updateExpenseEntry(db, session, body) {
 }
 
 /**
- * 💡 Delete Expense Entry (Strict Table Audit & Zero Waste Single-Statement Execution)
+ * 💡 Delete Expense Entry (Atomic Delete + Exact `no` Gap-Closing & Balance Recalc)
  */
 export async function deleteExpenseEntry(db, session, body) {
   try {
@@ -869,7 +876,6 @@ export async function deleteExpenseEntry(db, session, body) {
 
     if (!uniqueid) return { success: false, message: "Unique ID မပါဝင်ပါ။" };
 
-    // 🚀 Fetch `no` along with required columns per table
     let existingQuery = '';
     if (tableName === 'payroll') {
       existingQuery = `SELECT no, fy, date, category, staff_id, description, debit, credit, unpaid_bonus, unpaid_fund, id, transfer, is_locked, uniqueid FROM payroll WHERE uniqueid = ?`;
@@ -882,7 +888,6 @@ export async function deleteExpenseEntry(db, session, body) {
     const existing = await db.prepare(existingQuery).bind(uniqueid).first();
     if (!existing) return { success: false, message: "ဖျက်သိမ်းမည့် စာရင်း ရှာမတွေ့ပါ။" };
 
-    // 🎯 Phase 2: Mutation Policy Check
     const policy = verifyRecordMutationPolicy(session, existing.date);
     if (!policy.allowed) {
       return { success: false, message: policy.message };
@@ -915,19 +920,22 @@ export async function deleteExpenseEntry(db, session, body) {
       db.prepare(`DELETE FROM ${tableName} WHERE uniqueid = ?`).bind(uniqueid)
     ];
 
-    const linkedRecalcs = new Map(); // table -> minDeletedNo
-    const trackLinked = (tbl, noVal) => {
+    const linkedRecalcs = new Map(); // `tbl|fy` -> { tbl, fy, minDeletedNo }
+    const trackLinked = (tbl, fyVal, noVal) => {
       if (!tbl || tbl === tableName) return;
+      const resolvedFy = fyVal ? normalizeFyStr(fyVal) : targetFy;
+      const key = `${tbl}|${resolvedFy}`;
       const parsed = (noVal && parseInt(noVal, 10) > 0) ? parseInt(noVal, 10) : null;
-      const prev = linkedRecalcs.get(tbl);
-      if (prev === undefined || (parsed && (!prev || parsed < prev))) {
-        linkedRecalcs.set(tbl, parsed);
+      const prev = linkedRecalcs.get(key);
+      if (!prev) {
+        linkedRecalcs.set(key, { tbl, fy: resolvedFy, minNo: parsed });
+      } else if (parsed && (!prev.minNo || parsed < prev.minNo)) {
+        prev.minNo = parsed;
       }
     };
 
     const wasUniform = (tableName === 'office') && (existing.category === "Advance Uniform" || existing.category === "Advance Unifrom");
 
-    // 🛡️ Uniform ဖြစ်ပါက အမှန်တကယ်ရှိနေသော Linked rows များ၏ `no` ကိုသာ ကြိုစစ်ပြီး ၎င်းတို့ကိုသာ ဖျက်+Recalc လုပ်မည်
     if (wasUniform) {
       const uniTargets = [
         { tbl: 'cash', uid: profitUid },
@@ -937,19 +945,19 @@ export async function deleteExpenseEntry(db, session, body) {
         { tbl: 'ca_office', uid: caOfficeUid }
       ];
       const uniChecks = await db.batch(
-        uniTargets.map(t => db.prepare(`SELECT no FROM ${t.tbl} WHERE uniqueid = ?`).bind(t.uid))
+        uniTargets.map(t => db.prepare(`SELECT no, fy FROM ${t.tbl} WHERE uniqueid = ?`).bind(t.uid))
       );
       uniChecks.forEach((res, idx) => {
         const row = res?.results?.[0];
         if (row) {
           const t = uniTargets[idx];
-          trackLinked(t.tbl, row.no);
+          trackLinked(t.tbl, row.fy, row.no);
           batchStatements.push(db.prepare(`DELETE FROM ${t.tbl} WHERE uniqueid = ?`).bind(t.uid));
         }
       });
     }
 
-    // 🎯 HR PAYROLL စာရင်း ဖျက်သိမ်းပါက STAFF LIST ၏ BONUS & FUND အား Revert ပြုလုပ်ခြင်း
+    // 🎯 HR PAYROLL BONUS & FUND REVERT ON DELETE
     if (tableName === 'payroll') {
       const catNorm = String(existing.category || '').trim().toLowerCase();
       const isFullTimeEntry = catNorm.includes('full time') && !catNorm.includes('part time');
@@ -1001,17 +1009,16 @@ export async function deleteExpenseEntry(db, session, body) {
       }
     }
 
-    // Transfer စာရင်းဖြစ်မှသာ အမှန်တကယ်ရှိနေသော Linked Transfer row များကို စစ်၍ ဖျက်+Recalc လုပ်မည်
     if (existing.transfer || uid.startsWith('TRANS_')) {
       const transTables = ['bank', 'cash', 'office', 'kitchen', 'payroll'];
       const transChecks = await db.batch(
-        transTables.map(t => db.prepare(`SELECT no FROM ${t} WHERE uniqueid = ?`).bind(transferUid))
+        transTables.map(t => db.prepare(`SELECT no, fy FROM ${t} WHERE uniqueid = ?`).bind(transferUid))
       );
       transChecks.forEach((res, idx) => {
         const row = res?.results?.[0];
         if (row) {
           const tbl = transTables[idx];
-          trackLinked(tbl, row.no);
+          trackLinked(tbl, row.fy, row.no);
           batchStatements.push(db.prepare(`DELETE FROM ${tbl} WHERE uniqueid = ?`).bind(transferUid));
         }
       });
@@ -1027,14 +1034,12 @@ export async function deleteExpenseEntry(db, session, body) {
       }
     }
 
-    // ⚡ Primary Book Recalculate (no + balances)
     const nextNo = (existing.no && parseInt(existing.no, 10) > 0) ? parseInt(existing.no, 10) + 1 : null;
     await recalculateLedgerBalances(db, tableName, targetFy, oldDate, nextNo ? { fromNo: nextNo } : {});
 
-    // ⚡ အမှန်တကယ် ဖျက်လိုက်ရသော Linked Books များကိုသာ Recalculate လုပ်မည်
-    for (const [tbl, deletedNo] of linkedRecalcs.entries()) {
-      const linkedNextNo = (deletedNo && deletedNo > 0) ? deletedNo + 1 : null;
-      await recalculateLedgerBalances(db, tbl, targetFy, oldDate, linkedNextNo ? { fromNo: linkedNextNo } : {});
+    for (const item of linkedRecalcs.values()) {
+      const linkedNextNo = (item.minNo && item.minNo > 0) ? item.minNo + 1 : null;
+      await recalculateLedgerBalances(db, item.tbl, item.fy, oldDate, linkedNextNo ? { fromNo: linkedNextNo } : {});
     }
 
     return { success: true, message: "စာရင်း အောင်မြင်စွာ ဖျက်သိမ်းပြီးပါပြီ။" };
