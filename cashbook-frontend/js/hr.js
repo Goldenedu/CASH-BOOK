@@ -858,7 +858,9 @@ function editHrPayrollEntry(uniqueId) {
   const elDeb = document.getElementById('hr-pay-debit');
   if (elDeb) elDeb.value = row.debit || 0;
 
+  const elCred = document.getElementById('hr-pay-credit'); 
   if (elCred) {
+    elCred.value = row.credit || 0;
     elCred.readOnly = (row.category === 'Bank Interest');
     elCred.classList.toggle('cursor-not-allowed', row.category === 'Bank Interest');
   }

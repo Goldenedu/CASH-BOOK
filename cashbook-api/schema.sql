@@ -1257,3 +1257,269 @@ BEGIN
     total_credit = ROUND(total_credit + COALESCE(NEW.credit, 0), 2),
     updated_at   = datetime('now');
 END;
+
+-- ==============================================================================
+-- WAVE 2: BACKFILL & AUTO-SYNC TRIGGERS FOR REMAINING 10 LEDGER TABLES
+-- (bank, cash, office, kitchen, payroll, ca_bank, ca_cash, ca_office, ca_kitchen, ca_payroll)
+-- ==============================================================================
+
+DELETE FROM ledger_meta_stats
+WHERE table_name IN (
+  'bank', 'cash', 'office', 'kitchen', 'payroll',
+  'ca_bank', 'ca_cash', 'ca_office', 'ca_kitchen', 'ca_payroll'
+);
+
+INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at)
+SELECT 'bank', fy, COUNT(id), ROUND(COALESCE(SUM(debit), 0), 2), ROUND(COALESCE(SUM(credit), 0), 2), datetime('now') FROM bank GROUP BY fy
+UNION ALL
+SELECT 'cash', fy, COUNT(id), ROUND(COALESCE(SUM(debit), 0), 2), ROUND(COALESCE(SUM(credit), 0), 2), datetime('now') FROM cash GROUP BY fy
+UNION ALL
+SELECT 'office', fy, COUNT(id), ROUND(COALESCE(SUM(debit), 0), 2), ROUND(COALESCE(SUM(credit), 0), 2), datetime('now') FROM office GROUP BY fy
+UNION ALL
+SELECT 'kitchen', fy, COUNT(id), ROUND(COALESCE(SUM(debit), 0), 2), ROUND(COALESCE(SUM(credit), 0), 2), datetime('now') FROM kitchen GROUP BY fy
+UNION ALL
+SELECT 'payroll', fy, COUNT(id), ROUND(COALESCE(SUM(debit), 0), 2), ROUND(COALESCE(SUM(credit), 0), 2), datetime('now') FROM payroll GROUP BY fy
+UNION ALL
+SELECT 'ca_bank', fy, COUNT(id), ROUND(COALESCE(SUM(debit), 0), 2), ROUND(COALESCE(SUM(credit), 0), 2), datetime('now') FROM ca_bank GROUP BY fy
+UNION ALL
+SELECT 'ca_cash', fy, COUNT(id), ROUND(COALESCE(SUM(debit), 0), 2), ROUND(COALESCE(SUM(credit), 0), 2), datetime('now') FROM ca_cash GROUP BY fy
+UNION ALL
+SELECT 'ca_office', fy, COUNT(id), ROUND(COALESCE(SUM(debit), 0), 2), ROUND(COALESCE(SUM(credit), 0), 2), datetime('now') FROM ca_office GROUP BY fy
+UNION ALL
+SELECT 'ca_kitchen', fy, COUNT(id), ROUND(COALESCE(SUM(debit), 0), 2), ROUND(COALESCE(SUM(credit), 0), 2), datetime('now') FROM ca_kitchen GROUP BY fy
+UNION ALL
+SELECT 'ca_payroll', fy, COUNT(id), ROUND(COALESCE(SUM(debit), 0), 2), ROUND(COALESCE(SUM(credit), 0), 2), datetime('now') FROM ca_payroll GROUP BY fy;
+
+-- 1. BANK TRIGGERS
+DROP TRIGGER IF EXISTS trg_bank_meta_ins;
+CREATE TRIGGER trg_bank_meta_ins AFTER INSERT ON bank BEGIN
+  INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at)
+  VALUES ('bank', NEW.fy, 1, COALESCE(NEW.debit, 0), COALESCE(NEW.credit, 0), datetime('now'))
+  ON CONFLICT(table_name, fy) DO UPDATE SET
+    total_rows = total_rows + 1,
+    total_debit = ROUND(total_debit + COALESCE(NEW.debit, 0), 2),
+    total_credit = ROUND(total_credit + COALESCE(NEW.credit, 0), 2),
+    updated_at = datetime('now');
+END;
+DROP TRIGGER IF EXISTS trg_bank_meta_del;
+CREATE TRIGGER trg_bank_meta_del AFTER DELETE ON bank BEGIN
+  UPDATE ledger_meta_stats SET total_rows = MAX(0, total_rows - 1), total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'bank' AND fy = OLD.fy;
+END;
+DROP TRIGGER IF EXISTS trg_bank_meta_upd_same;
+CREATE TRIGGER trg_bank_meta_upd_same AFTER UPDATE OF debit, credit ON bank
+WHEN OLD.fy IS NEW.fy AND (COALESCE(OLD.debit, 0) != COALESCE(NEW.debit, 0) OR COALESCE(OLD.credit, 0) != COALESCE(NEW.credit, 0)) BEGIN
+  UPDATE ledger_meta_stats SET total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0) + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0) + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'bank' AND fy = NEW.fy;
+END;
+DROP TRIGGER IF EXISTS trg_bank_meta_upd_diff;
+CREATE TRIGGER trg_bank_meta_upd_diff AFTER UPDATE OF fy, debit, credit ON bank WHEN OLD.fy IS NOT NEW.fy BEGIN
+  UPDATE ledger_meta_stats SET total_rows = MAX(0, total_rows - 1), total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'bank' AND fy = OLD.fy;
+  INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at) VALUES ('bank', NEW.fy, 1, COALESCE(NEW.debit, 0), COALESCE(NEW.credit, 0), datetime('now'))
+  ON CONFLICT(table_name, fy) DO UPDATE SET total_rows = total_rows + 1, total_debit = ROUND(total_debit + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now');
+END;
+
+-- 2. CASH TRIGGERS
+DROP TRIGGER IF EXISTS trg_cash_meta_ins;
+CREATE TRIGGER trg_cash_meta_ins AFTER INSERT ON cash BEGIN
+  INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at)
+  VALUES ('cash', NEW.fy, 1, COALESCE(NEW.debit, 0), COALESCE(NEW.credit, 0), datetime('now'))
+  ON CONFLICT(table_name, fy) DO UPDATE SET total_rows = total_rows + 1, total_debit = ROUND(total_debit + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now');
+END;
+DROP TRIGGER IF EXISTS trg_cash_meta_del;
+CREATE TRIGGER trg_cash_meta_del AFTER DELETE ON cash BEGIN
+  UPDATE ledger_meta_stats SET total_rows = MAX(0, total_rows - 1), total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'cash' AND fy = OLD.fy;
+END;
+DROP TRIGGER IF EXISTS trg_cash_meta_upd_same;
+CREATE TRIGGER trg_cash_meta_upd_same AFTER UPDATE OF debit, credit ON cash
+WHEN OLD.fy IS NEW.fy AND (COALESCE(OLD.debit, 0) != COALESCE(NEW.debit, 0) OR COALESCE(OLD.credit, 0) != COALESCE(NEW.credit, 0)) BEGIN
+  UPDATE ledger_meta_stats SET total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0) + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0) + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'cash' AND fy = NEW.fy;
+END;
+DROP TRIGGER IF EXISTS trg_cash_meta_upd_diff;
+CREATE TRIGGER trg_cash_meta_upd_diff AFTER UPDATE OF fy, debit, credit ON cash WHEN OLD.fy IS NOT NEW.fy BEGIN
+  UPDATE ledger_meta_stats SET total_rows = MAX(0, total_rows - 1), total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'cash' AND fy = OLD.fy;
+  INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at) VALUES ('cash', NEW.fy, 1, COALESCE(NEW.debit, 0), COALESCE(NEW.credit, 0), datetime('now'))
+  ON CONFLICT(table_name, fy) DO UPDATE SET total_rows = total_rows + 1, total_debit = ROUND(total_debit + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now');
+END;
+
+-- 3. OFFICE TRIGGERS
+DROP TRIGGER IF EXISTS trg_office_meta_ins;
+CREATE TRIGGER trg_office_meta_ins AFTER INSERT ON office BEGIN
+  INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at)
+  VALUES ('office', NEW.fy, 1, COALESCE(NEW.debit, 0), COALESCE(NEW.credit, 0), datetime('now'))
+  ON CONFLICT(table_name, fy) DO UPDATE SET total_rows = total_rows + 1, total_debit = ROUND(total_debit + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now');
+END;
+DROP TRIGGER IF EXISTS trg_office_meta_del;
+CREATE TRIGGER trg_office_meta_del AFTER DELETE ON office BEGIN
+  UPDATE ledger_meta_stats SET total_rows = MAX(0, total_rows - 1), total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'office' AND fy = OLD.fy;
+END;
+DROP TRIGGER IF EXISTS trg_office_meta_upd_same;
+CREATE TRIGGER trg_office_meta_upd_same AFTER UPDATE OF debit, credit ON office
+WHEN OLD.fy IS NEW.fy AND (COALESCE(OLD.debit, 0) != COALESCE(NEW.debit, 0) OR COALESCE(OLD.credit, 0) != COALESCE(NEW.credit, 0)) BEGIN
+  UPDATE ledger_meta_stats SET total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0) + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0) + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'office' AND fy = NEW.fy;
+END;
+DROP TRIGGER IF EXISTS trg_office_meta_upd_diff;
+CREATE TRIGGER trg_office_meta_upd_diff AFTER UPDATE OF fy, debit, credit ON office WHEN OLD.fy IS NOT NEW.fy BEGIN
+  UPDATE ledger_meta_stats SET total_rows = MAX(0, total_rows - 1), total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'office' AND fy = OLD.fy;
+  INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at) VALUES ('office', NEW.fy, 1, COALESCE(NEW.debit, 0), COALESCE(NEW.credit, 0), datetime('now'))
+  ON CONFLICT(table_name, fy) DO UPDATE SET total_rows = total_rows + 1, total_debit = ROUND(total_debit + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now');
+END;
+
+-- 4. KITCHEN TRIGGERS
+DROP TRIGGER IF EXISTS trg_kitchen_meta_ins;
+CREATE TRIGGER trg_kitchen_meta_ins AFTER INSERT ON kitchen BEGIN
+  INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at)
+  VALUES ('kitchen', NEW.fy, 1, COALESCE(NEW.debit, 0), COALESCE(NEW.credit, 0), datetime('now'))
+  ON CONFLICT(table_name, fy) DO UPDATE SET total_rows = total_rows + 1, total_debit = ROUND(total_debit + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now');
+END;
+DROP TRIGGER IF EXISTS trg_kitchen_meta_del;
+CREATE TRIGGER trg_kitchen_meta_del AFTER DELETE ON kitchen BEGIN
+  UPDATE ledger_meta_stats SET total_rows = MAX(0, total_rows - 1), total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'kitchen' AND fy = OLD.fy;
+END;
+DROP TRIGGER IF EXISTS trg_kitchen_meta_upd_same;
+CREATE TRIGGER trg_kitchen_meta_upd_same AFTER UPDATE OF debit, credit ON kitchen
+WHEN OLD.fy IS NEW.fy AND (COALESCE(OLD.debit, 0) != COALESCE(NEW.debit, 0) OR COALESCE(OLD.credit, 0) != COALESCE(NEW.credit, 0)) BEGIN
+  UPDATE ledger_meta_stats SET total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0) + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0) + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'kitchen' AND fy = NEW.fy;
+END;
+DROP TRIGGER IF EXISTS trg_kitchen_meta_upd_diff;
+CREATE TRIGGER trg_kitchen_meta_upd_diff AFTER UPDATE OF fy, debit, credit ON kitchen WHEN OLD.fy IS NOT NEW.fy BEGIN
+  UPDATE ledger_meta_stats SET total_rows = MAX(0, total_rows - 1), total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'kitchen' AND fy = OLD.fy;
+  INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at) VALUES ('kitchen', NEW.fy, 1, COALESCE(NEW.debit, 0), COALESCE(NEW.credit, 0), datetime('now'))
+  ON CONFLICT(table_name, fy) DO UPDATE SET total_rows = total_rows + 1, total_debit = ROUND(total_debit + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now');
+END;
+
+-- 5. PAYROLL TRIGGERS
+DROP TRIGGER IF EXISTS trg_payroll_meta_ins;
+CREATE TRIGGER trg_payroll_meta_ins AFTER INSERT ON payroll BEGIN
+  INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at)
+  VALUES ('payroll', NEW.fy, 1, COALESCE(NEW.debit, 0), COALESCE(NEW.credit, 0), datetime('now'))
+  ON CONFLICT(table_name, fy) DO UPDATE SET total_rows = total_rows + 1, total_debit = ROUND(total_debit + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now');
+END;
+DROP TRIGGER IF EXISTS trg_payroll_meta_del;
+CREATE TRIGGER trg_payroll_meta_del AFTER DELETE ON payroll BEGIN
+  UPDATE ledger_meta_stats SET total_rows = MAX(0, total_rows - 1), total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'payroll' AND fy = OLD.fy;
+END;
+DROP TRIGGER IF EXISTS trg_payroll_meta_upd_same;
+CREATE TRIGGER trg_payroll_meta_upd_same AFTER UPDATE OF debit, credit ON payroll
+WHEN OLD.fy IS NEW.fy AND (COALESCE(OLD.debit, 0) != COALESCE(NEW.debit, 0) OR COALESCE(OLD.credit, 0) != COALESCE(NEW.credit, 0)) BEGIN
+  UPDATE ledger_meta_stats SET total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0) + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0) + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'payroll' AND fy = NEW.fy;
+END;
+DROP TRIGGER IF EXISTS trg_payroll_meta_upd_diff;
+CREATE TRIGGER trg_payroll_meta_upd_diff AFTER UPDATE OF fy, debit, credit ON payroll WHEN OLD.fy IS NOT NEW.fy BEGIN
+  UPDATE ledger_meta_stats SET total_rows = MAX(0, total_rows - 1), total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'payroll' AND fy = OLD.fy;
+  INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at) VALUES ('payroll', NEW.fy, 1, COALESCE(NEW.debit, 0), COALESCE(NEW.credit, 0), datetime('now'))
+  ON CONFLICT(table_name, fy) DO UPDATE SET total_rows = total_rows + 1, total_debit = ROUND(total_debit + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now');
+END;
+
+-- 6. CA_BANK TRIGGERS
+DROP TRIGGER IF EXISTS trg_ca_bank_meta_ins;
+CREATE TRIGGER trg_ca_bank_meta_ins AFTER INSERT ON ca_bank BEGIN
+  INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at)
+  VALUES ('ca_bank', NEW.fy, 1, COALESCE(NEW.debit, 0), COALESCE(NEW.credit, 0), datetime('now'))
+  ON CONFLICT(table_name, fy) DO UPDATE SET total_rows = total_rows + 1, total_debit = ROUND(total_debit + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now');
+END;
+DROP TRIGGER IF EXISTS trg_ca_bank_meta_del;
+CREATE TRIGGER trg_ca_bank_meta_del AFTER DELETE ON ca_bank BEGIN
+  UPDATE ledger_meta_stats SET total_rows = MAX(0, total_rows - 1), total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'ca_bank' AND fy = OLD.fy;
+END;
+DROP TRIGGER IF EXISTS trg_ca_bank_meta_upd_same;
+CREATE TRIGGER trg_ca_bank_meta_upd_same AFTER UPDATE OF debit, credit ON ca_bank
+WHEN OLD.fy IS NEW.fy AND (COALESCE(OLD.debit, 0) != COALESCE(NEW.debit, 0) OR COALESCE(OLD.credit, 0) != COALESCE(NEW.credit, 0)) BEGIN
+  UPDATE ledger_meta_stats SET total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0) + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0) + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'ca_bank' AND fy = NEW.fy;
+END;
+DROP TRIGGER IF EXISTS trg_ca_bank_meta_upd_diff;
+CREATE TRIGGER trg_ca_bank_meta_upd_diff AFTER UPDATE OF fy, debit, credit ON ca_bank WHEN OLD.fy IS NOT NEW.fy BEGIN
+  UPDATE ledger_meta_stats SET total_rows = MAX(0, total_rows - 1), total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'ca_bank' AND fy = OLD.fy;
+  INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at) VALUES ('ca_bank', NEW.fy, 1, COALESCE(NEW.debit, 0), COALESCE(NEW.credit, 0), datetime('now'))
+  ON CONFLICT(table_name, fy) DO UPDATE SET total_rows = total_rows + 1, total_debit = ROUND(total_debit + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now');
+END;
+
+-- 7. CA_CASH TRIGGERS
+DROP TRIGGER IF EXISTS trg_ca_cash_meta_ins;
+CREATE TRIGGER trg_ca_cash_meta_ins AFTER INSERT ON ca_cash BEGIN
+  INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at)
+  VALUES ('ca_cash', NEW.fy, 1, COALESCE(NEW.debit, 0), COALESCE(NEW.credit, 0), datetime('now'))
+  ON CONFLICT(table_name, fy) DO UPDATE SET total_rows = total_rows + 1, total_debit = ROUND(total_debit + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now');
+END;
+DROP TRIGGER IF EXISTS trg_ca_cash_meta_del;
+CREATE TRIGGER trg_ca_cash_meta_del AFTER DELETE ON ca_cash BEGIN
+  UPDATE ledger_meta_stats SET total_rows = MAX(0, total_rows - 1), total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'ca_cash' AND fy = OLD.fy;
+END;
+DROP TRIGGER IF EXISTS trg_ca_cash_meta_upd_same;
+CREATE TRIGGER trg_ca_cash_meta_upd_same AFTER UPDATE OF debit, credit ON ca_cash
+WHEN OLD.fy IS NEW.fy AND (COALESCE(OLD.debit, 0) != COALESCE(NEW.debit, 0) OR COALESCE(OLD.credit, 0) != COALESCE(NEW.credit, 0)) BEGIN
+  UPDATE ledger_meta_stats SET total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0) + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0) + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'ca_cash' AND fy = NEW.fy;
+END;
+DROP TRIGGER IF EXISTS trg_ca_cash_meta_upd_diff;
+CREATE TRIGGER trg_ca_cash_meta_upd_diff AFTER UPDATE OF fy, debit, credit ON ca_cash WHEN OLD.fy IS NOT NEW.fy BEGIN
+  UPDATE ledger_meta_stats SET total_rows = MAX(0, total_rows - 1), total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'ca_cash' AND fy = OLD.fy;
+  INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at) VALUES ('ca_cash', NEW.fy, 1, COALESCE(NEW.debit, 0), COALESCE(NEW.credit, 0), datetime('now'))
+  ON CONFLICT(table_name, fy) DO UPDATE SET total_rows = total_rows + 1, total_debit = ROUND(total_debit + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now');
+END;
+
+-- 8. CA_OFFICE TRIGGERS
+DROP TRIGGER IF EXISTS trg_ca_office_meta_ins;
+CREATE TRIGGER trg_ca_office_meta_ins AFTER INSERT ON ca_office BEGIN
+  INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at)
+  VALUES ('ca_office', NEW.fy, 1, COALESCE(NEW.debit, 0), COALESCE(NEW.credit, 0), datetime('now'))
+  ON CONFLICT(table_name, fy) DO UPDATE SET total_rows = total_rows + 1, total_debit = ROUND(total_debit + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now');
+END;
+DROP TRIGGER IF EXISTS trg_ca_office_meta_del;
+CREATE TRIGGER trg_ca_office_meta_del AFTER DELETE ON ca_office BEGIN
+  UPDATE ledger_meta_stats SET total_rows = MAX(0, total_rows - 1), total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'ca_office' AND fy = OLD.fy;
+END;
+DROP TRIGGER IF EXISTS trg_ca_office_meta_upd_same;
+CREATE TRIGGER trg_ca_office_meta_upd_same AFTER UPDATE OF debit, credit ON ca_office
+WHEN OLD.fy IS NEW.fy AND (COALESCE(OLD.debit, 0) != COALESCE(NEW.debit, 0) OR COALESCE(OLD.credit, 0) != COALESCE(NEW.credit, 0)) BEGIN
+  UPDATE ledger_meta_stats SET total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0) + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0) + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'ca_office' AND fy = NEW.fy;
+END;
+DROP TRIGGER IF EXISTS trg_ca_office_meta_upd_diff;
+CREATE TRIGGER trg_ca_office_meta_upd_diff AFTER UPDATE OF fy, debit, credit ON ca_office WHEN OLD.fy IS NOT NEW.fy BEGIN
+  UPDATE ledger_meta_stats SET total_rows = MAX(0, total_rows - 1), total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'ca_office' AND fy = OLD.fy;
+  INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at) VALUES ('ca_office', NEW.fy, 1, COALESCE(NEW.debit, 0), COALESCE(NEW.credit, 0), datetime('now'))
+  ON CONFLICT(table_name, fy) DO UPDATE SET total_rows = total_rows + 1, total_debit = ROUND(total_debit + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now');
+END;
+
+-- 9. CA_KITCHEN TRIGGERS
+DROP TRIGGER IF EXISTS trg_ca_kitchen_meta_ins;
+CREATE TRIGGER trg_ca_kitchen_meta_ins AFTER INSERT ON ca_kitchen BEGIN
+  INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at)
+  VALUES ('ca_kitchen', NEW.fy, 1, COALESCE(NEW.debit, 0), COALESCE(NEW.credit, 0), datetime('now'))
+  ON CONFLICT(table_name, fy) DO UPDATE SET total_rows = total_rows + 1, total_debit = ROUND(total_debit + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now');
+END;
+DROP TRIGGER IF EXISTS trg_ca_kitchen_meta_del;
+CREATE TRIGGER trg_ca_kitchen_meta_del AFTER DELETE ON ca_kitchen BEGIN
+  UPDATE ledger_meta_stats SET total_rows = MAX(0, total_rows - 1), total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'ca_kitchen' AND fy = OLD.fy;
+END;
+DROP TRIGGER IF EXISTS trg_ca_kitchen_meta_upd_same;
+CREATE TRIGGER trg_ca_kitchen_meta_upd_same AFTER UPDATE OF debit, credit ON ca_kitchen
+WHEN OLD.fy IS NEW.fy AND (COALESCE(OLD.debit, 0) != COALESCE(NEW.debit, 0) OR COALESCE(OLD.credit, 0) != COALESCE(NEW.credit, 0)) BEGIN
+  UPDATE ledger_meta_stats SET total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0) + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0) + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'ca_kitchen' AND fy = NEW.fy;
+END;
+DROP TRIGGER IF EXISTS trg_ca_kitchen_meta_upd_diff;
+CREATE TRIGGER trg_ca_kitchen_meta_upd_diff AFTER UPDATE OF fy, debit, credit ON ca_kitchen WHEN OLD.fy IS NOT NEW.fy BEGIN
+  UPDATE ledger_meta_stats SET total_rows = MAX(0, total_rows - 1), total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'ca_kitchen' AND fy = OLD.fy;
+  INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at) VALUES ('ca_kitchen', NEW.fy, 1, COALESCE(NEW.debit, 0), COALESCE(NEW.credit, 0), datetime('now'))
+  ON CONFLICT(table_name, fy) DO UPDATE SET total_rows = total_rows + 1, total_debit = ROUND(total_debit + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now');
+END;
+
+-- 10. CA_PAYROLL TRIGGERS
+DROP TRIGGER IF EXISTS trg_ca_payroll_meta_ins;
+CREATE TRIGGER trg_ca_payroll_meta_ins AFTER INSERT ON ca_payroll BEGIN
+  INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at)
+  VALUES ('ca_payroll', NEW.fy, 1, COALESCE(NEW.debit, 0), COALESCE(NEW.credit, 0), datetime('now'))
+  ON CONFLICT(table_name, fy) DO UPDATE SET total_rows = total_rows + 1, total_debit = ROUND(total_debit + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now');
+END;
+DROP TRIGGER IF EXISTS trg_ca_payroll_meta_del;
+CREATE TRIGGER trg_ca_payroll_meta_del AFTER DELETE ON ca_payroll BEGIN
+  UPDATE ledger_meta_stats SET total_rows = MAX(0, total_rows - 1), total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'ca_payroll' AND fy = OLD.fy;
+END;
+DROP TRIGGER IF EXISTS trg_ca_payroll_meta_upd_same;
+CREATE TRIGGER trg_ca_payroll_meta_upd_same AFTER UPDATE OF debit, credit ON ca_payroll
+WHEN OLD.fy IS NEW.fy AND (COALESCE(OLD.debit, 0) != COALESCE(NEW.debit, 0) OR COALESCE(OLD.credit, 0) != COALESCE(NEW.credit, 0)) BEGIN
+  UPDATE ledger_meta_stats SET total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0) + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0) + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'ca_payroll' AND fy = NEW.fy;
+END;
+DROP TRIGGER IF EXISTS trg_ca_payroll_meta_upd_diff;
+CREATE TRIGGER trg_ca_payroll_meta_upd_diff AFTER UPDATE OF fy, debit, credit ON ca_payroll WHEN OLD.fy IS NOT NEW.fy BEGIN
+  UPDATE ledger_meta_stats SET total_rows = MAX(0, total_rows - 1), total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'ca_payroll' AND fy = OLD.fy;
+  INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at) VALUES ('ca_payroll', NEW.fy, 1, COALESCE(NEW.debit, 0), COALESCE(NEW.credit, 0), datetime('now'))
+  ON CONFLICT(table_name, fy) DO UPDATE SET total_rows = total_rows + 1, total_debit = ROUND(total_debit + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now');
+END;
