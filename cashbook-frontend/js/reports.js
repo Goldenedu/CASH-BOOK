@@ -106,7 +106,7 @@ async function loadReportFinancialData(forceRefresh = false) {
   try {
     const fyVal = document.getElementById('report-fin-fy')?.value || '2026-2027';
     safeShowLoading(true);
-    const res = await callApi('getFinancialReportData', { fy: fyVal, forceRefresh });
+    const res = await callApi('getFinancialReportData', { fy: fyVal, forceRefresh }, 'GET');
     if (res && res.success && res.data) {
       gFinancialReportRawData = res.data;
       renderFinancialReportData(res.data);
@@ -304,7 +304,7 @@ async function loadReportIncomeData(forceRefresh = false, isPageChange = false) 
       searchVal: searchVal,
       unpaidMonthLabel: unpaidMonthLabel,
       forceRefresh: forceRefresh
-    });
+    }, 'GET');
 
     if (res && res.success) {
       const currentUnpaidVal = unpaidFilterEl ? unpaidFilterEl.value : "";
@@ -361,7 +361,7 @@ function changePageReportIncome(delta) {
   const newPage = gIncomeDetailPage + delta;
   if (newPage >= 1 && newPage <= totalPages) {
     gIncomeDetailPage = newPage;
-    loadReportIncomeData(true, true);
+    loadReportIncomeData(false , true);
   }
 }
 
@@ -479,7 +479,7 @@ async function loadReportGeneralData(forceRefresh = false) {
   try {
     const fyVal = document.getElementById('report-general-fy')?.value || '2026-2027';
     safeShowLoading(true);
-    const res = await callApi('getMonthlyIncomeReportData', { fy: fyVal, forceRefresh });
+    const res = await callApi('getMonthlyIncomeReportData', { fy: fyVal, forceRefresh }, 'GET');
     if (res && res.success) {
       gMonthlyIncomeRawData = res;
       if (res.table1) renderInRepTable('report-general-table-1', res.table1.headers || [], res.table1.data || [], res.table1.totalRow, 'emerald');
@@ -579,7 +579,7 @@ async function loadReportStudentData(forceRefresh = false) {
   try {
     const fyVal = document.getElementById('report-student-fy')?.value || '2026-2027';
     safeShowLoading(true);
-    const res = await callApi('getStudentReportDetails', { fy: fyVal, forceRefresh });
+    const res = await callApi('getStudentReportDetails', { fy: fyVal, forceRefresh }, 'GET');
     if (res && res.success) {
       gStudentReportRawData = res;
       renderStudentReportTables();
@@ -703,7 +703,7 @@ async function loadReportStaffFundData(forceRefresh = false) {
     const fyVal = document.getElementById('report-staff-fund-fy')?.value || '2026-2027';
     safeShowLoading(true);
 
-    const res = await callApi('getFundReportData', { fy: fyVal, forceRefresh });
+    const res = await callApi('getFundReportData', { fy: fyVal, forceRefresh }, 'GET');
     if (res && res.success && Array.isArray(res.data)) {
       gStaffFundRawData = res.data;
       renderStaffFundReportData(res.data);

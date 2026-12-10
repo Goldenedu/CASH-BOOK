@@ -330,7 +330,7 @@ CREATE INDEX IF NOT EXISTS idx_student_fy_status ON student(fy, status);
 CREATE INDEX IF NOT EXISTS idx_student_dash_active ON student(fy, status, transfer_date);
 
 -- 4.2 STUDENT TUITION & REGISTRATION INCOME
-CREATE TABLE IF NOT EXISTS income (
+CREATE TABLE income (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   no INTEGER DEFAULT 1,
   effect_date TEXT,
@@ -353,8 +353,7 @@ CREATE TABLE IF NOT EXISTS income (
   created_by TEXT DEFAULT 'Admin',
   created_at TEXT DEFAULT (datetime('now')),
   uniqueid TEXT UNIQUE,
-  is_locked INTEGER DEFAULT 0,
-  FOREIGN KEY (student_id) REFERENCES student(id) ON DELETE SET NULL
+  is_locked INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_income_date ON income(date);
 CREATE INDEX IF NOT EXISTS idx_income_fy_date ON income(fy, date);
@@ -516,8 +515,7 @@ CREATE TABLE IF NOT EXISTS student_money (
   remark TEXT,
   created_by TEXT DEFAULT 'Admin',
   created_at TEXT DEFAULT (datetime('now')),
-  uniqueid TEXT UNIQUE,
-  FOREIGN KEY (student_id) REFERENCES student(id) ON DELETE SET NULL
+  uniqueid TEXT UNIQUE
 );
 CREATE INDEX IF NOT EXISTS idx_student_money_fy_date ON student_money(fy, date);
 CREATE INDEX IF NOT EXISTS idx_student_money_student_id ON student_money(student_id, date);

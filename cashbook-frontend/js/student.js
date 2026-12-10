@@ -216,13 +216,27 @@ async function loadStudentData(forceRefresh = false, isSilent = false) {
     const response = await callApi('getStudentData', {
       page: 1,
       limit: 5000,
-      searchVal: state.searchVal,
       forceRefresh: Boolean(forceRefresh)
     }, 'GET');
 
     if (response && response.data) {
       state.activeData = response.data;
       state.totalRows = response.totalRows || response.data.length || 0;
+
+      // 🔄 Offline Master Cache ကို 0 D1 Reads ဖြင့် အလိုအလျောက် Sync လုပ်ပေးခြင်း
+      try {
+        const byFy = {};
+        state.activeData.forEach(s => {
+          const sFy = String(s.fy || '').trim().replace(/^FY\s*/i, '');
+          if (sFy) {
+            if (!byFy[sFy]) byFy[sFy] = [];
+            byFy[sFy].push(s);
+          }
+        });
+        Object.keys(byFy).forEach(f => {
+          localStorage.setItem(`golden_master_students_${f}`, JSON.stringify(byFy[f]));
+        });
+      } catch (e) { }
 
       populateMainFYFilterStudent();
       updateStatsStudent();
@@ -623,6 +637,13 @@ async function saveStudentForm(e) {
       if (typeof window.clearAllApiCache === 'function') window.clearAllApiCache();
       window.studentsByFyCache = {};
       window.gStudentCacheForMoney = {};
+      try {
+        Object.keys(localStorage).forEach(function (k) {
+          if (k.startsWith('golden_master_students_') || k.includes('getStudentData')) {
+            localStorage.removeItem(k);
+          }
+        });
+      } catch (e) { }
       if (typeof window.invalidateIncomeMasterCache === 'function') {
         window.invalidateIncomeMasterCache(false, true);
       }
@@ -749,6 +770,13 @@ async function deleteStudentEntry(uniqueId) {
       if (typeof window.clearAllApiCache === 'function') window.clearAllApiCache();
       window.studentsByFyCache = {};
       window.gStudentCacheForMoney = {};
+      try {
+        Object.keys(localStorage).forEach(function (k) {
+          if (k.startsWith('golden_master_students_') || k.includes('getStudentData')) {
+            localStorage.removeItem(k);
+          }
+        });
+      } catch (e) { }
       if (typeof window.invalidateIncomeMasterCache === 'function') {
         window.invalidateIncomeMasterCache(false, true);
       }
