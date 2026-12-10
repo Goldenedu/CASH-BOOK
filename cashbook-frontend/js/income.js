@@ -17,6 +17,9 @@ var promoMatrixCache = null;
 var searchTimeoutIncome = null;
 var isIncomeSubmitting = false;
 var incomeFyFilter = ''; // 💡 Active FY Filter
+var gPromoMatrixLoadedThisSession = false;
+var gIncStudentLookupTimer = null;
+var gIncStudentLookupSeq = 0;
 
 /**
  * 💡 Update Labels to include (MMK) automatically
@@ -207,19 +210,38 @@ async function loadIncomeData(isSilent, forceRefresh) {
 }
 
 /**
- * 💡 Preload Promotion Matrix Rates & Expose Global Cache Invalidator
+ * 💡 1. Session-Fresh Promotion Matrix Preloader (1x per session with `matrixOnly: true` -> ~30 rows, 0 income reads!)
  */
 async function preloadPromotionMatrix(forceRefresh = false) {
   try {
     if (forceRefresh) {
       promoMatrixCache = null;
       window.promoMatrixCache = null;
+      gPromoMatrixLoadedThisSession = false;
       try { localStorage.removeItem('golden_master_promo_matrix'); } catch (e) { }
+    } else if (gPromoMatrixLoadedThisSession && Array.isArray(promoMatrixCache) && promoMatrixCache.length > 0) {
+      // ⚡ ယခု Session အတွင်း D1 မှ အသစ်ဆွဲပြီးသားဖြစ်ပါက 0 D1 Reads ဖြင့် တန်းသုံးမည်
+      return;
     }
-    var res = await callApi('getPromotionData', { forceRefresh: Boolean(forceRefresh) }, 'GET');
+
+    // Offline ဖြစ်နေပါက localStorage cache ကို အသုံးပြုမည်
+    if (!navigator.onLine) {
+      try {
+        var offlineSaved = localStorage.getItem('golden_master_promo_matrix');
+        if (offlineSaved) {
+          promoMatrixCache = JSON.parse(offlineSaved);
+          window.promoMatrixCache = promoMatrixCache;
+        }
+      } catch (e) { }
+      return;
+    }
+
+    // ⚡ Online ဖြစ်ပါက Session တစ်ခုလျှင် ၁ ကြိမ်တည်း `matrixOnly: true` ဖြင့် FY အားလုံး၏ နှုန်းထားအသစ် ဆွဲယူသည်
+    var res = await callApi('getPromotionData', { matrixOnly: true, forceRefresh: Boolean(forceRefresh) }, 'GET');
     if (res && res.success) {
       promoMatrixCache = res.data || [];
       window.promoMatrixCache = promoMatrixCache;
+      gPromoMatrixLoadedThisSession = true;
       try { localStorage.setItem('golden_master_promo_matrix', JSON.stringify(promoMatrixCache)); } catch (e) { }
     }
   } catch (e) {
@@ -358,9 +380,10 @@ function renderTableIncome() {
 }
 
 /**
- * 💡 FY-Scoped Student Lookup & Live Rate Calculation (Offline-First + Multi-FY Server Lookup Fallback)
+ * 💡 2. Debounced, Race-Proof & 1-Row FY-Aware Student Lookup (1,230 rows -> 1 row!)
  */
 async function onStudentIdOrFYChangeIncome() {
+  var mySeq = ++gIncStudentLookupSeq; // 🛡️ Prevents out-of-order response overwriting newer Student ID!
   var fyRawVal = document.getElementById('inc-fy')?.value || window.getCurrentAcademicYear();
   var fyVal = String(fyRawVal).trim().replace(/^FY\s*/i, '');
   var idVal = document.getElementById('inc-id-search')?.value.trim();
@@ -371,69 +394,58 @@ async function onStudentIdOrFYChangeIncome() {
   if (!idVal) {
     if (fyidShow) fyidShow.value = "";
     if (fyidNameShow) fyidNameShow.value = "";
+    if (document.getElementById('inc-class')) document.getElementById('inc-class').value = "";
+    if (document.getElementById('inc-promo')) document.getElementById('inc-promo').value = "";
     resetIncomeAmounts(0);
     return;
   }
 
+  var idValNum = window.parseCleanIntId(idVal);
+  if (!idValNum || isNaN(idValNum) || idValNum <= 0) return;
+
   var fyShort = window.getFyShortCode(fyVal);
-  var paddedId = String(idVal).padStart(4, '0');
+  var paddedId = String(idValNum).padStart(4, '0');
   var targetFyid = `${fyShort}-STU-${paddedId}`;
 
-  // 📶 1. Offline-First: Check localStorage pre-fetched master cache for selected FY
+  // 📶 1. Offline-First: Check Memory Cache or LocalStorage Master Cache for selected FY (0 D1 Reads)
   if (!studentsByFyCache[fyVal]) {
     try {
-      const cacheKey = `golden_master_students_${fyVal}`;
-      const localCached = localStorage.getItem(cacheKey);
+      var localCached = localStorage.getItem(`golden_master_students_${fyVal}`);
       if (localCached) {
         studentsByFyCache[fyVal] = JSON.parse(localCached);
       }
     } catch (e) { }
   }
 
-  if (!studentsByFyCache[fyVal] && navigator.onLine) {
-    if (fyidNameShow) fyidNameShow.value = "ကျောင်းသား စာရင်း ရှာဖွေနေပါသည်...";
-    try {
-      var res = await callApi('getStudentData', { fy: fyVal, limit: 5000, forceRefresh: true }, 'GET');
-      if (res && res.success) {
-        studentsByFyCache[fyVal] = res.data || [];
-        try { localStorage.setItem(`golden_master_students_${fyVal}`, JSON.stringify(studentsByFyCache[fyVal])); } catch (e) { }
-      }
-    } catch (e) {
-      console.error("Failed to load students for FY " + fyVal, e);
-    }
-  }
-
   var list = studentsByFyCache[fyVal] || [];
-  var idValNum = window.parseCleanIntId(idVal);
-
-  // Selected FY နှင့် ကိုက်ညီသော Row ကို ဦးစားပေးရှာသည်
   var student = list.find(function (s) {
     var sFy = String(s.fy || '').trim().replace(/^FY\s*/i, '');
     var sFyid = window.sanitizeFyidStr(s.fyid || '').toLowerCase();
     var sStudentIdNum = window.parseCleanIntId(s.student_id ?? s.studentId ?? s.id);
-
-    var fyMatches = (!sFy || sFy === fyVal);
-    var fyidMatches = (sFyid === targetFyid.toLowerCase());
-    var idMatches = (!isNaN(sStudentIdNum) && !isNaN(idValNum) && sStudentIdNum === idValNum);
-
-    return fyMatches && (fyidMatches || idMatches);
+    return (!sFy || sFy === fyVal) && (sFyid === targetFyid.toLowerCase() || sStudentIdNum === idValNum);
   });
 
-  // 🔍 2. Multi-FY Server Lookup Fallback:
-  // Local cache တွင် မတွေ့ပါက (သို့) ကျောင်းသားကို 2027-2028 သို့ ပြောင်းထားပြီး 2026-2027 လခကျန် လာသွင်းသည့်အခါ
-  // 1-Row `lookupStudentById` ဖြင့် တိုက်ရိုက် ရှာဖွေပေးသည်
-  if (!student && navigator.onLine && idValNum > 0) {
+  // 🚀 2. 1-Row Server Seek (`lookupStudentById`) — Reads 1 row instead of 1,230 rows!
+  if (!student && navigator.onLine) {
+    if (fyidNameShow) fyidNameShow.value = "ကျောင်းသား စာရင်း ရှာဖွေနေပါသည်...";
     try {
       var singleRes = await callApi('lookupStudentById', { studentId: idValNum, fy: fyVal }, 'GET');
+      if (mySeq !== gIncStudentLookupSeq) return; // 🛡️ Stale response discarded!
+
       if (singleRes && singleRes.success && singleRes.data) {
-        student = singleRes.data;
+        student = { ...singleRes.data, fy: fyVal };
         if (!Array.isArray(studentsByFyCache[fyVal])) studentsByFyCache[fyVal] = [];
-        studentsByFyCache[fyVal].push(student);
+        var alreadyCached = studentsByFyCache[fyVal].some(function (s) {
+          return window.parseCleanIntId(s.student_id ?? s.studentId ?? s.id) === idValNum;
+        });
+        if (!alreadyCached) studentsByFyCache[fyVal].push(student);
       }
     } catch (e) {
-      console.warn("Multi-FY lookupStudentById fallback warning:", e);
+      console.warn("Multi-FY lookupStudentById warning:", e);
     }
   }
+
+  if (mySeq !== gIncStudentLookupSeq) return; // 🛡️ Double-check before mutating DOM
 
   if (student) {
     var stuFyClean = String(student.fy || fyVal).trim().replace(/^FY\s*/i, '');
@@ -476,7 +488,7 @@ function resetIncomeAmounts(amount = 0) {
 }
 
 /**
- * 💡 Precision Promotion Matrix Rate Auto-Calculation (Offline-First Supported)
+ * 💡 3. Strict FY-First Promotion Matrix Rate Auto-Calculation
  */
 async function onAccountNameOrCategoryChangeIncome() {
   var fyVal = document.getElementById('inc-fy')?.value || window.getCurrentAcademicYear();
@@ -501,22 +513,17 @@ async function onAccountNameOrCategoryChangeIncome() {
     return;
   }
 
-  if (!promoMatrixCache || !Array.isArray(promoMatrixCache) || promoMatrixCache.length === 0) {
-    try {
-      const cachedPromo = localStorage.getItem('golden_master_promo_matrix');
-      if (cachedPromo) {
-        promoMatrixCache = JSON.parse(cachedPromo);
-      }
-    } catch (e) { }
-  }
+  // Ensure session-fresh Promotion Matrix (and auto-refresh once if selected FY is missing from cache)
+  var hasSelectedFyInCache = Array.isArray(promoMatrixCache) && promoMatrixCache.some(function (r) {
+    return String(r.fy || '').trim().replace(/^FY\s*/i, '') === cleanFy;
+  });
 
-  if ((!promoMatrixCache || promoMatrixCache.length === 0) && navigator.onLine) {
+  if ((!Array.isArray(promoMatrixCache) || promoMatrixCache.length === 0 || (!hasSelectedFyInCache && !gPromoMatrixLoadedThisSession)) && navigator.onLine) {
+    await preloadPromotionMatrix(!gPromoMatrixLoadedThisSession);
+  } else if (!Array.isArray(promoMatrixCache) || promoMatrixCache.length === 0) {
     try {
-      var res = await callApi('getPromotionData', {}, 'GET');
-      if (res && res.success) {
-        promoMatrixCache = res.data || [];
-        localStorage.setItem('golden_master_promo_matrix', JSON.stringify(promoMatrixCache));
-      }
+      var cachedPromo = localStorage.getItem('golden_master_promo_matrix');
+      if (cachedPromo) promoMatrixCache = JSON.parse(cachedPromo);
     } catch (e) { }
   }
 
@@ -526,13 +533,24 @@ async function onAccountNameOrCategoryChangeIncome() {
     var cleanClass = classVal.toLowerCase().replace(/\s+/g, '');
     var cleanCat = categoryVal.toLowerCase().replace(/\s+/g, '');
 
+    // 🎯 Priority 1: Exact Selected FY + Exact Class + Exact Category
     var match = promoMatrixCache.find(function (r) {
       var rFy = String(r.fy || '').trim().replace(/^FY\s*/i, '');
       var rClass = String(r.class || '').trim().toLowerCase().replace(/\s+/g, '');
       var rCat = String(r.category || '').trim().toLowerCase().replace(/\s+/g, '');
-      return (!rFy || rFy === cleanFy) && (rClass === cleanClass) && (rCat === cleanCat);
+      return (rFy === cleanFy) && (rClass === cleanClass) && (rCat === cleanCat);
     });
 
+    // 🎯 Priority 2: Exact Selected FY + Exact Class (Category fallback within same FY)
+    if (!match) {
+      match = promoMatrixCache.find(function (r) {
+        var rFy = String(r.fy || '').trim().replace(/^FY\s*/i, '');
+        var rClass = String(r.class || '').trim().toLowerCase().replace(/\s+/g, '');
+        return (rFy === cleanFy) && (rClass === cleanClass);
+      });
+    }
+
+    // 🎯 Priority 3: Cross-FY Fallback (Only if selected FY has no rate configured yet)
     if (!match) {
       match = promoMatrixCache.find(function (r) {
         var rClass = String(r.class || '').trim().toLowerCase().replace(/\s+/g, '');
@@ -542,7 +560,9 @@ async function onAccountNameOrCategoryChangeIncome() {
     }
 
     if (!match) {
-      match = promoMatrixCache.find(r => r.class && r.class.toLowerCase().replace(/\s+/g, '') === cleanClass);
+      match = promoMatrixCache.find(function (r) {
+        return r.class && r.class.toLowerCase().replace(/\s+/g, '') === cleanClass;
+      });
     }
 
     if (match) {
@@ -609,33 +629,33 @@ function updateSplitAmountsIncome() {
 }
 
 /**
- * 💡 Dynamic Event Binder for Modal Inputs (Includes `#inc-fy` Live Change Binding!)
+ * 💡 4. Event Binder (250ms Debounce on ID typing, Immediate on FY/Account/Class/Promo change!)
  */
 function bindIncomeModalLiveEvents() {
   var fyEl = document.getElementById('inc-fy');
   if (fyEl) {
-    fyEl.onchange = onStudentIdOrFYChangeIncome;
-  }
-
-  var accEl = document.getElementById('inc-account-name') || document.getElementById('inc-account');
-  if (accEl) {
-    accEl.onchange = onAccountNameOrCategoryChangeIncome;
-  }
-
-  var catEl = document.getElementById('inc-category');
-  if (catEl) {
-    catEl.onchange = onAccountNameOrCategoryChangeIncome;
-  }
-
-  var classEl = document.getElementById('inc-class');
-  if (classEl) {
-    classEl.onchange = onAccountNameOrCategoryChangeIncome;
+    fyEl.onchange = function () {
+      clearTimeout(gIncStudentLookupTimer);
+      onStudentIdOrFYChangeIncome();
+    };
   }
 
   var idSearchEl = document.getElementById('inc-id-search');
   if (idSearchEl) {
-    idSearchEl.oninput = onStudentIdOrFYChangeIncome;
+    idSearchEl.oninput = function () {
+      clearTimeout(gIncStudentLookupTimer);
+      gIncStudentLookupTimer = setTimeout(onStudentIdOrFYChangeIncome, 250);
+    };
   }
+
+  var accEl = document.getElementById('inc-account-name') || document.getElementById('inc-account');
+  if (accEl) accEl.onchange = onAccountNameOrCategoryChangeIncome;
+
+  var catEl = document.getElementById('inc-category');
+  if (catEl) catEl.onchange = onAccountNameOrCategoryChangeIncome;
+
+  var classEl = document.getElementById('inc-class');
+  if (classEl) classEl.onchange = onAccountNameOrCategoryChangeIncome;
 
   var promoEl = document.getElementById('inc-promo');
   if (promoEl) {

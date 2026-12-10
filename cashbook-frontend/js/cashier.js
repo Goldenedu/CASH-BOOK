@@ -162,7 +162,7 @@ function switchCashierSubTab(subTab, useCache) {
 }
 
 /**
- * 💡 Load Cashier Data (Scoped by Selected FY Filter + Accurate KPIs)
+ * 💡 1. Load Cashier Data (True Server-Side 20-Row Pagination -> 2,000 rows -> 21 rows!)
  */
 async function loadCashierData(useCache) {
   useCache = useCache !== undefined ? useCache : true;
@@ -174,28 +174,38 @@ async function loadCashierData(useCache) {
       return;
     }
 
-    const cacheKey = `getCashierData_${JSON.stringify({ bookName: currentCashierSubBook, fy: selectedFy })}`;
+    const searchVal = (document.getElementById('cashier-search')?.value || '').trim();
+    const dateFrom = document.getElementById('ca-date-from')?.value || '';
+    const dateTo = document.getElementById('ca-date-to')?.value || '';
+
+    const reqPayload = {
+      bookName: currentCashierSubBook,
+      fy: selectedFy,
+      page: currentCashierPage,
+      limit: CASHIER_PAGE_SIZE, // 🚀 20 rows only (was 2000!)
+      searchVal,
+      dateFrom,
+      dateTo,
+      forceRefresh: !useCache
+    };
+
+    const cacheKey = `getCashierData_${JSON.stringify(reqPayload)}`;
     const hasCache = useCache && !!window.getApiCache(cacheKey);
 
     if (!hasCache && typeof toggleLoading === 'function') {
       toggleLoading(true);
     }
 
-    const response = await callApi('getCashierData', {
-      bookName: currentCashierSubBook,
-      fy: selectedFy,
-      page: 1,
-      limit: 2000,
-      forceRefresh: !useCache
-    });
+    const response = await callApi('getCashierData', reqPayload);
 
     if (response && response.success) {
       allCashierData = response.data || [];
       window.allCashierData = allCashierData;
-      currentCashierTotalRows = response.totalRows || allCashierData.length || 0;
+      filteredCashierData = allCashierData;
+      currentCashierTotalRows = Number(response.totalRows ?? allCashierData.length ?? 0);
 
       renderStatsCashier(response.stats || { totalIncome: 0, totalExpense: 0, balance: 0 }, currentCashierTotalRows);
-      applyCashierSearchAndRender();
+      renderCashierTable();
     }
   } catch (error) {
     console.error('Failed to load Cashier data:', error);
@@ -354,25 +364,30 @@ function clearDateFilterCashier() {
   setQuickDateCashier('all');
 }
 
+/**
+ * 💡 2. Search & Date Filter Handlers (Server-Side for 5 Books, Instant Client-Side for todayIncome)
+ */
 function applyCashierSearchAndRender() {
-  const searchInput = document.getElementById('cashier-search');
-  const query = searchInput ? searchInput.value.trim() : '';
+  if (currentCashierSubBook === 'todayIncome') {
+    const query = (document.getElementById('cashier-search')?.value || '').trim();
+    const fromDate = document.getElementById('ca-date-from')?.value || '';
+    const toDate = document.getElementById('ca-date-to')?.value || '';
+    filteredCashierData = filterCashierData(allCashierData, query, fromDate, toDate);
+    currentCashierPage = 1;
+    renderCashierTable();
+    return;
+  }
 
-  const fromEl = document.getElementById('ca-date-from');
-  const toEl = document.getElementById('ca-date-to');
-  const fromDate = fromEl ? fromEl.value : '';
-  const toDate = toEl ? toEl.value : '';
-
-  filteredCashierData = filterCashierData(allCashierData, query, fromDate, toDate);
   currentCashierPage = 1;
-  renderCashierTable();
+  loadCashierData(true);
 }
 
 function onSearchInputCashier() {
   if (searchTimeoutCashier) clearTimeout(searchTimeoutCashier);
+  const delay = (currentCashierSubBook === 'todayIncome') ? 150 : 400;
   searchTimeoutCashier = setTimeout(() => {
     applyCashierSearchAndRender();
-  }, 150);
+  }, delay);
 }
 
 /**
@@ -434,7 +449,7 @@ function renderCashierTableHead() {
 }
 
 /**
- * 💡 Render Table Grid Rows (Crash-Proof parseCleanNum, escapeHtml)
+ * 💡 3. Render Table Grid Rows (Handles Server-Side 20-Row Slice & Client-Side todayIncome)
  */
 function renderCashierTable() {
   renderCashierTableHead();
@@ -444,16 +459,23 @@ function renderCashierTable() {
 
   tbody.innerHTML = '';
 
-  const totalEntries = filteredCashierData.length;
-  const totalPages = Math.ceil(totalEntries / CASHIER_PAGE_SIZE) || 1;
-  if (currentCashierPage > totalPages) currentCashierPage = totalPages;
-
-  const startIndex = (currentCashierPage - 1) * CASHIER_PAGE_SIZE;
-  const endIndex = Math.min(startIndex + CASHIER_PAGE_SIZE, totalEntries);
-  const pageItems = filteredCashierData.slice(startIndex, endIndex);
-
   const isTodayIncomeTab = (currentCashierSubBook === 'todayIncome');
   const isViewer = (window.AppState ? window.AppState.currentUserRole : '') === "Viewer";
+
+  let totalEntries, startIndex, endIndex, pageItems;
+  if (isTodayIncomeTab) {
+    totalEntries = filteredCashierData.length;
+    const totalPages = Math.ceil(totalEntries / CASHIER_PAGE_SIZE) || 1;
+    if (currentCashierPage > totalPages) currentCashierPage = totalPages;
+    startIndex = (currentCashierPage - 1) * CASHIER_PAGE_SIZE;
+    endIndex = Math.min(startIndex + CASHIER_PAGE_SIZE, totalEntries);
+    pageItems = filteredCashierData.slice(startIndex, endIndex);
+  } else {
+    totalEntries = currentCashierTotalRows || 0;
+    startIndex = (currentCashierPage - 1) * CASHIER_PAGE_SIZE;
+    pageItems = allCashierData || [];
+    endIndex = Math.min(startIndex + pageItems.length, totalEntries);
+  }
 
   if (pageItems.length === 0) {
     tbody.innerHTML = `<tr><td colspan="${isTodayIncomeTab ? '19' : '17'}" class="text-center py-8 text-slate-500 font-bold">ရှာဖွေမှုနှင့် ကိုက်ညီသော စာရင်း မရှိပါ။</td></tr>`;
@@ -542,9 +564,19 @@ function updateCashierPaginationInfo(start, end, total) {
   if (btnNext) btnNext.disabled = (end >= total);
 }
 
+/**
+ * 💡 4. Pagination Handler
+ */
 function changePageCashier(delta) {
-  currentCashierPage += delta;
-  renderCashierTable();
+  const newPage = Math.max(1, currentCashierPage + delta);
+  if (newPage === currentCashierPage) return;
+  currentCashierPage = newPage;
+
+  if (currentCashierSubBook === 'todayIncome') {
+    renderCashierTable();
+  } else {
+    loadCashierData(true);
+  }
 }
 
 /**
@@ -789,69 +821,112 @@ function onFyFilterChangeCashier() {
 }
 
 /**
- * 💡 CONTEXT-AWARE CSV EXPORTER
+ * 💡 5. On-Demand Full CSV Exporter (Downloads ALL filtered rows only when user clicks Export)
  */
-function exportToCSVCashier() {
-  if (!allCashierData || allCashierData.length === 0) {
-    if (typeof showToast === 'function') showToast("ERROR", "ထုတ်ယူရန် မည်သည့် စာရင်းမျှ မရှိပါ။");
-    return;
+async function exportToCSVCashier() {
+  try {
+    let exportRows = [];
+
+    if (currentCashierSubBook === 'todayIncome') {
+      exportRows = filteredCashierData.length > 0 ? filteredCashierData : allCashierData;
+    } else {
+      if (typeof toggleLoading === 'function') toggleLoading(true);
+      const selectedFy = ensureCashierFyFilterDropdown();
+      const searchVal = (document.getElementById('cashier-search')?.value || '').trim();
+      const dateFrom = document.getElementById('ca-date-from')?.value || '';
+      const dateTo = document.getElementById('ca-date-to')?.value || '';
+
+      const chunkSize = 5000;
+      let page = 1;
+      let totalRows = 0;
+
+      while (true) {
+        const res = await callApi('getCashierData', {
+          bookName: currentCashierSubBook,
+          fy: selectedFy,
+          page,
+          limit: chunkSize,
+          isExport: true,
+          searchVal,
+          dateFrom,
+          dateTo,
+          forceRefresh: true
+        });
+        if (!res || !res.success) {
+          throw new Error(res?.message || "CSV Export ဒေတာ ရယူ၍ မရပါ။");
+        }
+        const batch = res.data || [];
+        if (page === 1) totalRows = res.totalRows || batch.length;
+        exportRows = exportRows.concat(batch);
+        if (batch.length < chunkSize || exportRows.length >= totalRows) break;
+        page++;
+      }
+    }
+
+    if (!exportRows || exportRows.length === 0) {
+      if (typeof showToast === 'function') showToast("ERROR", "ထုတ်ယူရန် မည်သည့် စာရင်းမျှ မရှိပါ။");
+      return;
+    }
+
+    let csv = "";
+    if (currentCashierSubBook === 'todayIncome') {
+      csv = "NO,EFFECT DATE,DATE,FY,ID,FYID,FYID NAME,CLASS,CATEGORY,ACCOUNT NAME,METHOD,DEBIT,CREDIT,AUT AMOUNT,PROMO,MY,VR NO,REMARK\n";
+      exportRows.forEach((r, idx) => {
+        csv += `${r.no || (idx + 1)},` +
+          `${safeCsvCell(r.effDate || r.date || '')},` +
+          `${safeCsvCell(r.date || '')},` +
+          `${safeCsvCell(r.fy || '')},` +
+          `${safeCsvCell(r.id || '')},` +
+          `${safeCsvCell(r.fyid || '')},` +
+          `${safeCsvCell(r.fyidName || '')},` +
+          `${safeCsvCell(r.class || '')},` +
+          `${safeCsvCell(r.category || '')},` +
+          `${safeCsvCell(r.accountName || '')},` +
+          `${safeCsvCell(r.method || '')},` +
+          `${r.debit || 0},` +
+          `${r.credit || 0},` +
+          `${r.autAmount || 0},` +
+          `${safeCsvCell(r.promo || '')},` +
+          `${safeCsvCell(r.my || '')},` +
+          `${safeCsvCell(r.vrNo || '')},` +
+          `${safeCsvCell(r.remark || '')}\n`;
+      });
+    } else {
+      csv = "NO,DATE,RESPONSIBILITY PERSON,CATEGORY,DESCRIPTION,METHOD,DEBIT,CREDIT,BALANCES,TRANSFER,VR NO,MY,FY,BOOK NAME,CREATED BY,CREATED AT,UNIQUEID\n";
+      exportRows.forEach((r, idx) => {
+        csv += `${r.no || (idx + 1)},` +
+          `${safeCsvCell(r.date || '')},` +
+          `${safeCsvCell(r.respPerson || '')},` +
+          `${safeCsvCell(r.category || '')},` +
+          `${safeCsvCell(r.description || '')},` +
+          `${safeCsvCell(r.method || '')},` +
+          `${r.debit || 0},` +
+          `${r.credit || 0},` +
+          `${r.balances || 0},` +
+          `${safeCsvCell(r.transfer || '')},` +
+          `${safeCsvCell(r.vrNo || '')},` +
+          `${safeCsvCell(r.my || '')},` +
+          `${safeCsvCell(r.fy || '')},` +
+          `${safeCsvCell(r.bookName || '')},` +
+          `${safeCsvCell(r.createdBy || '')},` +
+          `${safeCsvCell(r.createdAt || '')},` +
+          `${safeCsvCell(r.uniqueId || '')}\n`;
+      });
+    }
+
+    const blob = new Blob(["\uFEFF" + csv], { type: 'text/csv;charset=utf-8;' });
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = `${currentCashierSubBook}_export_${new Date().toISOString().slice(0, 10)}.csv`;
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  } catch (err) {
+    if (typeof showToast === 'function') showToast("ERROR", "CSV Export အမှား: " + err.message);
+  } finally {
+    if (typeof toggleLoading === 'function') toggleLoading(false);
   }
-
-  let csv = "";
-
-  if (currentCashierSubBook === 'todayIncome') {
-    csv = "NO,EFFECT DATE,DATE,FY,ID,FYID,FYID NAME,CLASS,CATEGORY,ACCOUNT NAME,METHOD,DEBIT,CREDIT,AUT AMOUNT,PROMO,MY,VR NO,REMARK\n";
-    allCashierData.forEach((r, idx) => {
-      csv += `${r.no || (idx + 1)},` +
-        `${safeCsvCell(r.effDate || r.date || '')},` +
-        `${safeCsvCell(r.date || '')},` +
-        `${safeCsvCell(r.fy || '')},` +
-        `${safeCsvCell(r.id || '')},` +
-        `${safeCsvCell(r.fyid || '')},` +
-        `${safeCsvCell(r.fyidName || '')},` +
-        `${safeCsvCell(r.class || '')},` +
-        `${safeCsvCell(r.category || '')},` +
-        `${safeCsvCell(r.accountName || '')},` +
-        `${safeCsvCell(r.method || '')},` +
-        `${r.debit || 0},` +
-        `${r.credit || 0},` +
-        `${r.autAmount || 0},` +
-        `${safeCsvCell(r.promo || '')},` +
-        `${safeCsvCell(r.my || '')},` +
-        `${safeCsvCell(r.vrNo || '')},` +
-        `${safeCsvCell(r.remark || '')}\n`;
-    });
-  } else {
-    csv = "NO,DATE,RESPONSIBILITY PERSON,CATEGORY,DESCRIPTION,METHOD,DEBIT,CREDIT,BALANCES,TRANSFER,VR NO,MY,FY,BOOK NAME,CREATED BY,CREATED AT,UNIQUEID\n";
-    allCashierData.forEach((r, idx) => {
-      csv += `${r.no || (idx + 1)},` +
-        `${safeCsvCell(r.date || '')},` +
-        `${safeCsvCell(r.respPerson || '')},` +
-        `${safeCsvCell(r.category || '')},` +
-        `${safeCsvCell(r.description || '')},` +
-        `${safeCsvCell(r.method || '')},` +
-        `${r.debit || 0},` +
-        `${r.credit || 0},` +
-        `${r.balances || 0},` +
-        `${safeCsvCell(r.transfer || '')},` +
-        `${safeCsvCell(r.vrNo || '')},` +
-        `${safeCsvCell(r.my || '')},` +
-        `${safeCsvCell(r.fy || '')},` +
-        `${safeCsvCell(r.bookName || '')},` +
-        `${safeCsvCell(r.createdBy || '')},` +
-        `${safeCsvCell(r.createdAt || '')},` +
-        `${safeCsvCell(r.uniqueId || '')}\n`;
-    });
-  }
-
-  const blob = new Blob(["\uFEFF" + csv], { type: 'text/csv;charset=utf-8;' });
-  const link = document.createElement("a");
-  link.href = URL.createObjectURL(blob);
-  link.download = `${currentCashierSubBook}_export_${new Date().toISOString().slice(0, 10)}.csv`;
-  link.style.display = 'none';
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
 }
 
 // 💡 EXPOSE GLOBALLY
