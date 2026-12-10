@@ -69,13 +69,13 @@ export async function getStudentData(db, body) {
     let whereClauses = [];
     let params = [];
 
-    // 1. Fiscal Year Filter
+    // 1. Fiscal Year Filter (Normalized `fy = ?` Index Seek)
     if (body.fy && body.fy !== 'all') {
-      whereClauses.push(`(fy IN (?, ?))`);
-      params.push(activeFy, `FY ${activeFy}`);
+      whereClauses.push(`fy = ?`);
+      params.push(activeFy);
     }
 
-    // 2. Class / Grade Filter (SQL Level Seek)
+    // 2. Class / Grade Filter
     if (classFilter && classFilter !== 'all') {
       whereClauses.push(`class = ?`);
       params.push(classFilter);
@@ -90,19 +90,7 @@ export async function getStudentData(db, body) {
 
     const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
 
-    const statsQuery = `
-      SELECT 
-        COUNT(id) as totalCount,
-        COALESCE(SUM(CASE WHEN status = 'Active' THEN 1 ELSE 0 END), 0) as activeCount,
-        COALESCE(SUM(CASE WHEN COALESCE(status, '') != 'Active' THEN 1 ELSE 0 END), 0) as inactiveCount
-      FROM student ${whereSql}
-    `;
-    const statsRow = await db.prepare(statsQuery).bind(...params).first() || { totalCount: 0, activeCount: 0, inactiveCount: 0 };
-
-    const totalRows = statsRow.totalCount || 0;
-    const totalActive = statsRow.activeCount || 0;
-    const totalInactive = statsRow.inactiveCount || 0;
-
+    // 🚀 1-Pass Data Fetch (Avoids scanning `student` table twice when all rows fit in `limit`)
     const dataQuery = `
       SELECT id, student_id, no, stu_status, date, fy, fyid, name, fyid_name, class, category, promo, status, transfer_date, gender, parents_name, phone_no, address, uniqueid 
       FROM student 
@@ -112,6 +100,31 @@ export async function getStudentData(db, body) {
     `;
     const rowsRes = await db.prepare(dataQuery).bind(...params, limit, offset).all();
     const rawRows = rowsRes.results || [];
+
+    let totalRows = 0;
+    let totalActive = 0;
+    let totalInactive = 0;
+
+    if (offset === 0 && rawRows.length < limit) {
+      // ⚡ All matching rows already fetched in 1 pass -> 0 extra COUNT/SUM query!
+      totalRows = rawRows.length;
+      rawRows.forEach(r => {
+        if (r.status === 'Active') totalActive++;
+        else totalInactive++;
+      });
+    } else {
+      const statsRow = await db.prepare(`
+        SELECT 
+          COUNT(id) as totalCount,
+          COALESCE(SUM(CASE WHEN status = 'Active' THEN 1 ELSE 0 END), 0) as activeCount,
+          COALESCE(SUM(CASE WHEN COALESCE(status, '') != 'Active' THEN 1 ELSE 0 END), 0) as inactiveCount
+        FROM student ${whereSql}
+      `).bind(...params).first() || { totalCount: 0, activeCount: 0, inactiveCount: 0 };
+
+      totalRows = statsRow.totalCount || 0;
+      totalActive = statsRow.activeCount || 0;
+      totalInactive = statsRow.inactiveCount || 0;
+    }
 
     const formattedRows = rawRows.map(row => {
       const transDateVal = row.transfer_date || '';

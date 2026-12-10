@@ -148,15 +148,20 @@ async function createTargetCashierTransferStatement(db, body, sourceBookTitle, t
 }
 
 /**
- * 💡 Fetch Cashier Sub-Ledger Data (Wave 2: 1-Row Meta Stats + Index-Only Pagination)
+ * 💡 Fetch Cashier Sub-Ledger Data (True Server-Side 20-Row Pagination + Date Range + CSV Export)
  */
 export async function getCashierData(db, body) {
   try {
     const rawBook = body.bookName || "CABank";
     const { tableName, bookTitle } = getCashierMeta(rawBook);
     const searchVal = String(body.searchVal || "").trim();
+    const dateFrom = String(body.dateFrom || body.fromDate || "").trim();
+    const dateTo = String(body.dateTo || body.toDate || "").trim();
+    const isExport = body.isExport === true || body.isExport === 'true';
+
     const page = Math.max(1, parseInt(body.page || 1, 10) || 1);
-    const limit = Math.min(2000, Math.max(1, parseInt(body.limit || 50, 10) || 50));
+    const maxLimit = isExport ? 5000 : 2000;
+    const limit = Math.min(maxLimit, Math.max(1, parseInt(body.limit || 20, 10) || 20));
     const offset = (page - 1) * limit;
 
     const activeFy = normalizeFyStr(body.fy || `FY ${getCurrentAcademicYear()}`);
@@ -167,59 +172,84 @@ export async function getCashierData(db, body) {
     let totalExpense = 0;
     let metaTotalRows = null;
 
-    const metaStats = await readCashierMetaStats(db, tableName, isAllFy, activeFy);
-    if (metaStats.found) {
-      totalIncome = metaStats.totalIncome;
-      totalExpense = metaStats.totalExpense;
-      metaTotalRows = metaStats.totalRows;
-    } else {
-      const fallbackStats = !isAllFy
-        ? await db.prepare(`
-            SELECT COUNT(id) as cnt, COALESCE(SUM(debit), 0) as totalIncome, COALESCE(SUM(credit), 0) as totalExpense
-            FROM ${tableName} WHERE fy = ?
-          `).bind(activeFy).first()
-        : await db.prepare(`
-            SELECT COUNT(id) as cnt, COALESCE(SUM(debit), 0) as totalIncome, COALESCE(SUM(credit), 0) as totalExpense
-            FROM ${tableName}
-          `).first();
+    if (!isExport) {
+      const metaStats = await readCashierMetaStats(db, tableName, isAllFy, activeFy);
+      if (metaStats.found) {
+        totalIncome = metaStats.totalIncome;
+        totalExpense = metaStats.totalExpense;
+        metaTotalRows = metaStats.totalRows;
+      } else {
+        const fallbackStats = !isAllFy
+          ? await db.prepare(`
+              SELECT COUNT(id) as cnt, COALESCE(SUM(debit), 0) as totalIncome, COALESCE(SUM(credit), 0) as totalExpense
+              FROM ${tableName} WHERE fy = ?
+            `).bind(activeFy).first()
+          : await db.prepare(`
+              SELECT COUNT(id) as cnt, COALESCE(SUM(debit), 0) as totalIncome, COALESCE(SUM(credit), 0) as totalExpense
+              FROM ${tableName}
+            `).first();
 
-      totalIncome = parseFloat(fallbackStats?.totalIncome || 0);
-      totalExpense = parseFloat(fallbackStats?.totalExpense || 0);
-      metaTotalRows = parseInt(fallbackStats?.cnt || 0, 10);
+        totalIncome = parseFloat(fallbackStats?.totalIncome || 0);
+        totalExpense = parseFloat(fallbackStats?.totalExpense || 0);
+        metaTotalRows = parseInt(fallbackStats?.cnt || 0, 10);
+      }
     }
 
     const balance = totalIncome - totalExpense;
 
-    const baseWhere = !isAllFy ? [`fy = ?`] : [];
-    const baseParams = !isAllFy ? [activeFy] : [];
+    const whereClauses = !isAllFy ? [`fy = ?`] : [];
+    const params = !isAllFy ? [activeFy] : [];
+
+    if (dateFrom) {
+      whereClauses.push(`date >= ?`);
+      params.push(dateFrom);
+    }
+    if (dateTo) {
+      whereClauses.push(`date <= ?`);
+      params.push(dateTo);
+    }
+    if (searchVal) {
+      const p = `%${searchVal}%`;
+      whereClauses.push(
+        `(description LIKE ? OR category LIKE ? OR responsibility_person LIKE ? OR vr_no LIKE ? OR method LIKE ? OR transfer LIKE ? OR CAST(debit AS TEXT) LIKE ? OR CAST(credit AS TEXT) LIKE ?)`
+      );
+      params.push(p, p, p, p, p, p, p, p);
+    }
+
+    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
     const selectCols = `id, no, date, responsibility_person as respPerson, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, created_by, created_at, is_locked, uniqueid`;
 
+    const hasFilters = Boolean(searchVal || dateFrom || dateTo);
     let rawRows = [];
     let totalRows = 0;
 
-    if (!searchVal) {
+    if (isExport) {
+      const expBatch = [
+        db.prepare(`SELECT ${selectCols} FROM ${tableName} ${whereSql} ORDER BY no DESC, id DESC LIMIT ? OFFSET ?`).bind(...params, limit, offset)
+      ];
+      if (page === 1) {
+        expBatch.push(db.prepare(`SELECT COUNT(id) as c FROM ${tableName} ${whereSql}`).bind(...params));
+      }
+      const expRes = await db.batch(expBatch);
+      rawRows = expRes[0]?.results || [];
+      totalRows = (page === 1) ? parseInt(expRes[1]?.results?.[0]?.c || 0, 10) : 0;
+    } else if (!hasFilters) {
+      // 🚀 Pure Index-Only Range Pagination (20 rows read, 0 COUNT scan!)
       totalRows = metaTotalRows || 0;
-      const whereSql = baseWhere.length > 0 ? `WHERE ${baseWhere.join(' AND ')}` : '';
       const rowsRes = await db.prepare(`
         SELECT ${selectCols}
         FROM ${tableName}
         ${whereSql}
         ORDER BY no DESC, id DESC
         LIMIT ? OFFSET ?
-      `).bind(...baseParams, limit, offset).all();
+      `).bind(...params, limit, offset).all();
       rawRows = rowsRes.results || [];
     } else {
-      const p = `%${searchVal}%`;
-      const whereClauses = [
-        ...baseWhere,
-        `(description LIKE ? OR category LIKE ? OR responsibility_person LIKE ? OR vr_no LIKE ? OR method LIKE ? OR transfer LIKE ? OR CAST(debit AS TEXT) LIKE ? OR CAST(credit AS TEXT) LIKE ?)`
-      ];
-      const params = [...baseParams, p, p, p, p, p, p, p, p];
-
+      // 🚀 Single-Pass Filtered Search / Date Range (`COUNT(*) OVER()`)
       const rowsRes = await db.prepare(`
         SELECT COUNT(*) OVER() as _total_count, ${selectCols}
         FROM ${tableName}
-        WHERE ${whereClauses.join(' AND ')}
+        ${whereSql}
         ORDER BY no DESC, id DESC
         LIMIT ? OFFSET ?
       `).bind(...params, limit, offset).all();
