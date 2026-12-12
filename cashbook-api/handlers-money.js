@@ -479,30 +479,18 @@ export async function getStudentMoneyData(db, body) {
       let swbParams = [fy];
 
       if (searchVal) {
-      const numMatch = searchVal.match(/^\s*(?:ID\s*[-:\s]*)?(\d+)\s*$/i);
-      if (numMatch) {
-        const studentIdNum = parseInt(numMatch[1], 10);
-        const padded4Digit = String(studentIdNum).padStart(4, '0');
-        baseWhereClauses.push(`(student_id = ? OR fyid LIKE ? OR fyid_name LIKE ?)`);
-        baseParams.push(studentIdNum, `%${padded4Digit}%`, `%${padded4Digit}%`);
-      } else {
-        let canUseSmFts = false;
-        if (Array.from(searchVal).length >= 3) {
-          try {
-            await db.prepare(`SELECT 1 FROM student_money_fts LIMIT 1`).first();
-            canUseSmFts = true;
-          } catch (e) { }
-        }
-        if (canUseSmFts) {
-          baseWhereClauses.push(`id IN (SELECT rowid FROM student_money_fts WHERE search_text LIKE ?)`);
-          baseParams.push(`%${searchVal}%`);
+        const numMatch = searchVal.match(/^\s*(?:ID\s*[-:\s]*)?(\d+)\s*$/i);
+        if (numMatch) {
+          const sid = parseInt(numMatch[1], 10);
+          const pad4 = String(sid).padStart(4, '0');
+          swbWhere.push(`(student_id = ? OR fyid LIKE ? OR fyid_name LIKE ?)`);
+          swbParams.push(sid, `%${pad4}%`, `%${pad4}%`);
         } else {
-          baseWhereClauses.push(`(fyid_name LIKE ? OR fyid LIKE ? OR class LIKE ? OR remark LIKE ?)`);
           const p = `%${searchVal}%`;
-          baseParams.push(p, p, p, p);
+          swbWhere.push(`(fyid_name LIKE ? OR fyid LIKE ? OR class LIKE ?)`);
+          swbParams.push(p, p, p);
         }
       }
-    }
 
       const swbWhereSql = `WHERE ${swbWhere.join(' AND ')}`;
 
@@ -706,9 +694,21 @@ export async function getStudentMoneyData(db, body) {
         baseWhereClauses.push(`(student_id = ? OR fyid LIKE ? OR fyid_name LIKE ?)`);
         baseParams.push(studentIdNum, `%${padded4Digit}%`, `%${padded4Digit}%`);
       } else {
-        baseWhereClauses.push(`(fyid_name LIKE ? OR fyid LIKE ? OR class LIKE ? OR remark LIKE ?)`);
-        const p = `%${searchVal}%`;
-        baseParams.push(p, p, p, p);
+        let canUseSmFts = false;
+        if (Array.from(searchVal).length >= 3) {
+          try {
+            await db.prepare(`SELECT 1 FROM student_money_fts LIMIT 1`).first();
+            canUseSmFts = true;
+          } catch (e) { }
+        }
+        if (canUseSmFts) {
+          baseWhereClauses.push(`id IN (SELECT rowid FROM student_money_fts WHERE search_text LIKE ?)`);
+          baseParams.push(`%${searchVal}%`);
+        } else {
+          baseWhereClauses.push(`(fyid_name LIKE ? OR fyid LIKE ? OR class LIKE ? OR remark LIKE ?)`);
+          const p = `%${searchVal}%`;
+          baseParams.push(p, p, p, p);
+        }
       }
     }
 
