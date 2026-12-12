@@ -162,98 +162,81 @@ async function createTargetTransferStatement(db, body, sourceTable, targetTable,
   return { stmt, targetNo };
 }
 
-/**
- * 💡 Fetch Main Bank & Cash Data (Wave 2: 1-Row Meta Stats + Index-Only Pagination)
- */
 export async function getBankCashData(db, body) {
   try {
     const rawBook = body.bookName || body.book || "cash";
     const tableName = getTableName(rawBook);
     const searchVal = String(body.searchVal || "").trim();
+    const dateFrom = String(body.dateFrom || body.fromDate || "").trim();
+    const dateTo = String(body.dateTo || body.toDate || "").trim();
+    const isExport = body.isExport === true || body.isExport === 'true';
+
     const page = Math.max(1, parseInt(body.page || 1, 10) || 1);
-    const limit = Math.min(2000, Math.max(1, parseInt(body.limit || 30, 10) || 30));
+    const maxLimit = isExport ? 5000 : 2000;
+    const limit = Math.min(maxLimit, Math.max(1, parseInt(body.limit || 20, 10) || 20));
     const offset = (page - 1) * limit;
 
     const activeFy = normalizeFyStr(body.fy || `FY ${getCurrentAcademicYear()}`);
     const isAllFy = String(body.fy || '').trim().toLowerCase() === 'all';
 
-    // 🚀 1. Stats & Unfiltered Count via `ledger_meta_stats` (1 Row Read!)
     let totalIncome = 0;
     let totalExpense = 0;
     let metaTotalRows = null;
 
-    const metaStats = await readTableMetaStats(db, tableName, isAllFy, activeFy);
-    if (metaStats.found) {
-      totalIncome = metaStats.totalIncome;
-      totalExpense = metaStats.totalExpense;
-      metaTotalRows = metaStats.totalRows;
-    } else {
-      const fallbackStats = !isAllFy
-        ? await db.prepare(`
-            SELECT COUNT(id) as cnt, COALESCE(SUM(debit), 0) as totalIncome, COALESCE(SUM(credit), 0) as totalExpense
-            FROM ${tableName} WHERE fy = ?
-          `).bind(activeFy).first()
-        : await db.prepare(`
-            SELECT COUNT(id) as cnt, COALESCE(SUM(debit), 0) as totalIncome, COALESCE(SUM(credit), 0) as totalExpense
-            FROM ${tableName}
-          `).first();
-
-      totalIncome = parseFloat(fallbackStats?.totalIncome || 0);
-      totalExpense = parseFloat(fallbackStats?.totalExpense || 0);
-      metaTotalRows = parseInt(fallbackStats?.cnt || 0, 10);
+    if (!isExport) {
+      const metaStats = await readTableMetaStats(db, tableName, isAllFy, activeFy);
+      if (metaStats.found) {
+        totalIncome = metaStats.totalIncome;
+        totalExpense = metaStats.totalExpense;
+        metaTotalRows = metaStats.totalRows;
+      } else {
+        const fallbackStats = !isAllFy
+          ? await db.prepare(`SELECT COUNT(id) as cnt, COALESCE(SUM(debit), 0) as totalIncome, COALESCE(SUM(credit), 0) as totalExpense FROM ${tableName} WHERE fy = ?`).bind(activeFy).first()
+          : await db.prepare(`SELECT COUNT(id) as cnt, COALESCE(SUM(debit), 0) as totalIncome, COALESCE(SUM(credit), 0) as totalExpense FROM ${tableName}`).first();
+        totalIncome = parseFloat(fallbackStats?.totalIncome || 0);
+        totalExpense = parseFloat(fallbackStats?.totalExpense || 0);
+        metaTotalRows = parseInt(fallbackStats?.cnt || 0, 10);
+      }
     }
 
     const balance = totalIncome - totalExpense;
+    const whereClauses = !isAllFy ? [`fy = ?`] : [];
+    const params = !isAllFy ? [activeFy] : [];
 
-    const baseWhere = !isAllFy ? [`fy = ?`] : [];
-    const baseParams = !isAllFy ? [activeFy] : [];
+    if (dateFrom) { whereClauses.push(`date >= ?`); params.push(dateFrom); }
+    if (dateTo) { whereClauses.push(`date <= ?`); params.push(dateTo); }
+    if (searchVal) {
+      const p = `%${searchVal}%`;
+      whereClauses.push(`(description LIKE ? OR category LIKE ? OR CAST(debit AS TEXT) LIKE ? OR CAST(credit AS TEXT) LIKE ? OR vr_no LIKE ?)`);
+      params.push(p, p, p, p, p);
+    }
+
+    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
     const selectCols = `id, no, date, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, is_locked, uniqueid`;
+    const hasFilters = Boolean(searchVal || dateFrom || dateTo);
 
     let rawRows = [];
     let totalRows = 0;
 
-    if (!searchVal) {
-      // 🚀 Pure Index-Only Range Pagination (Uses idx_bank_fy_no_id / idx_cash_fy_no_id)
+    if (isExport) {
+      const expBatch = [db.prepare(`SELECT ${selectCols} FROM ${tableName} ${whereSql} ORDER BY no DESC, id DESC LIMIT ? OFFSET ?`).bind(...params, limit, offset)];
+      if (page === 1) expBatch.push(db.prepare(`SELECT COUNT(id) as c FROM ${tableName} ${whereSql}`).bind(...params));
+      const expRes = await db.batch(expBatch);
+      rawRows = expRes[0]?.results || [];
+      totalRows = (page === 1) ? parseInt(expRes[1]?.results?.[0]?.c || 0, 10) : 0;
+    } else if (!hasFilters) {
       totalRows = metaTotalRows || 0;
-      const whereSql = baseWhere.length > 0 ? `WHERE ${baseWhere.join(' AND ')}` : '';
-      const rowsRes = await db.prepare(`
-        SELECT ${selectCols}
-        FROM ${tableName}
-        ${whereSql}
-        ORDER BY no DESC, id DESC
-        LIMIT ? OFFSET ?
-      `).bind(...baseParams, limit, offset).all();
+      const rowsRes = await db.prepare(`SELECT ${selectCols} FROM ${tableName} ${whereSql} ORDER BY no DESC, id DESC LIMIT ? OFFSET ?`).bind(...params, limit, offset).all();
       rawRows = rowsRes.results || [];
     } else {
-      // 🚀 Single-Pass Filtered Search (COUNT(*) OVER() eliminates separate COUNT scan)
-      const p = `%${searchVal}%`;
-      const whereClauses = [
-        ...baseWhere,
-        `(description LIKE ? OR category LIKE ? OR CAST(debit AS TEXT) LIKE ? OR CAST(credit AS TEXT) LIKE ? OR vr_no LIKE ?)`
-      ];
-      const params = [...baseParams, p, p, p, p, p];
-
-      const rowsRes = await db.prepare(`
-        SELECT COUNT(*) OVER() as _total_count, ${selectCols}
-        FROM ${tableName}
-        WHERE ${whereClauses.join(' AND ')}
-        ORDER BY no DESC, id DESC
-        LIMIT ? OFFSET ?
-      `).bind(...params, limit, offset).all();
+      const rowsRes = await db.prepare(`SELECT COUNT(*) OVER() as _total_count, ${selectCols} FROM ${tableName} ${whereSql} ORDER BY no DESC, id DESC LIMIT ? OFFSET ?`).bind(...params, limit, offset).all();
       rawRows = rowsRes.results || [];
       totalRows = rawRows.length > 0 ? parseInt(rawRows[0]._total_count || 0, 10) : 0;
     }
 
     const formattedRows = rawRows.map(row => {
       const uid = String(row.uniqueid || '');
-      const isAutoLocked = Boolean(
-        row.is_locked ||
-        uid.startsWith('UNIPROFIT_') ||
-        uid.startsWith('UNICASHIER_') ||
-        uid.startsWith('TRANS_') ||
-        uid.startsWith('DAILY_INC_')
-      );
-
+      const isAutoLocked = Boolean(row.is_locked || uid.startsWith('UNIPROFIT_') || uid.startsWith('UNICASHIER_') || uid.startsWith('TRANS_') || uid.startsWith('DAILY_INC_'));
       return {
         id: row.id,
         no: Math.floor(parseFloat(row.no || row.id || 1)),
@@ -274,20 +257,10 @@ export async function getBankCashData(db, body) {
       };
     });
 
-    return {
-      success: true,
-      data: formattedRows,
-      totalRows,
-      page,
-      limit,
-      stats: { totalIncome, totalExpense, balance }
-    };
+    return { success: true, data: formattedRows, totalRows, page, limit, stats: { totalIncome, totalExpense, balance } };
   } catch (err) {
     console.error("Error in getBankCashData handler:", err);
-    return {
-      success: false,
-      message: "Bank/Cash စာရင်း ရယူရာတွင် အမှားအယွင်း ဖြစ်ပေါ်ပါသည်: " + err.message
-    };
+    return { success: false, message: "Bank/Cash စာရင်း ရယူရာတွင် အမှားအယွင်း ဖြစ်ပေါ်ပါသည်: " + err.message };
   }
 }
 

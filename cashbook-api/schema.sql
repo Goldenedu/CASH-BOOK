@@ -330,7 +330,7 @@ CREATE INDEX IF NOT EXISTS idx_student_fy_status ON student(fy, status);
 CREATE INDEX IF NOT EXISTS idx_student_dash_active ON student(fy, status, transfer_date);
 
 -- 4.2 STUDENT TUITION & REGISTRATION INCOME
-CREATE TABLE income (
+CREATE TABLE IF NOT EXISTS income (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   no INTEGER DEFAULT 1,
   effect_date TEXT,
@@ -1520,4 +1520,164 @@ CREATE TRIGGER trg_ca_payroll_meta_upd_diff AFTER UPDATE OF fy, debit, credit ON
   UPDATE ledger_meta_stats SET total_rows = MAX(0, total_rows - 1), total_debit = ROUND(total_debit - COALESCE(OLD.debit, 0), 2), total_credit = ROUND(total_credit - COALESCE(OLD.credit, 0), 2), updated_at = datetime('now') WHERE table_name = 'ca_payroll' AND fy = OLD.fy;
   INSERT INTO ledger_meta_stats (table_name, fy, total_rows, total_debit, total_credit, updated_at) VALUES ('ca_payroll', NEW.fy, 1, COALESCE(NEW.debit, 0), COALESCE(NEW.credit, 0), datetime('now'))
   ON CONFLICT(table_name, fy) DO UPDATE SET total_rows = total_rows + 1, total_debit = ROUND(total_debit + COALESCE(NEW.debit, 0), 2), total_credit = ROUND(total_credit + COALESCE(NEW.credit, 0), 2), updated_at = datetime('now');
+END;
+
+-- 1. Create Standalone Crash-Proof FTS5 Trigram Table (Supports Myanmar & English Substring LIKE!)
+CREATE VIRTUAL TABLE IF NOT EXISTS income_fts USING fts5(
+  search_text,
+  tokenize='trigram'
+);
+
+-- 2. Backfill existing `income` rows
+DELETE FROM income_fts;
+INSERT INTO income_fts (rowid, search_text)
+SELECT
+  id,
+  COALESCE(fyid_name, '') || ' ' ||
+  COALESCE(fyid, '') || ' ' ||
+  COALESCE(CAST(student_id AS TEXT), '') || ' ' ||
+  COALESCE(account_name, '') || ' ' ||
+  COALESCE(category, '') || ' ' ||
+  COALESCE(class, '') || ' ' ||
+  COALESCE(vr_no, '') || ' ' ||
+  COALESCE(remark, '')
+FROM income;
+
+-- 3. Auto-Sync Triggers (Zero Trigger Fire when only `no` is updated!)
+DROP TRIGGER IF EXISTS trg_income_fts_ins;
+CREATE TRIGGER trg_income_fts_ins AFTER INSERT ON income
+BEGIN
+  INSERT INTO income_fts (rowid, search_text)
+  VALUES (
+    NEW.id,
+    COALESCE(NEW.fyid_name, '') || ' ' || COALESCE(NEW.fyid, '') || ' ' ||
+    COALESCE(CAST(NEW.student_id AS TEXT), '') || ' ' || COALESCE(NEW.account_name, '') || ' ' ||
+    COALESCE(NEW.category, '') || ' ' || COALESCE(NEW.class, '') || ' ' ||
+    COALESCE(NEW.vr_no, '') || ' ' || COALESCE(NEW.remark, '')
+  );
+END;
+
+DROP TRIGGER IF EXISTS trg_income_fts_del;
+CREATE TRIGGER trg_income_fts_del AFTER DELETE ON income
+BEGIN
+  DELETE FROM income_fts WHERE rowid = OLD.id;
+END;
+
+DROP TRIGGER IF EXISTS trg_income_fts_upd;
+CREATE TRIGGER trg_income_fts_upd AFTER UPDATE OF student_id, fyid, fyid_name, class, category, account_name, vr_no, remark ON income
+BEGIN
+  DELETE FROM income_fts WHERE rowid = OLD.id;
+  INSERT INTO income_fts (rowid, search_text)
+  VALUES (
+    NEW.id,
+    COALESCE(NEW.fyid_name, '') || ' ' || COALESCE(NEW.fyid, '') || ' ' ||
+    COALESCE(CAST(NEW.student_id AS TEXT), '') || ' ' || COALESCE(NEW.account_name, '') || ' ' ||
+    COALESCE(NEW.category, '') || ' ' || COALESCE(NEW.class, '') || ' ' ||
+    COALESCE(NEW.vr_no, '') || ' ' || COALESCE(NEW.remark, '')
+  );
+END;
+
+-- 1. All-FY Student Sort Index (Eliminates Temp B-Tree Sort: Read/Ret 2 -> 1)
+CREATE INDEX IF NOT EXISTS idx_student_no_id ON student(no DESC, id DESC);
+
+-- ==============================================================================
+-- 2. STUDENT FTS5 TRIGRAM (Supports Myanmar & English Substring Search)
+-- ==============================================================================
+CREATE VIRTUAL TABLE IF NOT EXISTS student_fts USING fts5(
+  search_text,
+  tokenize='trigram'
+);
+
+DELETE FROM student_fts;
+INSERT INTO student_fts (rowid, search_text)
+SELECT
+  id,
+  COALESCE(name, '') || ' ' ||
+  COALESCE(fyid, '') || ' ' ||
+  COALESCE(fyid_name, '') || ' ' ||
+  COALESCE(CAST(student_id AS TEXT), '') || ' ' ||
+  COALESCE(class, '') || ' ' ||
+  COALESCE(category, '') || ' ' ||
+  COALESCE(phone_no, '')
+FROM student;
+
+DROP TRIGGER IF EXISTS trg_student_fts_ins;
+CREATE TRIGGER trg_student_fts_ins AFTER INSERT ON student
+BEGIN
+  INSERT INTO student_fts (rowid, search_text)
+  VALUES (
+    NEW.id,
+    COALESCE(NEW.name, '') || ' ' || COALESCE(NEW.fyid, '') || ' ' ||
+    COALESCE(NEW.fyid_name, '') || ' ' || COALESCE(CAST(NEW.student_id AS TEXT), '') || ' ' ||
+    COALESCE(NEW.class, '') || ' ' || COALESCE(NEW.category, '') || ' ' || COALESCE(NEW.phone_no, '')
+  );
+END;
+
+DROP TRIGGER IF EXISTS trg_student_fts_del;
+CREATE TRIGGER trg_student_fts_del AFTER DELETE ON student
+BEGIN
+  DELETE FROM student_fts WHERE rowid = OLD.id;
+END;
+
+DROP TRIGGER IF EXISTS trg_student_fts_upd;
+CREATE TRIGGER trg_student_fts_upd AFTER UPDATE OF student_id, fyid, name, fyid_name, class, category, phone_no ON student
+BEGIN
+  DELETE FROM student_fts WHERE rowid = OLD.id;
+  INSERT INTO student_fts (rowid, search_text)
+  VALUES (
+    NEW.id,
+    COALESCE(NEW.name, '') || ' ' || COALESCE(NEW.fyid, '') || ' ' ||
+    COALESCE(NEW.fyid_name, '') || ' ' || COALESCE(CAST(NEW.student_id AS TEXT), '') || ' ' ||
+    COALESCE(NEW.class, '') || ' ' || COALESCE(NEW.category, '') || ' ' || COALESCE(NEW.phone_no, '')
+  );
+END;
+
+-- ==============================================================================
+-- 3. STUDENT MONEY FTS5 TRIGRAM (3,470+ rows -> ~30 rows per search!)
+-- ==============================================================================
+CREATE VIRTUAL TABLE IF NOT EXISTS student_money_fts USING fts5(
+  search_text,
+  tokenize='trigram'
+);
+
+DELETE FROM student_money_fts;
+INSERT INTO student_money_fts (rowid, search_text)
+SELECT
+  id,
+  COALESCE(fyid_name, '') || ' ' ||
+  COALESCE(fyid, '') || ' ' ||
+  COALESCE(CAST(student_id AS TEXT), '') || ' ' ||
+  COALESCE(class, '') || ' ' ||
+  COALESCE(remark, '')
+FROM student_money;
+
+DROP TRIGGER IF EXISTS trg_sm_fts_ins;
+CREATE TRIGGER trg_sm_fts_ins AFTER INSERT ON student_money
+BEGIN
+  INSERT INTO student_money_fts (rowid, search_text)
+  VALUES (
+    NEW.id,
+    COALESCE(NEW.fyid_name, '') || ' ' || COALESCE(NEW.fyid, '') || ' ' ||
+    COALESCE(CAST(NEW.student_id AS TEXT), '') || ' ' || COALESCE(NEW.class, '') || ' ' ||
+    COALESCE(NEW.remark, '')
+  );
+END;
+
+DROP TRIGGER IF EXISTS trg_sm_fts_del;
+CREATE TRIGGER trg_sm_fts_del AFTER DELETE ON student_money
+BEGIN
+  DELETE FROM student_money_fts WHERE rowid = OLD.id;
+END;
+
+DROP TRIGGER IF EXISTS trg_sm_fts_upd;
+CREATE TRIGGER trg_sm_fts_upd AFTER UPDATE OF student_id, fyid, fyid_name, class, remark ON student_money
+BEGIN
+  DELETE FROM student_money_fts WHERE rowid = OLD.id;
+  INSERT INTO student_money_fts (rowid, search_text)
+  VALUES (
+    NEW.id,
+    COALESCE(NEW.fyid_name, '') || ' ' || COALESCE(NEW.fyid, '') || ' ' ||
+    COALESCE(CAST(NEW.student_id AS TEXT), '') || ' ' || COALESCE(NEW.class, '') || ' ' ||
+    COALESCE(NEW.remark, '')
+  );
 END;

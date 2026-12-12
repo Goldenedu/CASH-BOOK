@@ -408,7 +408,7 @@ function setQuickDateOffice(mode) {
 
   updateQuickDateButtonsOffice(mode);
   window.OfficeState.page = 1;
-  renderOfficeTable();
+  loadOfficeData(false, false);
 }
 
 function toggleCustomDatePopoverOffice(e) {
@@ -424,7 +424,7 @@ function onCustomDateChangeOffice() {
   var hasCustom = Boolean((fromEl && fromEl.value) || (toEl && toEl.value));
   updateQuickDateButtonsOffice(hasCustom ? 'custom' : 'all');
   window.OfficeState.page = 1;
-  renderOfficeTable();
+  loadOfficeData(false, false);
 }
 
 function clearDateFilterOffice() {
@@ -646,31 +646,44 @@ async function loadOfficeData(isSilent, forceRefresh) {
   updateOfficeAddButtonLabel();
 
   try {
-    if (!isSilent && typeof toggleLoading === 'function') {
+    var selectedFy = ensureOfficeFyFilterDropdown();
+    var searchVal = (document.getElementById('office-search')?.value || state.searchVal || '').trim();
+    var dateFrom = document.getElementById('office-date-from')?.value || '';
+    var dateTo = document.getElementById('office-date-to')?.value || '';
+
+    var reqPayload = {
+      bookName: bookName,
+      fy: selectedFy,
+      page: state.page,
+      limit: state.limit, // 🚀 20 rows only (was 2000!)
+      searchVal: searchVal,
+      dateFrom: dateFrom,
+      dateTo: dateTo,
+      forceRefresh: Boolean(forceRefresh)
+    };
+
+    var cacheKey = `getExpenseData_${JSON.stringify(reqPayload)}`;
+    var hasCache = !forceRefresh && typeof window.getApiCache === 'function' && !!window.getApiCache(cacheKey);
+
+    if (!isSilent && !hasCache && typeof toggleLoading === 'function') {
       toggleLoading(true);
     }
 
-    var selectedFy = ensureOfficeFyFilterDropdown();
-    var response = await callApi('getExpenseData', {
-      bookName: bookName,
-      fy: selectedFy,
-      page: 1,
-      limit: 2000,
-      searchVal: '',
-      forceRefresh: forceRefresh
-    });
+    var response = await callApi('getExpenseData', reqPayload, 'GET');
 
-    if (response && response.data) {
-      state.activeData = response.data;
-      state.totalRows = response.totalRows || response.data.length || 0;
+    if (response && response.success) {
+      state.activeData = response.data || [];
+      state.totalRows = Number(response.totalRows ?? state.activeData.length ?? 0);
       state.stats = response.stats || { totalIncome: 0, totalExpense: 0, balance: 0 };
 
       updateStatsOffice();
       renderOfficeTable();
-      updatePaginationOffice();
     }
   } catch (err) {
     console.error("Error loading Expense data:", err);
+    if (!isSilent && typeof showToast === 'function') {
+      showToast("ERROR", "Expense စာရင်းများ ရယူ၍ မရပါ: " + err.message);
+    }
   } finally {
     if (!isSilent && typeof toggleLoading === 'function') {
       toggleLoading(false);
@@ -700,31 +713,17 @@ function renderOfficeTable() {
   if (!tableBody) return;
 
   var state = window.OfficeState;
-  var rawData = state.activeData || [];
-  var searchVal = state.searchVal || '';
-
-  var fromEl = document.getElementById('office-date-from');
-  var toEl = document.getElementById('office-date-to');
-  var fromDate = fromEl ? fromEl.value : '';
-  var toDate = toEl ? toEl.value : '';
-
-  var filteredData = filterOfficeData(rawData, searchVal, fromDate, toDate);
-  var totalEntries = filteredData.length;
+  var pageItems = state.activeData || [];
+  var totalEntries = state.totalRows || 0;
   var ctx = getExpenseBookContext();
 
-  if (!filteredData || totalEntries === 0) {
+  if (!pageItems || pageItems.length === 0) {
     var emptyColspan = ctx.isKitchen ? 15 : 16;
     tableBody.innerHTML = '<tr><td colspan="' + emptyColspan + '" class="text-center py-8 text-slate-500 font-bold">ရှာဖွေမှုနှင့် ကိုက်ညီသော စာရင်း မရှိပါ။</td></tr>';
     toggleOfficeLiabilitiesColumn();
     updatePaginationOffice(0);
     return;
   }
-
-  var totalPages = Math.ceil(totalEntries / state.limit) || 1;
-  if (state.page > totalPages) state.page = totalPages;
-  var startIndex = (state.page - 1) * state.limit;
-  var endIndex = Math.min(startIndex + state.limit, totalEntries);
-  var pageItems = filteredData.slice(startIndex, endIndex);
 
   var userRole = (window.AppState ? window.AppState.currentUserRole : 'Viewer');
   var isViewer = (userRole === "Viewer");
@@ -836,17 +835,14 @@ function updatePaginationOffice(currentCount) {
 
 function changePageOffice(dir) {
   var state = window.OfficeState;
-  var fromEl = document.getElementById('office-date-from');
-  var toEl = document.getElementById('office-date-to');
-  var filtered = filterOfficeData(state.activeData, state.searchVal, fromEl?.value, toEl?.value);
-  var totalPages = Math.ceil(filtered.length / state.limit) || 1;
+  var totalPages = Math.ceil((state.totalRows || 0) / state.limit) || 1;
 
   if (dir === -1 && state.page > 1) {
     state.page--;
-    renderOfficeTable();
+    loadOfficeData(false, false);
   } else if (dir === 1 && state.page < totalPages) {
     state.page++;
-    renderOfficeTable();
+    loadOfficeData(false, false);
   }
 }
 
@@ -859,8 +855,8 @@ function onSearchInputOffice() {
     var input = document.getElementById('office-search');
     window.OfficeState.searchVal = input ? input.value.trim() : '';
     window.OfficeState.page = 1;
-    renderOfficeTable();
-  }, 200);
+    loadOfficeData(true, false);
+  }, 450);
 }
 
 function bindModalOfficeListeners() {
@@ -1111,64 +1107,95 @@ async function deleteOfficeEntry(uniqueId) {
 /**
  * 💡 CONTEXT-AWARE CSV EXPORTER (Formula Injection Protected via safeCsvCell + UTF-8 BOM)
  */
-function exportToCSVOffice() {
-  var data = window.OfficeState.activeData;
-  if (!data || data.length === 0) {
-    if (typeof showToast === 'function') showToast("ERROR", "ထုတ်ယူရန် မည်သည့်စာရင်းမျှ မရှိပါ။");
-    return;
+async function exportToCSVOffice() {
+  try {
+    if (typeof toggleLoading === 'function') toggleLoading(true);
+    var ctx = getExpenseBookContext();
+    var selectedFy = ensureOfficeFyFilterDropdown();
+    var searchVal = (document.getElementById('office-search')?.value || '').trim();
+    var dateFrom = document.getElementById('office-date-from')?.value || '';
+    var dateTo = document.getElementById('office-date-to')?.value || '';
+
+    var data = [], page = 1, chunkSize = 5000, total = 0;
+    while (true) {
+      var res = await callApi('getExpenseData', {
+        bookName: ctx.bookName,
+        fy: selectedFy,
+        page: page,
+        limit: chunkSize,
+        isExport: true,
+        searchVal: searchVal,
+        dateFrom: dateFrom,
+        dateTo: dateTo,
+        forceRefresh: true
+      }, 'GET');
+      if (!res || !res.success) throw new Error(res?.message || "CSV Export ဒေတာ ရယူ၍ မရပါ။");
+      var batch = res.data || [];
+      if (page === 1) total = res.totalRows || batch.length;
+      data = data.concat(batch);
+      if (batch.length < chunkSize || data.length >= total) break;
+      page++;
+    }
+
+    if (!data || data.length === 0) {
+      if (typeof showToast === 'function') showToast("ERROR", "ထုတ်ယူရန် မည်သည့်စာရင်းမျှ မရှိပါ။");
+      return;
+    }
+
+    var csv = "";
+    if (ctx.isKitchen) {
+      csv = "NO,DATE,CATEGORY,DESCRIPTION,METHOD,DEBIT,CREDIT,BALANCES,TRANSFER,VR NO,MY,FY,UNIQUEID\n";
+      data.forEach(function (row) {
+        csv += (row.no || '') + ',' +
+          safeCsvCell(row.date || '') + ',' +
+          safeCsvCell(row.category || '') + ',' +
+          safeCsvCell(row.description || '') + ',' +
+          safeCsvCell(row.method || '') + ',' +
+          (row.debit || 0) + ',' +
+          (row.credit || 0) + ',' +
+          (row.balances || 0) + ',' +
+          safeCsvCell(row.transfer || '') + ',' +
+          safeCsvCell(row.vrNo || row.vr_no || '') + ',' +
+          safeCsvCell(row.my || '') + ',' +
+          safeCsvCell(row.fy || '') + ',' +
+          safeCsvCell(row.uniqueId || row.uniqueid || '') + '\n';
+      });
+    } else {
+      csv = "NO,DATE,CATEGORY,DESCRIPTION,UNIT,UNIT PRICE,METHOD,DEBIT,CREDIT,BALANCES,LIABILITIES,TRANSFER,VR NO,MY,FY,UNIQUEID\n";
+      data.forEach(function (row) {
+        csv += (row.no || '') + ',' +
+          safeCsvCell(row.date || '') + ',' +
+          safeCsvCell(row.category || '') + ',' +
+          safeCsvCell(row.description || '') + ',' +
+          (row.unit || 0) + ',' +
+          (row.unitPrice || 0) + ',' +
+          safeCsvCell(row.method || '') + ',' +
+          (row.debit || 0) + ',' +
+          (row.credit || 0) + ',' +
+          (row.balances || 0) + ',' +
+          (row.liabilities || 0) + ',' +
+          safeCsvCell(row.transfer || '') + ',' +
+          safeCsvCell(row.vrNo || row.vr_no || '') + ',' +
+          safeCsvCell(row.my || '') + ',' +
+          safeCsvCell(row.fy || '') + ',' +
+          safeCsvCell(row.uniqueId || row.uniqueid || '') + '\n';
+      });
+    }
+
+    var blob = new Blob(["\uFEFF" + csv], { type: 'text/csv;charset=utf-8;' });
+    var link = document.createElement("a");
+    var url = URL.createObjectURL(blob);
+    link.setAttribute("href", url);
+    link.setAttribute("download", (ctx.isKitchen ? 'kitchen_expense_' : 'office_expense_') + new Date().toISOString().slice(0, 10) + '.csv');
+    link.style.visibility = 'hidden';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  } catch (err) {
+    if (typeof showToast === 'function') showToast("ERROR", "CSV Export အမှား: " + err.message);
+  } finally {
+    if (typeof toggleLoading === 'function') toggleLoading(false);
   }
-
-  var ctx = getExpenseBookContext();
-  var csv = "";
-
-  if (ctx.isKitchen) {
-    csv = "NO,DATE,CATEGORY,DESCRIPTION,METHOD,DEBIT,CREDIT,BALANCES,TRANSFER,VR NO,MY,FY,UNIQUEID\n";
-    data.forEach(function (row) {
-      csv += (row.no || '') + ',' +
-        safeCsvCell(row.date || '') + ',' +
-        safeCsvCell(row.category || '') + ',' +
-        safeCsvCell(row.description || '') + ',' +
-        safeCsvCell(row.method || '') + ',' +
-        (row.debit || 0) + ',' +
-        (row.credit || 0) + ',' +
-        (row.balances || 0) + ',' +
-        safeCsvCell(row.transfer || '') + ',' +
-        safeCsvCell(row.vrNo || row.vr_no || '') + ',' +
-        safeCsvCell(row.my || '') + ',' +
-        safeCsvCell(row.fy || '') + ',' +
-        safeCsvCell(row.uniqueId || row.uniqueid || '') + '\n';
-    });
-  } else {
-    csv = "NO,DATE,CATEGORY,DESCRIPTION,UNIT,UNIT PRICE,METHOD,DEBIT,CREDIT,BALANCES,LIABILITIES,TRANSFER,VR NO,MY,FY,UNIQUEID\n";
-    data.forEach(function (row) {
-      csv += (row.no || '') + ',' +
-        safeCsvCell(row.date || '') + ',' +
-        safeCsvCell(row.category || '') + ',' +
-        safeCsvCell(row.description || '') + ',' +
-        (row.unit || 0) + ',' +
-        (row.unitPrice || 0) + ',' +
-        safeCsvCell(row.method || '') + ',' +
-        (row.debit || 0) + ',' +
-        (row.credit || 0) + ',' +
-        (row.balances || 0) + ',' +
-        (row.liabilities || 0) + ',' +
-        safeCsvCell(row.transfer || '') + ',' +
-        safeCsvCell(row.vrNo || row.vr_no || '') + ',' +
-        safeCsvCell(row.my || '') + ',' +
-        safeCsvCell(row.fy || '') + ',' +
-        safeCsvCell(row.uniqueId || row.uniqueid || '') + '\n';
-    });
-  }
-
-  var blob = new Blob(["\uFEFF" + csv], { type: 'text/csv;charset=utf-8;' });
-  var link = document.createElement("a");
-  var url = URL.createObjectURL(blob);
-  link.setAttribute("href", url);
-  link.setAttribute("download", (ctx.isKitchen ? 'kitchen_expense_' : 'office_expense_') + new Date().toISOString().slice(0, 10) + '.csv');
-  link.style.visibility = 'hidden';
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
 }
 
 // 💡 EXPOSE GLOBALLY

@@ -87,7 +87,7 @@ async function loadPromotionData(useCache) {
     const selectedFy = fyFilterEl ? fyFilterEl.value : '';
 
     // 🚀 D1 Quota-Shield: Scoped active FY sent to backend to prevent full scans
-    const res = await callApi('getPromotionData', { fy: selectedFy });
+    const res = await callApi('getPromotionData', { fy: selectedFy, forceRefresh: useCache === false }, 'GET')
 
     if (res && res.success) {
       gPromotionData = res.data || [];

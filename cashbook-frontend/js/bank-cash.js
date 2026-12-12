@@ -118,7 +118,7 @@ function setQuickDateBCK(mode) {
 
   updateQuickDateButtonsBCK(mode);
   bckPage = 1;
-  renderTableBankCashKit();
+  loadBankCashKitData(false, false);
 }
 
 function toggleCustomDatePopoverBCK(e) {
@@ -134,7 +134,7 @@ function onCustomDateChangeBCK() {
   var hasCustom = Boolean((fromEl && fromEl.value) || (toEl && toEl.value));
   updateQuickDateButtonsBCK(hasCustom ? 'custom' : 'all');
   bckPage = 1;
-  renderTableBankCashKit();
+  loadBankCashKitData(false, false);
 }
 
 function clearDateFilterBCK() {
@@ -146,11 +146,12 @@ function clearDateFilterBCK() {
  */
 function onSearchInputBankCashKit() {
   if (searchTimeoutBck) clearTimeout(searchTimeoutBck);
-  searchTimeoutBck = setTimeout(function() {
+  searchTimeoutBck = setTimeout(function () {
     bckPage = 1;
-    renderTableBankCashKit();
-  }, 200);
+    loadBankCashKitData(true, false);
+  }, 450);
 }
+
 
 /**
  * 💡 Switch between Bank Book and Cash Book
@@ -170,9 +171,6 @@ function switchSubBook(bookType) {
   loadBankCashKitData(false, false);
 }
 
-/**
- * 💡 Phase 3.2: Load Bank or Cash Ledger Data with Full Dataset Retrieval Support
- */
 async function loadBankCashKitData(isSilent, forceRefresh) {
   var token = localStorage.getItem('golden_auth_token');
   if (!token) return;
@@ -180,22 +178,26 @@ async function loadBankCashKitData(isSilent, forceRefresh) {
   try {
     var bookName = currentSubBook === 'bank' ? 'Main Bank Book' : 'Main Cash Book';
     var selectedFy = ensureBckFyFilterDropdown();
+    var searchVal = (document.getElementById('bck-search')?.value || '').trim();
+    var dateFrom = document.getElementById('bck-date-from')?.value || '';
+    var dateTo = document.getElementById('bck-date-to')?.value || '';
 
-    var cacheKey = `getBankCashData_${JSON.stringify({ bookName: bookName, fy: selectedFy, page: 1, limit: 2000, searchVal: '' })}`;
-    var hasCache = !forceRefresh && !!window.getApiCache(cacheKey);
-
-    if (!isSilent && !hasCache && typeof toggleLoading === 'function') {
-      toggleLoading(true);
-    }
-
-    var res = await callApi('getBankCashData', {
+    var reqPayload = {
       bookName: bookName,
       fy: selectedFy,
-      page: 1,
-      limit: 2000,
-      searchVal: '',
-      forceRefresh: forceRefresh
-    });
+      page: bckPage,
+      limit: bckLimit, // 🚀 20 rows only (was 2000!)
+      searchVal: searchVal,
+      dateFrom: dateFrom,
+      dateTo: dateTo,
+      forceRefresh: Boolean(forceRefresh)
+    };
+
+    var cacheKey = `getBankCashData_${JSON.stringify(reqPayload)}`;
+    var hasCache = !forceRefresh && !!window.getApiCache(cacheKey);
+    if (!isSilent && !hasCache && typeof toggleLoading === 'function') toggleLoading(true);
+
+    var res = await callApi('getBankCashData', reqPayload, 'GET');
 
     if (!res || !res.success) {
       throw new Error(res?.message || "စာရင်း အချက်အလက်များ ခေါ်ယူခြင်း မအောင်မြင်ပါ။");
@@ -203,11 +205,10 @@ async function loadBankCashKitData(isSilent, forceRefresh) {
 
     bckActiveData = res.data || [];
     window.bckActiveData = bckActiveData;
-    bckTotalRows = res.totalRows || bckActiveData.length || 0;
+    bckTotalRows = Number(res.totalRows ?? bckActiveData.length ?? 0);
 
     renderStatsBankCashKit(res.stats || { totalIncome: 0, totalExpense: 0, balance: 0 });
     renderTableBankCashKit();
-
   } catch (err) {
     console.error("Bank/Cash Load Error:", err);
     if (!isSilent && typeof showToast === 'function') {
@@ -237,39 +238,24 @@ function renderStatsBankCashKit(stats) {
 }
 
 /**
- * 💡 Phase 3.2: Render Table Grid Rows with Client-side Pagination Slicing
+ * 💡 Render Bank/Cash Table Grid Rows (Server-Paginated 20-Row Slice)
  */
 function renderTableBankCashKit() {
   var tbody = document.getElementById('bck-table-body');
   if (!tbody) return;
 
-  var searchInput = document.getElementById('bck-search');
-  var searchVal = searchInput ? searchInput.value.trim() : '';
+  var pageItems = bckActiveData || [];
+  var totalEntries = bckTotalRows || 0;
 
-  var fromEl = document.getElementById('bck-date-from');
-  var toEl = document.getElementById('bck-date-to');
-  var fromDate = fromEl ? fromEl.value : '';
-  var toDate = toEl ? toEl.value : '';
-
-  var filteredRows = filterBankCashKitData(bckActiveData, searchVal, fromDate, toDate);
-  var totalEntries = filteredRows.length;
-
-  if (!filteredRows || totalEntries === 0) {
+  if (!pageItems || pageItems.length === 0) {
     tbody.innerHTML = '<tr><td colspan="13" class="text-center py-8 text-slate-500 font-bold">ရှာဖွေမှုနှင့် ကိုက်ညီသော စာရင်း မရှိပါ။</td></tr>';
     updatePaginationUIBankCashKit(0);
     return;
   }
 
-  // ⚡ Client-side slicing
-  var totalPages = Math.ceil(totalEntries / bckLimit) || 1;
-  if (bckPage > totalPages) bckPage = totalPages;
-  var startIndex = (bckPage - 1) * bckLimit;
-  var endIndex = Math.min(startIndex + bckLimit, totalEntries);
-  var pageItems = filteredRows.slice(startIndex, endIndex);
-
   var isViewer = (window.AppState ? window.AppState.currentUserRole : '') === "Viewer";
 
-  tbody.innerHTML = pageItems.map(function(row) {
+  tbody.innerHTML = pageItems.map(function (row) {
     var mutation = typeof window.canUserMutateRecord === 'function'
       ? window.canUserMutateRecord(row.date)
       : { allowed: true };
@@ -281,35 +267,35 @@ function renderTableBankCashKit() {
     var disabledAttr = isLocked ? 'disabled' : '';
 
     var catBadge = typeof window.formatCategoryBadgeHtml === 'function' ? window.formatCategoryBadgeHtml(row.category) : window.escapeHtml(row.category);
-    var debitStr = row.debit > 0 ? Number(row.debit).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2}) : '-';
-    var creditStr = row.credit > 0 ? Number(row.credit).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2}) : '-';
-    var balStr = Number(row.balances || 0).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+    var debitStr = row.debit > 0 ? Number(row.debit).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '-';
+    var creditStr = row.credit > 0 ? Number(row.credit).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '-';
+    var balStr = Number(row.balances || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
     var displayNo = Math.floor(window.parseCleanNum(row.no || row.id)) || 1;
 
     return '<tr class="hover:bg-slate-800/30 text-slate-300">' +
-        '<td class="text-center font-semibold text-slate-500 py-3 px-2">' + displayNo + '</td>' +
-        '<td class="font-mono text-xs py-3 px-2">' + (window.escapeHtml(row.date) || '-') + '</td>' +
-        '<td class="py-3 px-2">' + catBadge + '</td>' +
-        '<td class="font-bold text-slate-100 max-w-sm truncate py-3 px-2" title="' + window.escapeHtml(row.description) + '">' + (window.escapeHtml(row.description) || '-') + '</td>' +
-        '<td class="font-bold text-slate-400 py-3 px-2">' + (window.escapeHtml(row.method) || '-') + '</td>' +
-        '<td class="text-right text-emerald-400 font-mono font-bold py-3 px-2">' + debitStr + '</td>' +
-        '<td class="text-right text-rose-400 font-mono font-bold py-3 px-2">' + creditStr + '</td>' +
-        '<td class="text-right text-slate-200 font-mono font-bold py-3 px-2">' + balStr + '</td>' +
-        '<td class="text-xs text-indigo-400 py-3 px-2">' + (window.escapeHtml(row.transfer) || '-') + '</td>' +
-        '<td class="font-mono text-xs text-slate-400 py-3 px-2">' + (window.escapeHtml(row.vrNo) || '-') + '</td>' +
-        '<td class="font-mono text-xs py-3 px-2">' + (window.escapeHtml(row.my) || '-') + '</td>' +
-        '<td class="font-mono text-xs font-bold text-indigo-300 py-3 px-2">' + (window.escapeHtml(row.fy) || '-') + '</td>' +
-        '<td class="right-0 sticky bg-[#0c1322] border-l border-slate-800 shadow-lg text-center py-3 px-2">' +
-          '<div class="flex items-center justify-center gap-3">' +
-            '<button onclick="editBankCashKitEntry(\'' + window.escapeJsAttr(row.uniqueId) + '\')" class="text-indigo-400 hover:text-indigo-300 transition ' + lockClass + '" title="' + lockTitle + '" ' + disabledAttr + '>' +
-              '<i class="fa-solid fa-pen-to-square"></i>' +
-            '</button>' +
-            '<button onclick="deleteBankCashKitEntry(\'' + window.escapeJsAttr(row.uniqueId) + '\')" class="text-rose-400 hover:text-rose-300 transition btn-delete ' + lockClass + '" title="' + lockTitle + '" ' + disabledAttr + '>' +
-              '<i class="fa-solid fa-trash"></i>' +
-            '</button>' +
-          '</div>' +
-        '</td>' +
+      '<td class="text-center font-semibold text-slate-500 py-3 px-2">' + displayNo + '</td>' +
+      '<td class="font-mono text-xs py-3 px-2">' + (window.escapeHtml(row.date) || '-') + '</td>' +
+      '<td class="py-3 px-2">' + catBadge + '</td>' +
+      '<td class="font-bold text-slate-100 max-w-sm truncate py-3 px-2" title="' + window.escapeHtml(row.description) + '">' + (window.escapeHtml(row.description) || '-') + '</td>' +
+      '<td class="font-bold text-slate-400 py-3 px-2">' + (window.escapeHtml(row.method) || '-') + '</td>' +
+      '<td class="text-right text-emerald-400 font-mono font-bold py-3 px-2">' + debitStr + '</td>' +
+      '<td class="text-right text-rose-400 font-mono font-bold py-3 px-2">' + creditStr + '</td>' +
+      '<td class="text-right text-slate-200 font-mono font-bold py-3 px-2">' + balStr + '</td>' +
+      '<td class="text-xs text-indigo-400 py-3 px-2">' + (window.escapeHtml(row.transfer) || '-') + '</td>' +
+      '<td class="font-mono text-xs text-slate-400 py-3 px-2">' + (window.escapeHtml(row.vrNo) || '-') + '</td>' +
+      '<td class="font-mono text-xs py-3 px-2">' + (window.escapeHtml(row.my) || '-') + '</td>' +
+      '<td class="font-mono text-xs font-bold text-indigo-300 py-3 px-2">' + (window.escapeHtml(row.fy) || '-') + '</td>' +
+      '<td class="right-0 sticky bg-[#0c1322] border-l border-slate-800 shadow-lg text-center py-3 px-2">' +
+      '<div class="flex items-center justify-center gap-3">' +
+      '<button onclick="editBankCashKitEntry(\'' + window.escapeJsAttr(row.uniqueId) + '\')" class="text-indigo-400 hover:text-indigo-300 transition ' + lockClass + '" title="' + lockTitle + '" ' + disabledAttr + '>' +
+      '<i class="fa-solid fa-pen-to-square"></i>' +
+      '</button>' +
+      '<button onclick="deleteBankCashKitEntry(\'' + window.escapeJsAttr(row.uniqueId) + '\')" class="text-rose-400 hover:text-rose-300 transition btn-delete ' + lockClass + '" title="' + lockTitle + '" ' + disabledAttr + '>' +
+      '<i class="fa-solid fa-trash"></i>' +
+      '</button>' +
+      '</div>' +
+      '</td>' +
       '</tr>';
   }).join('');
 
@@ -526,18 +512,13 @@ async function deleteBankCashKitEntry(uniqueId) {
 }
 
 function changePageBankCashKit(dir) {
-  var searchInput = document.getElementById('bck-search');
-  var fromEl = document.getElementById('bck-date-from');
-  var toEl = document.getElementById('bck-date-to');
-  var filtered = filterBankCashKitData(bckActiveData, searchInput?.value, fromEl?.value, toEl?.value);
-  var totalPages = Math.ceil(filtered.length / bckLimit) || 1;
-
+  var totalPages = Math.ceil(bckTotalRows / bckLimit) || 1;
   if (dir === -1 && bckPage > 1) {
     bckPage--;
-    renderTableBankCashKit();
+    loadBankCashKitData(false, false);
   } else if (dir === 1 && bckPage < totalPages) {
     bckPage++;
-    renderTableBankCashKit();
+    loadBankCashKitData(false, false);
   }
 }
 
@@ -597,40 +578,50 @@ function onFyFilterChangeBCK() {
   }
 }
 
-/**
- * 💡 FULL CSV EXPORTER (Formula Injection Protected via window.safeCsvCell + UTF-8 BOM)
- */
-function exportToCSVBankCashKit() {
-  if (!bckActiveData || bckActiveData.length === 0) {
-    if (typeof showToast === 'function') showToast("ERROR", "ထုတ်ယူရန် မည်သည့် စာရင်းမျှ မရှိပါ။");
-    return;
+async function exportToCSVBankCashKit() {
+  try {
+    if (typeof toggleLoading === 'function') toggleLoading(true);
+    var bookName = currentSubBook === 'bank' ? 'Main Bank Book' : 'Main Cash Book';
+    var selectedFy = ensureBckFyFilterDropdown();
+    var searchVal = (document.getElementById('bck-search')?.value || '').trim();
+    var dateFrom = document.getElementById('bck-date-from')?.value || '';
+    var dateTo = document.getElementById('bck-date-to')?.value || '';
+
+    var allRows = [], page = 1, chunkSize = 5000, total = 0;
+    while (true) {
+      var res = await callApi('getBankCashData', {
+        bookName, fy: selectedFy, page, limit: chunkSize, isExport: true,
+        searchVal, dateFrom, dateTo, forceRefresh: true
+      }, 'GET');
+      if (!res || !res.success) throw new Error(res?.message || "CSV Export အမှား");
+      var batch = res.data || [];
+      if (page === 1) total = res.totalRows || batch.length;
+      allRows = allRows.concat(batch);
+      if (batch.length < chunkSize || allRows.length >= total) break;
+      page++;
+    }
+    if (allRows.length === 0) return showToast("ERROR", "ထုတ်ယူရန် မည်သည့် စာရင်းမျှ မရှိပါ။");
+
+    var csv = "NO,DATE,CATEGORY,DESCRIPTION,METHOD,DEBIT,CREDIT,BALANCES,TRANSFER,VR NO,MY,FY,UNIQUEID\n";
+    allRows.forEach(function (r) {
+      csv += (r.no || '') + ',' + window.safeCsvCell(r.date || '') + ',' + window.safeCsvCell(r.category || '') + ',' +
+        window.safeCsvCell(r.description || '') + ',' + window.safeCsvCell(r.method || '') + ',' +
+        (r.debit || 0) + ',' + (r.credit || 0) + ',' + (r.balances || 0) + ',' +
+        window.safeCsvCell(r.transfer || '') + ',' + window.safeCsvCell(r.vrNo || '') + ',' +
+        window.safeCsvCell(r.my || '') + ',' + window.safeCsvCell(r.fy || '') + ',' + window.safeCsvCell(r.uniqueId || '') + '\n';
+    });
+    var blob = new Blob(["\uFEFF" + csv], { type: 'text/csv;charset=utf-8;' });
+    var link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = `${currentSubBook}_ledger_${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  } catch (err) {
+    if (typeof showToast === 'function') showToast("ERROR", err.message);
+  } finally {
+    if (typeof toggleLoading === 'function') toggleLoading(false);
   }
-
-  var csv = "NO,DATE,CATEGORY,DESCRIPTION,METHOD,DEBIT,CREDIT,BALANCES,TRANSFER,VR NO,MY,FY,UNIQUEID\n";
-  bckActiveData.forEach(function(r) {
-    csv += (r.no || '') + ',' +
-           window.safeCsvCell(r.date || '') + ',' +
-           window.safeCsvCell(r.category || '') + ',' +
-           window.safeCsvCell(r.description || '') + ',' +
-           window.safeCsvCell(r.method || '') + ',' +
-           (r.debit || 0) + ',' +
-           (r.credit || 0) + ',' +
-           (r.balances || 0) + ',' +
-           window.safeCsvCell(r.transfer || '') + ',' +
-           window.safeCsvCell(r.vrNo || '') + ',' +
-           window.safeCsvCell(r.my || '') + ',' +
-           window.safeCsvCell(r.fy || '') + ',' +
-           window.safeCsvCell(r.uniqueId || '') + '\n';
-  });
-
-  var blob = new Blob(["\uFEFF" + csv], { type: 'text/csv;charset=utf-8;' });
-  var link = document.createElement("a");
-  link.href = URL.createObjectURL(blob);
-  link.download = `${currentSubBook}_ledger_${new Date().toISOString().slice(0, 10)}.csv`;
-  link.style.display = 'none';
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
 }
 
 // 💡 Export functions to global window object
