@@ -1026,7 +1026,8 @@ async function saveStudentMoneyForm(e) {
       showToast('SUCCESS', isTransfer
         ? 'PM Cashier သို့ အရင်းငွေလွှဲပြောင်းပြီးပါပြီ။'
         : (isUpdate ? 'ကျောင်းသားငွေစာရင်း ပြင်ဆင်ပြီးပါပြီ။' : 'ကျောင်းသားငွေစာရင်း မှတ်တမ်းတင်ပြီးပါပြီ။'));
-
+      
+      if (typeof window.clearAllApiCache === 'function') window.clearAllApiCache();
       await loadStudentMoneyData(false, true);
 
       // 🚀 PHASE 4.1: Transfer ဖြစ်မှသာ PM Cashier Book ကို Reload လုပ်သည် (သာမန် Deposit/Withdraw အတွက် 0 wasted reads)
@@ -1061,6 +1062,7 @@ async function deleteStudentMoneyEntry(uniqueId) {
     const res = await callApi('deleteStudentMoneyEntry', { uniqueId });
     if (res && res.success) {
       showToast('SUCCESS', 'စာရင်းအားလုံးမှ ချိတ်ဆက်ဖျက်သိမ်းပြီးပါပြီ။');
+      if (typeof window.clearAllApiCache === 'function') window.clearAllApiCache();
       await loadStudentMoneyData(false, true);
       if (wasTransfer) {
         gLoadedTabs.cashier = false;
@@ -1290,7 +1292,10 @@ async function deleteCanteenBookEntry(uniqueId) {
   if (typeof toggleLoading === 'function') toggleLoading(true);
   try {
     const res = await callApi('deleteCanteenBookEntry', { uniqueId });
-    if (res && res.success) loadCanteenBookData(false);
+    if (res && res.success){ 
+      if (typeof window.clearAllApiCache === 'function') window.clearAllApiCache();
+      loadCanteenBookData(false);}
+
   } catch (err) { } finally { if (typeof toggleLoading === 'function') toggleLoading(false); }
 }
 
@@ -1579,6 +1584,7 @@ async function submitAdminSettlement() {
     const res = await callApi('saveCanteenSettlement', payload);
     if (res && res.success) {
       showToast("SUCCESS", `ရက်စွဲ (${dateVal}) အတွက် Canteen ငွေရှင်းလင်းမှု မှတ်တမ်းတင်ပြီးပါပြီ (${res.settlementNo})`);
+      if (typeof window.clearAllApiCache === 'function') window.clearAllApiCache();
       closeSettlementActionModal();
       await loadAdminSettlementDailyStats(dateVal);
       gSettlePage = 1;
@@ -2084,6 +2090,8 @@ async function savePmCashierBookForm(e) {
       showToast('SUCCESS', category === 'Return to Finance'
         ? 'Finance သို့ လက်ကျန်ငွေ ပြန်လည်အပ်နှံပြီးပါပြီ။'
         : (isUpdate ? 'PM Cashier စာရင်း ပြင်ဆင်ပြီးပါပြီ။' : 'မုန့်ဖိုးထုတ်ပေးပြီးပါပြီ။'));
+      
+      if (typeof window.clearAllApiCache === 'function') window.clearAllApiCache();
       await loadPmCashierBookData(false, true);
       gLoadedTabs.main = false;
       invalidateStmViewCache();
@@ -2106,6 +2114,7 @@ async function deletePmCashierBookEntry(uniqueId) {
     const res = await callApi('deletePmCashierBookEntry', { uniqueId });
     if (res && res.success) {
       showToast('SUCCESS', 'စာရင်းအားလုံးမှ ချိတ်ဆက်ဖျက်သိမ်းပြီးပါပြီ။');
+      if (typeof window.clearAllApiCache === 'function') window.clearAllApiCache();
       await loadPmCashierBookData(false, true);
       gLoadedTabs.main = false;
       invalidateStmViewCache();
