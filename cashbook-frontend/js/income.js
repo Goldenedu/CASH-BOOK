@@ -187,7 +187,7 @@ async function loadIncomeData(isSilent, forceRefresh) {
       searchVal: searchVal,
       fy: selectedFy,
       forceRefresh: forceRefresh
-    });
+    }, 'GET');
 
     if (!res || !res.success) {
       throw new Error(res?.message || "ဝင်ငွေစာရင်း အချက်အလက်များ ခေါ်ယူခြင်း မအောင်မြင်ပါ။");
@@ -669,7 +669,7 @@ async function openAddModalIncome() {
   var modalEl = document.getElementById('income-modal');
   if (modalEl) modalEl.classList.remove('hidden');
 
-  await preloadPromotionMatrix();
+  await preloadPromotionMatrix(true);
 }
 
 function closeIncomeModal() {
@@ -756,6 +756,7 @@ async function saveIncomeForm(e) {
 
     if (res && res.success) {
       if (typeof showToast === 'function') showToast("SUCCESS", "ဝင်ငွေစာရင်း သိမ်းဆည်းမှု အောင်မြင်ပါသည်။");
+      if (typeof window.clearAllApiCache === 'function') window.clearAllApiCache();
       // 🎯 သွင်းလိုက်သော FY (ဥပမာ 2027-2028) သို့ Table FY Filter ကို အလိုအလျောက် ပြောင်း၍ ချက်ချင်းပြသပေးမည်
       if (payload.fy) {
         incomeFyFilter = String(payload.fy).replace(/^FY\s*/i, '').trim();
@@ -858,6 +859,7 @@ async function deleteIncomeEntry(uniqueId) {
 
     if (res && res.success) {
       if (typeof showToast === 'function') showToast("SUCCESS", "ဝင်ငွေစာရင်း ဖျက်သိမ်းခြင်း အောင်မြင်ပါသည်။");
+      if (typeof window.clearAllApiCache === 'function') window.clearAllApiCache();
       await loadIncomeData(true, true);
     } else {
       throw new Error(res?.message || "ဖျက်သိမ်းမှု မအောင်မြင်ပါ။");

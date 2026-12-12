@@ -81,11 +81,31 @@ export async function getStudentData(db, body) {
       params.push(classFilter);
     }
 
-    // 3. Search Query
+    // 3. Smart Search Query (Student ID Index Seek -> FTS5 Trigram -> LIKE Fallback)
     if (searchVal) {
-      whereClauses.push(`(name LIKE ? OR fyid LIKE ? OR fyid_name LIKE ? OR CAST(student_id AS TEXT) LIKE ? OR class LIKE ? OR category LIKE ? OR phone_no LIKE ?)`);
-      const p = `%${searchVal}%`;
-      params.push(p, p, p, p, p, p, p);
+      const idOnlyMatch = searchVal.match(/^\s*(?:ID\s*[-:\s]*)?(\d{1,5})\s*$/i);
+      if (idOnlyMatch && parseInt(idOnlyMatch[1], 10) > 0) {
+        const sid = parseInt(idOnlyMatch[1], 10);
+        const pad4 = String(sid).padStart(4, '0');
+        whereClauses.push(`(student_id = ? OR fyid LIKE ? OR phone_no LIKE ?)`);
+        params.push(sid, `%${pad4}%`, `%${searchVal}%`);
+      } else {
+        let canUseStudentFts = false;
+        if (Array.from(searchVal).length >= 3) {
+          try {
+            await db.prepare(`SELECT 1 FROM student_fts LIMIT 1`).first();
+            canUseStudentFts = true;
+          } catch (e) { }
+        }
+        if (canUseStudentFts) {
+          whereClauses.push(`id IN (SELECT rowid FROM student_fts WHERE search_text LIKE ?)`);
+          params.push(`%${searchVal}%`);
+        } else {
+          whereClauses.push(`(name LIKE ? OR fyid LIKE ? OR fyid_name LIKE ? OR CAST(student_id AS TEXT) LIKE ? OR class LIKE ? OR category LIKE ? OR phone_no LIKE ?)`);
+          const p = `%${searchVal}%`;
+          params.push(p, p, p, p, p, p, p);
+        }
+      }
     }
 
     const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';

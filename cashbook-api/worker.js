@@ -1078,7 +1078,7 @@ export default {
     try {
       const db = env.DB || env.school_db;
       if (!db) return;
-      await db.prepare(`DELETE FROM audit_logs WHERE datetime(created_at) < datetime('now', '-180 days')`).run();
+      await db.prepare(`DELETE FROM audit_logs WHERE created_at < datetime('now', '-180 days')`).run();
     } catch (err) { }
   }
 };

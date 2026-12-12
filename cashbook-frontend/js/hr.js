@@ -15,6 +15,7 @@
 
 var gHrPayrollFyFilter = '';
 var gHrPayrollLoadedFy = '';
+var searchTimeoutHrPayroll = null;
 
 function escapeHtml(str) {
   if (str === null || str === undefined) return '';
@@ -138,56 +139,50 @@ function updateAndRenderHrStats() {
 
 async function loadHrPayrollData(useCache = true) {
   const selectedFy = ensureHrFyFilterDropdown();
-  const hasDataInMemory = Array.isArray(gHrPayrollData) && gHrPayrollData.length > 0 && gHrPayrollLoadedFy === selectedFy;
+  const searchVal = (document.getElementById('hr-payroll-search')?.value || '').trim();
+  const dateFrom = document.getElementById('hr-date-from')?.value || '';
+  const dateTo = document.getElementById('hr-date-to')?.value || '';
 
-  if (useCache && hasDataInMemory) {
-    updateAndRenderHrStats();
-    applyHrPayrollSearchAndRender();
-    return;
-  }
+  const reqPayload = {
+    bookName: 'HR Payroll Exp Book',
+    fy: selectedFy,
+    page: gHrPayrollPage,
+    limit: gHrPayrollLimit, // 🚀 20 rows only (was 1000!)
+    searchVal: searchVal,
+    dateFrom: dateFrom,
+    dateTo: dateTo,
+    forceRefresh: !useCache
+  };
+
+  const cacheKey = `getExpenseData_${JSON.stringify(reqPayload)}`;
+  const hasCache = useCache && typeof window.getApiCache === 'function' && !!window.getApiCache(cacheKey);
 
   try {
-    if (!hasDataInMemory && typeof toggleLoading === 'function') {
+    if (!hasCache && typeof toggleLoading === 'function') {
       toggleLoading(true);
     }
 
-    const response = await callApi('getExpenseData', {
-      bookName: 'HR Payroll Exp Book',
-      fy: selectedFy,
-      page: 1,
-      limit: 1000,
-      forceRefresh: !useCache
-    }, 'GET');
+    const response = await callApi('getExpenseData', reqPayload, 'GET');
 
     if (response && response.success) {
       gHrPayrollLoadedFy = selectedFy;
       gHrPayrollData = response.data || [];
-      gHrPayrollTotalRows = response.totalRows || gHrPayrollData.length || 0;
+      gHrPayrollFilteredData = gHrPayrollData;
+      gHrPayrollTotalRows = Number(response.totalRows ?? gHrPayrollData.length ?? 0);
 
-      let totInc = 0;
-      let totExp = 0;
-      gHrPayrollData.forEach(r => {
-        totInc += Number(r.debit || 0);
-        totExp += Number(r.credit || 0);
-      });
-
+      // 🚀 Always use exact Full-FY Meta Stats from Server (1-Row `ledger_meta_stats`)
       const serverStats = response.stats || {};
-      const finalIncome = serverStats.totalIncome !== undefined && serverStats.totalIncome > 0 ? serverStats.totalIncome : totInc;
-      const finalExpense = serverStats.totalExpense !== undefined && serverStats.totalExpense > 0 ? serverStats.totalExpense : totExp;
-
-      // 💡 Stats တန်ဖိုးများကို Cache ထဲတွင် မှတ်သားထားမည်
+      const finalIncome = Number(serverStats.totalIncome || 0);
+      const finalExpense = Number(serverStats.totalExpense || 0);
       gHrPayrollStats = {
         totalIncome: finalIncome,
         totalExpense: finalExpense,
-        balance: finalIncome - finalExpense
+        balance: Number(serverStats.balance ?? (finalIncome - finalExpense))
       };
 
       renderHrPayrollStats(gHrPayrollStats);
-      applyHrPayrollSearchAndRender();
+      renderHrPayrollTable();
     }
-
-    preloadStaffCacheForPayroll();
-
   } catch (error) {
     console.error('Failed to load HR Payroll data:', error);
     if (typeof showToast === 'function') showToast("ERROR", "HR Payroll စာရင်းများ ဖတ်ယူ၍ မရပါ: " + error.message);
@@ -268,33 +263,15 @@ function renderHrPayrollStats(stats) {
 }
 
 function applyHrPayrollSearchAndRender() {
-  const searchInput = document.getElementById('hr-payroll-search');
-  const query = searchInput ? searchInput.value.trim().toLowerCase() : '';
-
-  const fromEl = document.getElementById('hr-date-from');
-  const toEl = document.getElementById('hr-date-to');
-  const fromDate = fromEl ? fromEl.value : '';
-  const toDate = toEl ? toEl.value : '';
-
-  gHrPayrollFilteredData = gHrPayrollData.filter(row => {
-    if (typeof window.isDateInRange === 'function') {
-      if (!window.isDateInRange(row.date, fromDate, toDate)) return false;
-    }
-
-    if (!query) return true;
-    const descMatch = String(row.description || '').toLowerCase().includes(query);
-    const catMatch = String(row.category || '').toLowerCase().includes(query);
-    const vrMatch = String(row.vr_no || row.vrNo || '').toLowerCase().includes(query);
-
-    return descMatch || catMatch || vrMatch;
-  });
-
   gHrPayrollPage = 1;
-  renderHrPayrollTable();
+  loadHrPayrollData(true);
 }
 
 function onSearchInputHrPayroll() {
-  applyHrPayrollSearchAndRender();
+  clearTimeout(searchTimeoutHrPayroll);
+  searchTimeoutHrPayroll = setTimeout(() => {
+    applyHrPayrollSearchAndRender();
+  }, 450);
 }
 
 function ensureHrFyFilterDropdown() {
@@ -326,7 +303,7 @@ function onFyFilterChangeHrPayroll() {
   if (select && select.value) {
     gHrPayrollFyFilter = select.value;
     gHrPayrollPage = 1;
-    loadHrPayrollData(false);
+    loadHrPayrollData(true);
   }
 }
 
@@ -400,13 +377,10 @@ function renderHrPayrollTable() {
 
   tbody.innerHTML = '';
 
-  const totalEntries = gHrPayrollFilteredData.length;
-  const totalPages = Math.ceil(totalEntries / gHrPayrollLimit) || 1;
-  if (gHrPayrollPage > totalPages) gHrPayrollPage = totalPages;
-
+  const pageItems = gHrPayrollData || [];
+  const totalEntries = gHrPayrollTotalRows || 0;
   const startIndex = (gHrPayrollPage - 1) * gHrPayrollLimit;
-  const endIndex = Math.min(startIndex + gHrPayrollLimit, totalEntries);
-  const pageItems = gHrPayrollFilteredData.slice(startIndex, endIndex);
+  const endIndex = Math.min(startIndex + pageItems.length, totalEntries);
 
   if (pageItems.length === 0) {
     tbody.innerHTML = `<tr><td colspan="15" class="text-center py-8 text-slate-500 font-bold">ရှာဖွေမှုနှင့် ကိုက်ညီသော HR Payroll စာရင်း မရှိပါ။</td></tr>`;
@@ -432,7 +406,6 @@ function renderHrPayrollTable() {
     const lockTitle = isLocked ? mutation.reason : "";
     const disabledAttr = isLocked ? 'disabled' : '';
 
-    // 🎯 Staff ID column rendering: Non-staff ဖြစ်ပါက ( Normal ) ပြသပြီး၊ ကျန်သည်များအတွက် FID/PID အတိုင်း ပြသသည်
     let rawStaffId = String(item.staffId || item.staff_id || '').trim();
     if (!rawStaffId || rawStaffId === '') {
       const matchId = String(item.description || '').match(/(?:FID|PID)\s*0*(\d+)/i);
@@ -440,10 +413,10 @@ function renderHrPayrollTable() {
     }
 
     const isNormal = !rawStaffId || rawStaffId === 'Normal' || rawStaffId === '( Normal )' || ['Bank Interest', 'Other', 'Opening', 'Closing', 'Transfer'].includes(item.category);
-    const staffIdHtml = isNormal 
+    const staffIdHtml = isNormal
       ? '<span class="font-mono text-slate-400 font-semibold">Normal</span>'
       : `<span class="font-mono font-bold text-amber-300">${escapeHtml(rawStaffId)}</span>`;
-    
+
     const unpaidBonusHtml = unpaidBonus > 0
       ? `<span class="text-emerald-400">${Number(unpaidBonus).toLocaleString('en-US')}</span>`
       : (unpaidBonus < 0 ? `<span class="text-rose-400">${Number(unpaidBonus).toLocaleString('en-US')}</span>` : '-');
@@ -492,8 +465,11 @@ function updateHrPayrollPaginationInfo(start, end, total) {
 }
 
 function changePageHrPayroll(delta) {
-  gHrPayrollPage += delta;
-  renderHrPayrollTable();
+  const totalPages = Math.ceil((gHrPayrollTotalRows || 0) / gHrPayrollLimit) || 1;
+  const newPage = Math.min(totalPages, Math.max(1, gHrPayrollPage + delta));
+  if (newPage === gHrPayrollPage) return;
+  gHrPayrollPage = newPage;
+  loadHrPayrollData(true);
 }
 
 async function onStaffIdChangePayroll() {
@@ -905,10 +881,6 @@ async function deleteHrPayrollEntry(uniqueId) {
       gHrStaffPT = [];
       preloadStaffCacheForPayroll();
 
-      if (typeof window.prefetchOfflineMasterData === 'function') {
-        window.prefetchOfflineMasterData(true);
-      }
-
       loadHrPayrollData(false);
     } else {
       if (typeof showToast === 'function') showToast("ERROR", (response ? response.message : "") || "ဖျက်သိမ်းမှု မအောင်မြင်ပါ။");
@@ -973,41 +945,74 @@ function printPayslip(uniqueId) {
   }, 100);
 }
 
-function exportToCSVHrPayroll() {
-  if (!gHrPayrollData || gHrPayrollData.length === 0) {
-    if (typeof showToast === 'function') showToast("ERROR", "ထုတ်ယူရန် မည်သည့် စာရင်းမျှ မရှိပါ။");
-    return;
+async function exportToCSVHrPayroll() {
+  try {
+    if (typeof toggleLoading === 'function') toggleLoading(true);
+    const selectedFy = ensureHrFyFilterDropdown();
+    const searchVal = (document.getElementById('hr-payroll-search')?.value || '').trim();
+    const dateFrom = document.getElementById('hr-date-from')?.value || '';
+    const dateTo = document.getElementById('hr-date-to')?.value || '';
+
+    let allRows = [], page = 1, chunkSize = 5000, total = 0;
+    while (true) {
+      const res = await callApi('getExpenseData', {
+        bookName: 'HR Payroll Exp Book',
+        fy: selectedFy,
+        page,
+        limit: chunkSize,
+        isExport: true,
+        searchVal,
+        dateFrom,
+        dateTo,
+        forceRefresh: true
+      }, 'GET');
+      if (!res || !res.success) throw new Error(res?.message || "CSV Export ဒေတာ ရယူ၍ မရပါ။");
+      const batch = res.data || [];
+      if (page === 1) total = res.totalRows || batch.length;
+      allRows = allRows.concat(batch);
+      if (batch.length < chunkSize || allRows.length >= total) break;
+      page++;
+    }
+
+    if (!allRows || allRows.length === 0) {
+      if (typeof showToast === 'function') showToast("ERROR", "ထုတ်ယူရန် မည်သည့် စာရင်းမျှ မရှိပါ။");
+      return;
+    }
+
+    let csv = "NO,DATE,CATEGORY,STAFF ID,DESCRIPTION,METHOD,DEBIT,CREDIT,BALANCES,UNPAID BONUS,UNPAID FUND,VR NO,MY,FY\n";
+    allRows.forEach((r, idx) => {
+      let unpaidBonus = r.unpaid_bonus ?? r.unpaidBonus ?? 0;
+      let unpaidFund = r.unpaid_fund ?? r.unpaidFund ?? 0;
+      let vrNo = r.vr_no || r.vrNo || '';
+
+      csv += `${r.no || (idx + 1)},` +
+        `${safeCsvCell(r.date || '')},` +
+        `${safeCsvCell(r.category || '')},` +
+        `${safeCsvCell(r.staffId || r.staff_id || 'Normal')},` +
+        `${safeCsvCell(r.description || '')},` +
+        `${safeCsvCell(r.method || '')},` +
+        `${r.debit || 0},` +
+        `${r.credit || 0},` +
+        `${r.balances || 0},` +
+        `${unpaidBonus},` +
+        `${unpaidFund},` +
+        `${safeCsvCell(vrNo)},` +
+        `${safeCsvCell(r.my || '')},` +
+        `${safeCsvCell(r.fy || '')}\n`;
+    });
+
+    const blob = new Blob(["\uFEFF" + csv], { type: 'text/csv;charset=utf-8;' });
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = `HR_Payroll_Export_${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  } catch (err) {
+    if (typeof showToast === 'function') showToast("ERROR", "CSV Export အမှား: " + err.message);
+  } finally {
+    if (typeof toggleLoading === 'function') toggleLoading(false);
   }
-
-  let csv = "NO,DATE,CATEGORY,STAFF ID,DESCRIPTION,METHOD,DEBIT,CREDIT,BALANCES,UNPAID BONUS,UNPAID FUND,VR NO,MY,FY\n";
-  gHrPayrollData.forEach((r, idx) => {
-    let unpaidBonus = r.unpaid_bonus ?? r.unpaidBonus ?? 0;
-    let unpaidFund = r.unpaid_fund ?? r.unpaidFund ?? 0;
-    let vrNo = r.vr_no || r.vrNo || '';
-
-    csv += `${r.no || (idx + 1)},` +
-      `${safeCsvCell(r.date || '')},` +
-      `${safeCsvCell(r.category || '')},` +
-      `${safeCsvCell(r.staffId || r.staff_id || 'Normal')},` +
-      `${safeCsvCell(r.description || '')},` +
-      `${safeCsvCell(r.method || '')},` +
-      `${r.debit || 0},` +
-      `${r.credit || 0},` +
-      `${r.balances || 0},` +
-      `${unpaidBonus},` +
-      `${unpaidFund},` +
-      `${safeCsvCell(vrNo)},` +
-      `${safeCsvCell(r.my || '')},` +
-      `${safeCsvCell(r.fy || '')}\n`;
-  });
-
-  const blob = new Blob(["\uFEFF" + csv], { type: 'text/csv;charset=utf-8;' });
-  const link = document.createElement("a");
-  link.href = URL.createObjectURL(blob);
-  link.download = `HR_Payroll_Export_${new Date().toISOString().slice(0, 10)}.csv`;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
 }
 
 // 💡 EXPOSE GLOBALLY

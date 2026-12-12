@@ -85,6 +85,14 @@ var gLoadedTabs = {
   reconcile: false
 };
 
+var gStmViewCache = { main: null, depositors: null };
+
+function invalidateStmViewCache() {
+  gStmViewCache.main = null;
+  gStmViewCache.depositors = null;
+}
+
+
 // ==============================================================================
 // 💡 SHARED LIGHTWEIGHT 1-ROW WALLET BALANCE HELPER (PHASE 4.1)
 // ==============================================================================
@@ -245,7 +253,8 @@ async function toggleDepositorsViewStudentMoney() {
   gIsDepositorsView = !gIsDepositorsView;
   gStudentMoneyPage = 1;
   updateDepositorsButtonUI();
-  await loadStudentMoneyData(false, true);
+  // 🚀 FIX: forceRefresh = false -> Uses 0ms In-Memory / GET Cache (0 D1 Reads!)
+  await loadStudentMoneyData(false, false);
 }
 
 function renderStudentMoneyTableHeader() {
@@ -316,14 +325,37 @@ async function loadStudentMoneyData(isSilent = false, forceRefresh = false) {
   syncStudentMoneyTabUI(gCurrentStudentMoneyTab || 'main');
   updateDepositorsButtonUI();
 
+  const searchVal = (document.getElementById('stm-search')?.value || '').trim();
+  const dateFrom = document.getElementById('stm-date-from')?.value || '';
+  const dateTo = document.getElementById('stm-date-to')?.value || '';
+  const selectedFy = ensureStmFyFilterDropdown();
+
+  const viewKey = gIsDepositorsView ? 'depositors' : 'main';
+  const snapshotKey = `${selectedFy}|${gStudentMoneyPage}|${gStudentMoneyLimit}|${searchVal}|${dateFrom}|${dateTo}`;
+
+  if (forceRefresh) {
+    invalidateStmViewCache();
+  } else if (gStmViewCache[viewKey] && gStmViewCache[viewKey].key === snapshotKey) {
+    // ⚡ 0ms Instant Memory Hydration (Depositors <-> Student Money Toggle = 0 D1 Reads!)
+    const snap = gStmViewCache[viewKey];
+    gStudentMoneyHistoryData = snap.data;
+    gStudentMoneyTotalRows = snap.totalRows;
+    gStudentMoneyStats = snap.stats;
+    gLoadedTabs.main = true;
+
+    renderTopKPIs(
+      gStudentMoneyStats.totalIncome,
+      gStudentMoneyStats.totalExpense,
+      gStudentMoneyStats.balance,
+      gStudentMoneyStats.activeDepositors || 0
+    );
+    renderStudentMoneyTable();
+    return;
+  }
+
   try {
     if (!isSilent && typeof toggleLoading === 'function') toggleLoading(true);
 
-    const searchVal = (document.getElementById('stm-search')?.value || '').trim();
-    const dateFrom = document.getElementById('stm-date-from')?.value || '';
-    const dateTo = document.getElementById('stm-date-to')?.value || '';
-
-    const selectedFy = ensureStmFyFilterDropdown();
     const res = await callApi('getStudentMoneyData', {
       fy: selectedFy,
       page: gStudentMoneyPage,
@@ -340,6 +372,14 @@ async function loadStudentMoneyData(isSilent = false, forceRefresh = false) {
       gStudentMoneyTotalRows = res.totalRows || 0;
       gStudentMoneyStats = res.stats || {};
       gLoadedTabs.main = true;
+
+      // Save into view-specific memory cache
+      gStmViewCache[viewKey] = {
+        key: snapshotKey,
+        data: gStudentMoneyHistoryData,
+        totalRows: gStudentMoneyTotalRows,
+        stats: gStudentMoneyStats
+      };
 
       renderTopKPIs(
         gStudentMoneyStats.totalIncome,
@@ -505,13 +545,15 @@ function renderStudentMoneyTable() {
   if (nextBtn) nextBtn.disabled = (end >= gStudentMoneyTotalRows);
 }
 
-// 🚀 PHASE 4.1: 450ms Search Debounce (Prevents per-keystroke D1 scans)
+// 🚀 550ms Debounce + 3-Char Guard for FTS5 Trigram (Numbers search immediately as ID)
 function onSearchInputStudentMoney() {
   clearTimeout(searchTimeout);
   searchTimeout = setTimeout(() => {
+    const q = (document.getElementById('stm-search')?.value || '').trim();
+    if (q.length > 0 && !/^\d+$/.test(q) && Array.from(q).length < 3) return;
     gStudentMoneyPage = 1;
     loadStudentMoneyData(true, false);
-  }, 450);
+  }, 550);
 }
 
 function buildFyDropdownOptions(selectId, currentStateVal) {
@@ -2044,6 +2086,7 @@ async function savePmCashierBookForm(e) {
         : (isUpdate ? 'PM Cashier စာရင်း ပြင်ဆင်ပြီးပါပြီ။' : 'မုန့်ဖိုးထုတ်ပေးပြီးပါပြီ။'));
       await loadPmCashierBookData(false, true);
       gLoadedTabs.main = false;
+      invalidateStmViewCache();
     } else {
       showToast('ERROR', res?.message || 'သိမ်းဆည်းမှု မအောင်မြင်ပါ။');
     }
@@ -2065,6 +2108,7 @@ async function deletePmCashierBookEntry(uniqueId) {
       showToast('SUCCESS', 'စာရင်းအားလုံးမှ ချိတ်ဆက်ဖျက်သိမ်းပြီးပါပြီ။');
       await loadPmCashierBookData(false, true);
       gLoadedTabs.main = false;
+      invalidateStmViewCache();
     } else {
       showToast('ERROR', res?.message || 'ဖျက်သိမ်းမှု မအောင်မြင်ပါ။');
     }

@@ -196,7 +196,7 @@ async function loadCashierData(useCache) {
       toggleLoading(true);
     }
 
-    const response = await callApi('getCashierData', reqPayload);
+    const response = await callApi('getCashierData', reqPayload, 'GET');
 
     if (response && response.success) {
       allCashierData = response.data || [];
@@ -228,7 +228,7 @@ async function loadTodayIncomeForCashier(useCache) {
       page: 1,
       limit: 2000,
       forceRefresh: !useCache
-    });
+    },'GET');
 
     if (response && response.success) {
       const rawTodayRows = response.data || [];
