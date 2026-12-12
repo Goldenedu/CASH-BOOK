@@ -223,7 +223,7 @@ async function loadStaffData(useCache = false) {
       category: gStaffCategory,
       page: 1,
       limit: 1000,
-      searchVal: gStaffSearch
+      //searchVal: gStaffSearch
     }, 'GET');
 
     if (res && res.success) {

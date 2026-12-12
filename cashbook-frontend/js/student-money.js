@@ -2514,7 +2514,7 @@ window.showToast = function (type, message) {
     ${iconHtml}
     <div class="flex-1 min-w-0 pr-2">
       <span class="block uppercase text-[10px] tracking-widest font-black ${titleColor} mb-0.5">${titleText}</span>
-      <p class="text-xs font-bold text-slate-100 leading-snug break-words">${message}</p>
+      <p class="text-xs font-bold text-slate-100 leading-snug break-words">${esc(message)}</p>
     </div>
     <button onclick="dismissCenterToast()" class="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-white/10 transition shrink-0">
       <i class="fa-solid fa-xmark text-sm"></i>

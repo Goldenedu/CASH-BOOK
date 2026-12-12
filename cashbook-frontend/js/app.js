@@ -869,7 +869,7 @@ window.prefetchOfflineMasterData = async function (force = false) {
   try {
     // 🎯 ၁။ Promotion Fee Matrix Pre-cache (Offline တွင် AUT Amount တွက်ချက်နိုင်ရန် မဖြစ်မနေ လိုအပ်သည်)
     if (force || !localStorage.getItem(promoCacheKey)) {
-      const promoRes = await callApi('getPromotionData', {}, 'GET');
+      const promoRes = await callApi('getPromotionData', { matrixOnly: true }, 'GET');
       if (promoRes && promoRes.success && Array.isArray(promoRes.data)) {
         localStorage.setItem(promoCacheKey, JSON.stringify(promoRes.data));
         window.promoMatrixCache = promoRes.data;

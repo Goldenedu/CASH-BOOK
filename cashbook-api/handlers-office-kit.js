@@ -567,7 +567,7 @@ export async function updateExpenseEntry(db, session, body) {
     const oldFy = existing.fy ? normalizeFyStr(existing.fy) : null;
     const oldDate = existing.date || '9999-12-31';
     const oldUnit = parseFloat(existing.unit || 0);
-    const oldPid = extractProductId(existing, existing.description, existing.id);
+    const oldPid = extractProductId(existing, existing.description, null);
 
     const wasUniform = (tableName === 'office') && (existing.category === "Advance Uniform" || existing.category === "Advance Unifrom");
     const isUniform = (tableName === 'office') && (body.category === "Advance Uniform" || body.category === "Advance Unifrom");

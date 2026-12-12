@@ -8,7 +8,7 @@
 
 window.UniformState = {
   page: 1,
-  limit: 30,
+  limit: 500,
   totalRows: 0,
   activeData: [],
   searchVal: '',
@@ -78,12 +78,7 @@ async function loadUniformData(forceRefresh = false, isSilent = false) {
         stockVal += Number(item.total_stock_value ?? item.totalStockValue ?? 0);
       });
 
-      state.stats = {
-        sellingUnit: sUnit,
-        currentQty: cQty,
-        totalStockValue: stockVal,
-        totalProduct: response.data.length
-      };
+      state.stats = response.stats || state.stats;
 
       updateStatsUniform();
       renderUniformTable();

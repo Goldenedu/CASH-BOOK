@@ -415,14 +415,15 @@
   }
 
   // EXPOSE GLOBALLY
-  window.OfflineSync = {
-    init: initOfflineSyncEngine,
-    enqueue: enqueueRequest,
-    processQueue: processOfflineSyncQueue,
-    forceSync: () => processOfflineSyncQueue(true),
-    getQueueCount: getQueueCount,
-    updateUI: updateNetworkStatusUI
-  };
+  window.OfflineSync = Object.assign(window.OfflineSync || {}, {
+  init: initOfflineSyncEngine,
+  enqueue: window.OfflineSync?.enqueue || enqueueRequest,
+  enqueueIndexedDB: enqueueRequest,
+  processQueue: processOfflineSyncQueue,
+  forceSync: () => processOfflineSyncQueue(true),
+  getQueueCount: getQueueCount,
+  updateUI: updateNetworkStatusUI
+});
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', initOfflineSyncEngine);
