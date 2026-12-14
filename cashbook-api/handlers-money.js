@@ -1348,6 +1348,18 @@ export async function deleteStudentMoneyEntry(db, session, body) {
       };
     }
 
+    const isAutoOpeningRow =
+      String(existing.uniqueid || '').startsWith('STM_OPEN_') ||
+      String(existing.uniqueid || '').startsWith('PMC_OPEN_') ||
+      String(existing.remark || '').startsWith('[Opening Balance]');
+
+    if (isAutoOpeningRow) {
+      return {
+        success: false,
+        message: "ဖျက်ခွင့် မရှိပါ! နှစ်ကူး အလိုအလျောက် သယ်ယူထားသော Opening Balance စာရင်းဖြစ်သဖြင့် ဖျက်သိမ်းခွင့် မရှိပါ။"
+      };
+    }
+
     const coreId = uid.replace(/^(STM_|PMC_|CAN_|POS_|OFF_)+/i, '');
     const cleanFy = existing.fy ? existing.fy.replace(/^FY\s*/i, '') : getCurrentAcademicYear();
     const exactKeys = [uid, coreId, `STM_${coreId}`, `PMC_${coreId}`, `CAN_${coreId}`, `POS_${coreId}`, `OFF_${coreId}`];

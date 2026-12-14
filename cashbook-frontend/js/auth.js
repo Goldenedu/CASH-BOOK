@@ -249,7 +249,7 @@ async function handleLoginSubmit(e) {
       }
 
       if (typeof window.prefetchOfflineMasterData === 'function') {
-        window.prefetchOfflineMasterData(true);
+        window.prefetchOfflineMasterData(false);
       }
     } else {
       if (errorBox) {

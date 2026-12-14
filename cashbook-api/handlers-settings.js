@@ -332,7 +332,7 @@ export async function exportGroupDataByFy(db, body, userSession = null) {
     const toDate = String(body.toDate || '').trim();
 
     const role = userSession?.role || 'Viewer';
-    const canSeeSensitive = ['Owner', 'Admin', 'HR'].includes(role);
+    const canSeeSensitive = ['Owner', 'Admin', 'Finance', 'HR', 'HR Staff'].includes(role);
 
     let groupTitle = "Main Cash Book";
     let tableDefs = [];
