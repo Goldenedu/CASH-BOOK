@@ -67,7 +67,7 @@ function getApiUrl() {
   }
 
   // 3. Main Production စနစ်
-  return localStorage.getItem('prod_api_url') || 'https://cashbook-app-api.goldeneduprivateschool.workers.dev';
+  return localStorage.getItem('prod_api_url') || 'https://cashbook-app-api.golden-edu.workers.dev';
 }
 
 window.CONFIG = {

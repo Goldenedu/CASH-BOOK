@@ -19,7 +19,7 @@
   const STORE_NAME = 'outbox_queue';
   const FALLBACK_KEY = 'golden_offline_fallback_queue';
 
-  const FALLBACK_WORKER_URL = "https://cashbook-app-api.goldeneduprivateschool.workers.dev/";
+  const FALLBACK_WORKER_URL = "https://cashbook-app-api.golden-edu.workers.dev/";
 
   let dbInstance = null;
   let isSyncing = false;
