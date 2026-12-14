@@ -820,6 +820,8 @@ async function saveStaffForm(event) {
       closeStaffModal();
       if (typeof window.clearAllApiCache === 'function') window.clearAllApiCache();
       localStorage.removeItem('golden_master_staff');
+      window.gHrStaffFT = []; 
+      window.gHrStaffPT = [];
       loadStaffData(false);
     } else {
       if (typeof showToast === 'function') showToast("ERROR", res?.message || "သိမ်းဆည်းမှု မအောင်မြင်ပါ။");
@@ -846,6 +848,8 @@ async function deleteStaffEntry(uniqueId) {
       if (typeof showToast === 'function') showToast("SUCCESS", "ဝန်ထမ်း မှတ်တမ်းအား အောင်မြင်စွာ ဖျက်သိမ်းပြီးပါပြီ။");
       if (typeof window.clearAllApiCache === 'function') window.clearAllApiCache();
       localStorage.removeItem('golden_master_staff');
+      window.gHrStaffFT = []; 
+      window.gHrStaffPT = [];
       loadStaffData(false);
     } else {
       if (typeof showToast === 'function') showToast("ERROR", res?.message || "ဖျက်သိမ်းမှု မအောင်မြင်ပါ။");

@@ -523,8 +523,16 @@ async function onStaffIdChangePayroll() {
       }
     }
 
-    if (elBonus) elBonus.value = 0;
-    if (elFund) elFund.value = 0;
+    if (elBonus) {
+    elBonus.readOnly = true;
+    elBonus.classList.add('cursor-not-allowed');
+    }
+
+    if (elFund) {
+    elFund.readOnly = true;
+    elFund.classList.add('cursor-not-allowed');
+    }
+    
     if (elDesc) {
       elDesc.readOnly = false;
       elDesc.classList.remove('cursor-not-allowed');
@@ -629,44 +637,46 @@ async function onStaffIdChangePayroll() {
   let fundFieldVal = 0;
 
   if (category === 'Full Time Salary') {
-    // 💡 Full Time လစဉ်လစာ: လစာ + လစဉ် Bonus & Fund စုဆောင်းငွေ
-    creditVal = totalSalaryVal;
-    bonusFieldVal = bonusAmt;
-    fundFieldVal = fundAmt;
-    if (elCredit) elCredit.readOnly = true;
-
+    // 💡 Full Time လစဉ်လစာ: Staff List Matrix အတိုင်း အသေ (Credit Read-Only)
+    creditVal = Math.max(0, totalSalaryVal);
+    bonusFieldVal = Math.max(0, bonusAmt);
+    fundFieldVal = Math.max(0, fundAmt);
   } else if (category === 'Part Time Salary') {
-    // 🎯 FIX: Part Time လစဉ်လစာ: Bonus နှင့် Fund လုံးဝ မပေးပါ (0)
-    creditVal = totalSalaryVal;
+    // 💡 Part Time လစဉ်လစာ: Staff List Matrix အတိုင်း အသေ (Bonus/Fund = 0, Credit Read-Only)
+    creditVal = Math.max(0, totalSalaryVal);
     bonusFieldVal = 0;
     fundFieldVal = 0;
-    if (elCredit) elCredit.readOnly = true;
-
-  } else if (category === 'Full Time Bonus' || category === 'Part Time Bonus') {
-    // 🎯 Bonus ထုတ်ပေးခြင်း: Credit တွင် ထုတ်ပေးငွေထည့်ပြီး Unpaid Bonus Input တွင် 0 ထားမည် (Backend မှ -creditVal ဖြင့် နှုတ်သိမ်းပေးမည်)
-    creditVal = isPartTime ? 0 : (accruedBonus > 0 ? accruedBonus : bonusAmt);
+  } else if (category === 'Full Time Bonus') {
+    // 🎯 FIX: Staff List ထဲက `unpaid_bonus` အတိုင်း အသေပေါ်မည် (Fallback မယူ၊ ပြင်ခွင့်ပိတ်!)
+    creditVal = Math.max(0, accruedBonus);
     bonusFieldVal = 0;
     fundFieldVal = 0;
-
-    if (!isPartTime && accruedBonus <= 0) {
-      if (typeof showToast === 'function') showToast("WARNING", "ဤဝန်ထမ်းတွင် ထုတ်ယူရန် စုဆောင်းထားသော Bonus လက်ကျန် မရှိသေးပါ။");
+    if (creditVal <= 0 && typeof showToast === 'function') {
+      showToast("WARNING", "ဤဝန်ထမ်းတွင် ထုတ်ယူရန် Unpaid Bonus လက်ကျန် (0 MMK) မရှိသေးပါ။");
     }
-    if (elCredit) elCredit.readOnly = false;
-
-  } else if (category === 'Full Time Fund' || category === 'Part Time Fund') {
-    // 🎯 Fund ထုတ်ပေးခြင်း: Credit တွင် ထုတ်ပေးငွေထည့်ပြီး Unpaid Fund Input တွင် 0 ထားမည် (Backend မှ -creditVal ဖြင့် နှုတ်သိမ်းပေးမည်)
-    creditVal = isPartTime ? 0 : (accruedFund > 0 ? accruedFund : fundAmt);
+  } else if (category === 'Full Time Fund') {
+    // 🎯 FIX: Staff List ထဲက `unpaid_fund` အတိုင်း အသေပေါ်မည် (Fallback မယူ၊ ပြင်ခွင့်ပိတ်!)
+    creditVal = Math.max(0, accruedFund);
     bonusFieldVal = 0;
     fundFieldVal = 0;
-
-    if (!isPartTime && accruedFund <= 0) {
-      if (typeof showToast === 'function') showToast("WARNING", "ဤဝန်ထမ်းတွင် ထုတ်ယူရန် စုဆောင်းထားသော Fund လက်ကျန် မရှိသေးပါ။");
+    if (creditVal <= 0 && typeof showToast === 'function') {
+      showToast("WARNING", "ဤဝန်ထမ်းတွင် ထုတ်ယူရန် Unpaid Fund လက်ကျန် (0 MMK) မရှိသေးပါ။");
     }
-    if (elCredit) elCredit.readOnly = false;
+  } else if (category === 'Part Time Bonus' || category === 'Part Time Fund') {
+    creditVal = 0;
+    bonusFieldVal = 0;
+    fundFieldVal = 0;
+    if (typeof showToast === 'function') {
+      showToast("ERROR", "Part Time ဝန်ထမ်းများအတွက် Bonus / Fund ခံစားခွင့် မရှိပါ။");
+    }
   }
 
-  // Input Field များသို့ တန်ဖိုးများ အသီးသီး ထည့်သွင်းခြင်း
-  if (elCredit) elCredit.value = creditVal;
+  // 🔒 Salary / Bonus / Fund အားလုံးအတွက် Credit Field ကို အမြဲတမ်း Lock (Read-Only) ချထားသည်
+  if (elCredit) {
+    elCredit.value = creditVal;
+    elCredit.readOnly = true;
+    elCredit.classList.add('cursor-not-allowed');
+  }
   if (elBonus) elBonus.value = bonusFieldVal;
   if (elFund) elFund.value = fundFieldVal;
 
@@ -746,6 +756,21 @@ async function saveHrPayrollForm(e) {
     return;
   }
 
+  const catLower = categoryVal.toLowerCase();
+  if (catLower.includes('part time') && (catLower.includes('bonus') || catLower.includes('fund'))) {
+    isHrPayrollSubmitting = false;
+    if (typeof showToast === 'function') showToast("ERROR", "Part Time ဝန်ထမ်းများအတွက် Bonus / Fund ခံစားခွင့် မရှိပါ။");
+    return;
+  }
+
+  if (!isNonStaffCategory && creditVal <= 0) {
+    isHrPayrollSubmitting = false;
+    if (typeof showToast === 'function') {
+      showToast("ERROR", "Staff List တွင် ထုတ်ပေးရမည့် ငွေပမာဏ (0 MMK) ဖြစ်နေသဖြင့် သိမ်းဆည်း၍ မရပါ။");
+    }
+    return;
+  }
+
   const entryDate = document.getElementById('hr-pay-date')?.value || new Date().toISOString().slice(0, 10);
   const currentAcademic = typeof window.getCurrentAcademicYear === 'function' ? window.getCurrentAcademicYear(entryDate) : '2026-2027';
   const dynamicFy = `FY ${currentAcademic}`;
@@ -816,6 +841,7 @@ function editHrPayrollEntry(uniqueId) {
   const catLower = String(row.category || '').toLowerCase();
   const isFullTimeSalaryRow = (catLower === 'full time salary');
   const isNonStaffRow = ['Bank Interest', 'Other', 'Opening', 'Closing', 'Transfer'].includes(row.category);
+  const isManualCreditAllowed = ['Other', 'Opening', 'Closing', 'Transfer'].includes(row.category);
 
   openAddModalHrPayroll();
 
@@ -834,18 +860,26 @@ function editHrPayrollEntry(uniqueId) {
   const elDeb = document.getElementById('hr-pay-debit');
   if (elDeb) elDeb.value = row.debit || 0;
 
-  const elCred = document.getElementById('hr-pay-credit'); 
+  const elCred = document.getElementById('hr-pay-credit');
   if (elCred) {
     elCred.value = row.credit || 0;
-    elCred.readOnly = (row.category === 'Bank Interest');
-    elCred.classList.toggle('cursor-not-allowed', row.category === 'Bank Interest');
+    elCred.readOnly = !isManualCreditAllowed;
+    elCred.classList.toggle('cursor-not-allowed', !isManualCreditAllowed);
   }
 
   const elBonus = document.getElementById('hr-pay-unpaid-bonus');
-  if (elBonus) elBonus.value = isFullTimeSalaryRow ? Math.abs(Number(row.unpaid_bonus ?? row.unpaidBonus ?? 0)) : 0;
+  if (elBonus) {
+    elBonus.value = isFullTimeSalaryRow ? Math.abs(Number(row.unpaid_bonus ?? row.unpaidBonus ?? 0)) : 0;
+    elBonus.readOnly = true;
+    elBonus.classList.add('cursor-not-allowed');
+  }
 
   const elFund = document.getElementById('hr-pay-unpaid-fund');
-  if (elFund) elFund.value = isFullTimeSalaryRow ? Math.abs(Number(row.unpaid_fund ?? row.unpaidFund ?? 0)) : 0;
+  if (elFund) {
+    elFund.value = isFullTimeSalaryRow ? Math.abs(Number(row.unpaid_fund ?? row.unpaidFund ?? 0)) : 0;
+    elFund.readOnly = true;
+    elFund.classList.add('cursor-not-allowed');
+  }
 
   const elStaffId = document.getElementById('hr-pay-staff-id');
   if (elStaffId) {
