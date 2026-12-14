@@ -644,8 +644,8 @@ export async function updateExpenseEntry(db, session, body) {
         `).bind(assignedNo, entryDate, body.category || 'General', body.description || '', body.method || 'Cash', debit, credit, body.transfer || '', my, fy, uniqueid)
       );
     } else if (tableName === 'payroll') {
-      const newCategory = body.category || 'Full Time Salary';
-      const newCatLower = String(newCategory).toLowerCase();
+      const newCategory = String(body.category || 'Full Time Salary').trim();
+      const newCatLower = newCategory.toLowerCase();
       const isNewPartTime = newCatLower.includes('part time');
       const isNewFullTime = newCatLower.includes('full time') && !isNewPartTime;
       const isNonStaffCategory = ['Bank Interest', 'Other', 'Opening', 'Closing', 'Transfer'].includes(newCategory);
@@ -656,20 +656,41 @@ export async function updateExpenseEntry(db, session, body) {
       if (!isNonStaffCategory && staffIdStr && staffIdStr.toLowerCase() !== 'normal') {
         const numMatch = staffIdStr.match(/\d+/);
         newTargetStaffId = numMatch ? parseInt(numMatch[0], 10) : null;
-        const prefix = isNewPartTime ? 'PID' : 'FID';
-        dbStaffId = newTargetStaffId ? `${prefix} ${String(newTargetStaffId).padStart(3, '0')}` : staffIdStr;
+        if (newTargetStaffId && newTargetStaffId > 0) {
+          const prefix = isNewPartTime ? 'PID' : 'FID';
+          dbStaffId = `${prefix} ${String(newTargetStaffId).padStart(3, '0')}`;
+        } else {
+          newTargetStaffId = null;
+        }
       }
 
+      // 🛡️ Full Time Category ဖြစ်ပါက staff_fulltime တွင် အမှန်တကယ် ရှိ/မရှိ အရင်စစ်သည်
+      let newFtStaffRow = null;
+      if (isNewFullTime && !isNonStaffCategory) {
+        if (newTargetStaffId && newTargetStaffId > 0) {
+          newFtStaffRow = await db.prepare(
+            `SELECT id, staff_id FROM staff_fulltime WHERE staff_id = ? LIMIT 1`
+          ).bind(newTargetStaffId).first();
+        }
+        if (!newFtStaffRow) {
+          return {
+            success: false,
+            message: `Full Time ဝန်ထမ်း (ID ${newTargetStaffId || staffIdStr || '-'}) ကို Staff List တွင် ရှာမတွေ့ပါ။`
+          };
+        }
+      }
+
+      // 🛡️ Strict Full-Time-Only Bonus/Fund (Part Time & Non-Staff always 0!)
       let dbUnpaidBonus = 0;
       let dbUnpaidFund = 0;
-      if (isNewFullTime && !isNonStaffCategory) {
+      if (isNewFullTime && !isNonStaffCategory && newFtStaffRow) {
         if (newCatLower.includes('salary')) {
-          dbUnpaidBonus = Math.abs(parseFloat(body.unpaidBonus || 0));
-          dbUnpaidFund = Math.abs(parseFloat(body.unpaidFund || 0));
+          dbUnpaidBonus = Math.round(Math.abs(parseFloat(body.unpaidBonus || 0)) * 100) / 100;
+          dbUnpaidFund = Math.round(Math.abs(parseFloat(body.unpaidFund || 0)) * 100) / 100;
         } else if (newCatLower.includes('bonus')) {
-          dbUnpaidBonus = credit > 0 ? -Math.abs(credit) : 0;
+          dbUnpaidBonus = credit > 0 ? -Math.round(Math.abs(credit) * 100) / 100 : 0;
         } else if (newCatLower.includes('fund')) {
-          dbUnpaidFund = credit > 0 ? -Math.abs(credit) : 0;
+          dbUnpaidFund = credit > 0 ? -Math.round(Math.abs(credit) * 100) / 100 : 0;
         }
       }
 
@@ -679,7 +700,7 @@ export async function updateExpenseEntry(db, session, body) {
         `).bind(assignedNo, entryDate, newCategory, dbStaffId, body.description || '', body.method || 'Cash', debit, credit, dbUnpaidBonus, dbUnpaidFund, body.transfer || '', my, fy, uniqueid)
       );
 
-      // 🛡️ Staff Directory (staff_fulltime) Bonus & Fund Old -> New Delta Sync
+      // 🛡️ Exact Old -> New Net Delta Sync on `staff_fulltime` (Zero Double-Add / Zero Double-Subtract!)
       const extractFtId = (sIdStr, descStr) => {
         if (sIdStr && sIdStr !== 'Normal') {
           const m = String(sIdStr).match(/\d+/);
@@ -689,48 +710,47 @@ export async function updateExpenseEntry(db, session, body) {
         return dm ? parseInt(dm[1], 10) : null;
       };
 
-      const oldCatLower = String(existing.category || '').toLowerCase();
+      const oldCatLower = String(existing.category || '').trim().toLowerCase();
       const isOldFullTime = oldCatLower.includes('full time') && !oldCatLower.includes('part time');
       const oldTargetStaffId = isOldFullTime ? extractFtId(existing.staff_id, existing.description) : null;
-      const newFtStaffId = (isNewFullTime && !isNonStaffCategory) ? newTargetStaffId : null;
+      const newFtStaffId = newFtStaffRow ? newTargetStaffId : null;
 
       const staffDeltas = new Map();
       const addDelta = (sid, bDelta, fDelta) => {
         if (!sid || (bDelta === 0 && fDelta === 0)) return;
         const cur = staffDeltas.get(sid) || { b: 0, f: 0 };
-        cur.b += bDelta;
-        cur.f += fDelta;
+        cur.b = Math.round((cur.b + bDelta) * 100) / 100;
+        cur.f = Math.round((cur.f + fDelta) * 100) / 100;
         staffDeltas.set(sid, cur);
       };
 
+      // 1. Revert exact OLD Full-Time effect
       if (oldTargetStaffId) {
-        const oldCred = parseFloat(existing.credit || 0);
+        const oldCred = Math.abs(parseFloat(existing.credit || 0));
         if (oldCatLower.includes('salary')) {
           addDelta(oldTargetStaffId, -Math.abs(parseFloat(existing.unpaid_bonus || 0)), -Math.abs(parseFloat(existing.unpaid_fund || 0)));
         } else if (oldCatLower.includes('bonus')) {
-          addDelta(oldTargetStaffId, oldCred, 0);
+          const oldBonusPayout = Math.abs(parseFloat(existing.unpaid_bonus || 0)) || oldCred;
+          addDelta(oldTargetStaffId, oldBonusPayout, 0);
         } else if (oldCatLower.includes('fund')) {
-          addDelta(oldTargetStaffId, 0, oldCred);
+          const oldFundPayout = Math.abs(parseFloat(existing.unpaid_fund || 0)) || oldCred;
+          addDelta(oldTargetStaffId, 0, oldFundPayout);
         }
       }
 
+      // 2. Apply exact NEW Full-Time effect (`dbUnpaidBonus` is + for Salary, - for Bonus payout)
       if (newFtStaffId) {
-        if (newCatLower.includes('salary')) {
-          addDelta(newFtStaffId, dbUnpaidBonus, dbUnpaidFund);
-        } else if (newCatLower.includes('bonus')) {
-          addDelta(newFtStaffId, -credit, 0);
-        } else if (newCatLower.includes('fund')) {
-          addDelta(newFtStaffId, 0, -credit);
-        }
+        addDelta(newFtStaffId, dbUnpaidBonus, dbUnpaidFund);
       }
 
+      // 3. Only write to `staff_fulltime` if Net Delta != 0 (Same value edit = 0 writes!)
       for (const [sid, delta] of staffDeltas.entries()) {
         if (delta.b !== 0 || delta.f !== 0) {
           batchStatements.push(
             db.prepare(`
               UPDATE staff_fulltime
-              SET unpaid_bonus = MAX(0, COALESCE(unpaid_bonus, 0) + ?),
-                  unpaid_fund  = MAX(0, COALESCE(unpaid_fund, 0) + ?)
+              SET unpaid_bonus = MAX(0, ROUND(COALESCE(unpaid_bonus, 0) + ?, 2)),
+                  unpaid_fund  = MAX(0, ROUND(COALESCE(unpaid_fund, 0) + ?, 2))
               WHERE staff_id = ?
             `).bind(delta.b, delta.f, sid)
           );
@@ -932,7 +952,7 @@ export async function deleteExpenseEntry(db, session, body) {
       });
     }
 
-    // 🎯 HR PAYROLL BONUS & FUND REVERT ON DELETE
+    // 🎯 HR PAYROLL BONUS & FUND EXACT REVERT ON DELETE (Full-Time Only, Zero Over-Subtract!)
     if (tableName === 'payroll') {
       const catNorm = String(existing.category || '').trim().toLowerCase();
       const isFullTimeEntry = catNorm.includes('full time') && !catNorm.includes('part time');
@@ -948,35 +968,34 @@ export async function deleteExpenseEntry(db, session, body) {
           if (staffIdMatch) targetStaffId = parseInt(staffIdMatch[1], 10);
         }
 
-        const creditVal = parseFloat(existing.credit || 0);
-
         if (targetStaffId) {
           const staffRow = await db.prepare(
-            "SELECT id, unpaid_bonus, unpaid_fund, bonus, fund FROM staff_fulltime WHERE staff_id = ? LIMIT 1"
+            "SELECT id FROM staff_fulltime WHERE staff_id = ? LIMIT 1"
           ).bind(targetStaffId).first();
 
           if (staffRow) {
+            let bRevert = 0;
+            let fRevert = 0;
+            const oldCred = Math.abs(parseFloat(existing.credit || 0));
+
             if (catNorm.includes('salary')) {
-              const exBonus = Math.abs(parseFloat(existing.unpaid_bonus || 0));
-              const exFund = Math.abs(parseFloat(existing.unpaid_fund || 0));
-              const bonusToDeduct = exBonus > 0 ? exBonus : parseFloat(staffRow.bonus || 0);
-              const fundToDeduct = exFund > 0 ? exFund : parseFloat(staffRow.fund || 0);
-
-              const revBonus = Math.max(0, parseFloat(staffRow.unpaid_bonus || 0) - bonusToDeduct);
-              const revFund = Math.max(0, parseFloat(staffRow.unpaid_fund || 0) - fundToDeduct);
-
-              batchStatements.push(
-                db.prepare(`UPDATE staff_fulltime SET unpaid_bonus = ?, unpaid_fund = ? WHERE id = ?`).bind(revBonus, revFund, staffRow.id)
-              );
+              // 🛡️ ONLY deduct the exact bonus/fund stored on THIS payroll row (Never fallback to staffRow.bonus!)
+              bRevert = -Math.abs(parseFloat(existing.unpaid_bonus || 0));
+              fRevert = -Math.abs(parseFloat(existing.unpaid_fund || 0));
             } else if (catNorm.includes('bonus')) {
-              const revBonus = parseFloat(staffRow.unpaid_bonus || 0) + creditVal;
-              batchStatements.push(
-                db.prepare(`UPDATE staff_fulltime SET unpaid_bonus = ? WHERE id = ?`).bind(revBonus, staffRow.id)
-              );
+              bRevert = Math.abs(parseFloat(existing.unpaid_bonus || 0)) || oldCred;
             } else if (catNorm.includes('fund')) {
-              const revFund = parseFloat(staffRow.unpaid_fund || 0) + creditVal;
+              fRevert = Math.abs(parseFloat(existing.unpaid_fund || 0)) || oldCred;
+            }
+
+            if (bRevert !== 0 || fRevert !== 0) {
               batchStatements.push(
-                db.prepare(`UPDATE staff_fulltime SET unpaid_fund = ? WHERE id = ?`).bind(revFund, staffRow.id)
+                db.prepare(`
+                  UPDATE staff_fulltime
+                  SET unpaid_bonus = MAX(0, ROUND(COALESCE(unpaid_bonus, 0) + ?, 2)),
+                      unpaid_fund  = MAX(0, ROUND(COALESCE(unpaid_fund, 0) + ?, 2))
+                  WHERE id = ?
+                `).bind(bRevert, fRevert, staffRow.id)
               );
             }
           }
@@ -1003,7 +1022,7 @@ export async function deleteExpenseEntry(db, session, body) {
 
     if (wasUniform) {
       const oldUnit = parseFloat(existing.unit || 0);
-      const oldPid = extractProductId(existing, existing.description, existing.id);
+      const oldPid = extractProductId(existing, existing.description, null);
       if (oldPid && oldUnit > 0) {
         await syncUniformStock(db, oldPid, -oldUnit);
       }
