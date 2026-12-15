@@ -650,6 +650,14 @@ export async function updateExpenseEntry(db, session, body) {
       const isNewFullTime = newCatLower.includes('full time') && !isNewPartTime;
       const isNonStaffCategory = ['Bank Interest', 'Other', 'Opening', 'Closing', 'Transfer'].includes(newCategory);
 
+      if (isNewPartTime && (newCatLower.includes('bonus') || newCatLower.includes('fund'))) {
+        return { success: false, message: "Part Time ဝန်ထမ်းများအတွက် Bonus / Fund ခံစားခွင့် မရှိပါ။" };
+      }
+
+      if (newCategory === 'Bank Interest' && credit > 0) {
+        return { success: false, message: "Bank Interest အတွက် Debit (ရရှိငွေ) သာ ထည့်သွင်းခွင့်ပြုပါသည်။" };
+      }
+
       const staffIdStr = String(body.staffId || '').trim();
       let dbStaffId = 'Normal';
       let newTargetStaffId = null;
@@ -664,12 +672,14 @@ export async function updateExpenseEntry(db, session, body) {
         }
       }
 
-      // 🛡️ Full Time Category ဖြစ်ပါက staff_fulltime တွင် အမှန်တကယ် ရှိ/မရှိ အရင်စစ်သည်
+      // 🛡️ Fetch Staff Master Record for Strict Server-Side Amount Locking
       let newFtStaffRow = null;
+      let newPtStaffRow = null;
+
       if (isNewFullTime && !isNonStaffCategory) {
         if (newTargetStaffId && newTargetStaffId > 0) {
           newFtStaffRow = await db.prepare(
-            `SELECT id, staff_id FROM staff_fulltime WHERE staff_id = ? LIMIT 1`
+            `SELECT id, staff_id, total_salary, bonus, fund, unpaid_bonus, unpaid_fund FROM staff_fulltime WHERE staff_id = ? LIMIT 1`
           ).bind(newTargetStaffId).first();
         }
         if (!newFtStaffRow) {
@@ -678,43 +688,131 @@ export async function updateExpenseEntry(db, session, body) {
             message: `Full Time ဝန်ထမ်း (ID ${newTargetStaffId || staffIdStr || '-'}) ကို Staff List တွင် ရှာမတွေ့ပါ။`
           };
         }
+      } else if (isNewPartTime && !isNonStaffCategory) {
+        if (newTargetStaffId && newTargetStaffId > 0) {
+          newPtStaffRow = await db.prepare(
+            `SELECT id, staff_id, total_salary FROM staff_parttime WHERE staff_id = ? LIMIT 1`
+          ).bind(newTargetStaffId).first();
+        }
+        if (!newPtStaffRow) {
+          return {
+            success: false,
+            message: `Part Time ဝန်ထမ်း (ID ${newTargetStaffId || staffIdStr || '-'}) ကို Staff List တွင် ရှာမတွေ့ပါ။`
+          };
+        }
       }
 
-      // 🛡️ Strict Full-Time-Only Bonus/Fund (Part Time & Non-Staff always 0!)
+      const extractStaffNumId = (sIdStr, descStr) => {
+        if (sIdStr && sIdStr !== 'Normal') {
+          const m = String(sIdStr).match(/\d+/);
+          if (m) return parseInt(m[0], 10);
+        }
+        const dm = String(descStr || '').match(/(?:FID|PID|ID|STF)\s*[-:]*\s*(\d+)/i);
+        return dm ? parseInt(dm[1], 10) : null;
+      };
+
+      const oldCatLower = String(existing.category || '').trim().toLowerCase();
+      const isOldPartTime = oldCatLower.includes('part time');
+      const isOldFullTime = oldCatLower.includes('full time') && !isOldPartTime;
+      const oldAnyStaffId = extractStaffNumId(existing.staff_id, existing.description);
+      const oldTargetStaffId = isOldFullTime ? oldAnyStaffId : null;
+      const newFtStaffId = newFtStaffRow ? newTargetStaffId : null;
+
+      // 1. Compute Exact OLD Revert Delta first
+      let oldRevertBonus = 0;
+      let oldRevertFund = 0;
+      if (oldTargetStaffId) {
+        const oldCred = Math.abs(parseFloat(existing.credit || 0));
+        if (oldCatLower.includes('salary')) {
+          oldRevertBonus = -Math.abs(parseFloat(existing.unpaid_bonus || 0));
+          oldRevertFund = -Math.abs(parseFloat(existing.unpaid_fund || 0));
+        } else if (oldCatLower.includes('bonus')) {
+          oldRevertBonus = Math.abs(parseFloat(existing.unpaid_bonus || 0)) || oldCred;
+        } else if (oldCatLower.includes('fund')) {
+          oldRevertFund = Math.abs(parseFloat(existing.unpaid_fund || 0)) || oldCred;
+        }
+      }
+
+      // 2. 🔒 SERVER-ENFORCED LOCKED CREDIT, BONUS & FUND
+      // - Same Staff & Same Category Edit (e.g. Date/Method/Desc edit): Locks strictly to original DB record (0 tampering, 0 historical drift!)
+      // - Changed Staff or Changed Category: Locks strictly to the new Staff's current Staff List Matrix / Unpaid Balance!
+      let lockedCredit = credit;
       let dbUnpaidBonus = 0;
       let dbUnpaidFund = 0;
+
       if (isNewFullTime && !isNonStaffCategory && newFtStaffRow) {
-        if (newCatLower.includes('salary')) {
-          dbUnpaidBonus = Math.round(Math.abs(parseFloat(body.unpaidBonus || 0)) * 100) / 100;
-          dbUnpaidFund = Math.round(Math.abs(parseFloat(body.unpaidFund || 0)) * 100) / 100;
-        } else if (newCatLower.includes('bonus')) {
-          dbUnpaidBonus = credit > 0 ? -Math.round(Math.abs(credit) * 100) / 100 : 0;
-        } else if (newCatLower.includes('fund')) {
-          dbUnpaidFund = credit > 0 ? -Math.round(Math.abs(credit) * 100) / 100 : 0;
+        const isSameFtStaff = Boolean(oldTargetStaffId && oldTargetStaffId === newFtStaffId);
+        const isSameCategory = (oldCatLower === newCatLower);
+
+        if (isSameFtStaff && isSameCategory) {
+          // 🔒 Same Staff & Same Category: Preserve exact DB locked credit/bonus/fund (Method/Date edit cannot alter amount!)
+          const exCredit = Math.round(Math.max(0, parseFloat(existing.credit || 0)) * 100) / 100;
+          if (newCatLower.includes('salary')) {
+            lockedCredit = exCredit > 0 ? exCredit : Math.round(Math.max(0, parseFloat(newFtStaffRow.total_salary || 0)) * 100) / 100;
+            dbUnpaidBonus = Math.round(Math.abs(parseFloat(existing.unpaid_bonus || 0)) * 100) / 100;
+            dbUnpaidFund = Math.round(Math.abs(parseFloat(existing.unpaid_fund || 0)) * 100) / 100;
+          } else if (newCatLower.includes('bonus')) {
+            lockedCredit = oldRevertBonus;
+            dbUnpaidBonus = -oldRevertBonus;
+            dbUnpaidFund = 0;
+          } else if (newCatLower.includes('fund')) {
+            lockedCredit = oldRevertFund;
+            dbUnpaidBonus = 0;
+            dbUnpaidFund = -oldRevertFund;
+          }
+        } else {
+          // 🔒 Changed Staff ID or Changed Category: Lock strictly from Staff List (`staff_fulltime`)
+          if (newCatLower.includes('salary')) {
+            lockedCredit = Math.round(Math.max(0, parseFloat(newFtStaffRow.total_salary || 0)) * 100) / 100;
+            dbUnpaidBonus = Math.round(Math.max(0, parseFloat(newFtStaffRow.bonus || 0)) * 100) / 100;
+            dbUnpaidFund = Math.round(Math.max(0, parseFloat(newFtStaffRow.fund || 0)) * 100) / 100;
+            if (lockedCredit <= 0) {
+              return { success: false, message: "ဤ Full Time ဝန်ထမ်း၏ Staff List လစာ (Total Salary) သည် 0 MMK ဖြစ်နေပါသည်။" };
+            }
+          } else if (newCatLower.includes('bonus')) {
+            const effUnpaidBonus = Math.round(
+              Math.max(0, parseFloat(newFtStaffRow.unpaid_bonus || 0) + (isSameFtStaff ? oldRevertBonus : 0)) * 100
+            ) / 100;
+            if (effUnpaidBonus <= 0) {
+              return { success: false, message: "ဤဝန်ထမ်းတွင် ထုတ်ပေးရန် Unpaid Bonus လက်ကျန် (0 MMK) မရှိပါ။" };
+            }
+            lockedCredit = effUnpaidBonus;
+            dbUnpaidBonus = -effUnpaidBonus;
+            dbUnpaidFund = 0;
+          } else if (newCatLower.includes('fund')) {
+            const effUnpaidFund = Math.round(
+              Math.max(0, parseFloat(newFtStaffRow.unpaid_fund || 0) + (isSameFtStaff ? oldRevertFund : 0)) * 100
+            ) / 100;
+            if (effUnpaidFund <= 0) {
+              return { success: false, message: "ဤဝန်ထမ်းတွင် ထုတ်ပေးရန် Unpaid Fund လက်ကျန် (0 MMK) မရှိပါ။" };
+            }
+            lockedCredit = effUnpaidFund;
+            dbUnpaidBonus = 0;
+            dbUnpaidFund = -effUnpaidFund;
+          }
+        }
+      } else if (isNewPartTime && !isNonStaffCategory && newPtStaffRow) {
+        const isSamePtStaff = Boolean(isOldPartTime && oldAnyStaffId && oldAnyStaffId === newTargetStaffId);
+        const isSameCategory = (oldCatLower === newCatLower);
+        if (isSamePtStaff && isSameCategory && parseFloat(existing.credit || 0) > 0) {
+          lockedCredit = Math.round(parseFloat(existing.credit || 0) * 100) / 100;
+        } else {
+          lockedCredit = Math.round(Math.max(0, parseFloat(newPtStaffRow.total_salary || 0)) * 100) / 100;
+        }
+        dbUnpaidBonus = 0;
+        dbUnpaidFund = 0;
+        if (lockedCredit <= 0) {
+          return { success: false, message: "ဤ Part Time ဝန်ထမ်း၏ Staff List လစာ (Total Salary) သည် 0 MMK ဖြစ်နေပါသည်။" };
         }
       }
 
       batchStatements.push(
         db.prepare(`
           UPDATE payroll SET no=?, date=?, category=?, staff_id=?, description=?, method=?, debit=?, credit=?, unpaid_bonus=?, unpaid_fund=?, transfer=?, my=?, fy=? WHERE uniqueid=?
-        `).bind(assignedNo, entryDate, newCategory, dbStaffId, body.description || '', body.method || 'Cash', debit, credit, dbUnpaidBonus, dbUnpaidFund, body.transfer || '', my, fy, uniqueid)
+        `).bind(assignedNo, entryDate, newCategory, dbStaffId, body.description || '', body.method || 'Cash', debit, lockedCredit, dbUnpaidBonus, dbUnpaidFund, body.transfer || '', my, fy, uniqueid)
       );
 
-      // 🛡️ Exact Old -> New Net Delta Sync on `staff_fulltime` (Zero Double-Add / Zero Double-Subtract!)
-      const extractFtId = (sIdStr, descStr) => {
-        if (sIdStr && sIdStr !== 'Normal') {
-          const m = String(sIdStr).match(/\d+/);
-          if (m) return parseInt(m[0], 10);
-        }
-        const dm = String(descStr || '').match(/(?:FID|ID|STF)\s*[-:]*\s*(\d+)/i);
-        return dm ? parseInt(dm[1], 10) : null;
-      };
-
-      const oldCatLower = String(existing.category || '').trim().toLowerCase();
-      const isOldFullTime = oldCatLower.includes('full time') && !oldCatLower.includes('part time');
-      const oldTargetStaffId = isOldFullTime ? extractFtId(existing.staff_id, existing.description) : null;
-      const newFtStaffId = newFtStaffRow ? newTargetStaffId : null;
-
+      // 3. 🛡️ Exact Old -> New Net Delta Sync on `staff_fulltime` (Zero Double-Add / Zero Double-Subtract!)
       const staffDeltas = new Map();
       const addDelta = (sid, bDelta, fDelta) => {
         if (!sid || (bDelta === 0 && fDelta === 0)) return;
@@ -724,26 +822,9 @@ export async function updateExpenseEntry(db, session, body) {
         staffDeltas.set(sid, cur);
       };
 
-      // 1. Revert exact OLD Full-Time effect
-      if (oldTargetStaffId) {
-        const oldCred = Math.abs(parseFloat(existing.credit || 0));
-        if (oldCatLower.includes('salary')) {
-          addDelta(oldTargetStaffId, -Math.abs(parseFloat(existing.unpaid_bonus || 0)), -Math.abs(parseFloat(existing.unpaid_fund || 0)));
-        } else if (oldCatLower.includes('bonus')) {
-          const oldBonusPayout = Math.abs(parseFloat(existing.unpaid_bonus || 0)) || oldCred;
-          addDelta(oldTargetStaffId, oldBonusPayout, 0);
-        } else if (oldCatLower.includes('fund')) {
-          const oldFundPayout = Math.abs(parseFloat(existing.unpaid_fund || 0)) || oldCred;
-          addDelta(oldTargetStaffId, 0, oldFundPayout);
-        }
-      }
+      if (oldTargetStaffId) addDelta(oldTargetStaffId, oldRevertBonus, oldRevertFund);
+      if (newFtStaffId) addDelta(newFtStaffId, dbUnpaidBonus, dbUnpaidFund);
 
-      // 2. Apply exact NEW Full-Time effect (`dbUnpaidBonus` is + for Salary, - for Bonus payout)
-      if (newFtStaffId) {
-        addDelta(newFtStaffId, dbUnpaidBonus, dbUnpaidFund);
-      }
-
-      // 3. Only write to `staff_fulltime` if Net Delta != 0 (Same value edit = 0 writes!)
       for (const [sid, delta] of staffDeltas.entries()) {
         if (delta.b !== 0 || delta.f !== 0) {
           batchStatements.push(
