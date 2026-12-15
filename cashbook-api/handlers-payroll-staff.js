@@ -392,6 +392,14 @@ export async function saveHrPayrollForm(db, userSession, body) {
     const isPartTimeCat = catLower.includes('part time');
     const isFullTimeCat = catLower.includes('full time') && !isPartTimeCat;
 
+    // 🛡️ Part Time Bonus / Fund လုံးဝ ခွင့်မပြုပါ
+    if (!isMigration && isPartTimeCat && (catLower.includes('bonus') || catLower.includes('fund'))) {
+      return {
+        success: false,
+        message: "Part Time ဝန်ထမ်းများအတွက် Bonus / Fund ခံစားခွင့် မရှိပါ။"
+      };
+    }
+
     // 🎯 STAFF ID & NORMAL TRANSACTION ROUTING
     let dbStaffId = 'Normal';
     let targetStaffId = null;
@@ -408,12 +416,14 @@ export async function saveHrPayrollForm(db, userSession, body) {
       }
     }
 
-    // 🛡️ STEP 1: Full Time Staff စာရင်းဖြစ်ပါက `payroll` မဆောက်မီ `staff_fulltime` တွင် အမှန်တကယ် ရှိ/မရှိ အရင်စစ်သည်
+    // 🛡️ STEP 1: Staff List (`staff_fulltime` / `staff_parttime`) မှ Matrix နှင့် Unpaid Balance များ ဆွဲယူစစ်ဆေးခြင်း
     let fullTimeStaffRow = null;
+    let partTimeStaffRow = null;
+
     if (isFullTimeCat && !isNonStaffCategory) {
       if (targetStaffId && targetStaffId > 0) {
         fullTimeStaffRow = await db.prepare(
-          "SELECT id, staff_id, unpaid_bonus, unpaid_fund, bonus, fund FROM staff_fulltime WHERE staff_id = ? LIMIT 1"
+          "SELECT id, staff_id, total_salary, unpaid_bonus, unpaid_fund, bonus, fund FROM staff_fulltime WHERE staff_id = ? LIMIT 1"
         ).bind(targetStaffId).first();
       }
       if (!isMigration && !fullTimeStaffRow) {
@@ -422,34 +432,90 @@ export async function saveHrPayrollForm(db, userSession, body) {
           message: `Full Time ဝန်ထမ်း (ID ${targetStaffId || rawStaffId || '-'}) ကို Staff List တွင် ရှာမတွေ့ပါ။ မှန်ကန်သော Full Time Staff ID ထည့်သွင်းပါ။`
         };
       }
+    } else if (isPartTimeCat && !isNonStaffCategory) {
+      if (targetStaffId && targetStaffId > 0) {
+        partTimeStaffRow = await db.prepare(
+          "SELECT id, staff_id, total_salary FROM staff_parttime WHERE staff_id = ? LIMIT 1"
+        ).bind(targetStaffId).first();
+      }
+      if (!isMigration && !partTimeStaffRow) {
+        return {
+          success: false,
+          message: `Part Time ဝန်ထမ်း (ID ${targetStaffId || rawStaffId || '-'}) ကို Staff List တွင် ရှာမတွေ့ပါ။ မှန်ကန်သော Part Time Staff ID ထည့်သွင်းပါ။`
+        };
+      }
     }
 
-    const debitVal = Math.round((parseFloat(body.debit || 0) || 0) * 100) / 100;
-    const creditVal = Math.round((parseFloat(body.credit || 0) || 0) * 100) / 100;
+    let debitVal = Math.round((parseFloat(body.debit || 0) || 0) * 100) / 100;
+    let creditVal = Math.round((parseFloat(body.credit || 0) || 0) * 100) / 100;
 
-    // 🛡️ STEP 2: STRICT FULL-TIME-ONLY BONUS/FUND CALCULATION (Single Source of Truth)
-    // - Part Time, Bank Interest, Other, Opening, Closing, Transfer -> ALWAYS (0, 0)
-    // - Full Time Salary -> (+exactBonus, +exactFund)
-    // - Full Time Bonus  -> (-creditVal, 0)
-    // - Full Time Fund   -> (0, -creditVal)
+    if (!isMigration && category === 'Bank Interest' && creditVal > 0) {
+      return {
+        success: false,
+        message: "Bank Interest အတွက် Debit (ရရှိငွေ) သာ ထည့်သွင်းခွင့်ပြုပါသည်။"
+      };
+    }
+
+    // 🛡️ STEP 2: SERVER-SIDE STRICT LOCKED CREDIT + FULL-TIME-ONLY BONUS/FUND (Single Source of Truth)
     let dbUnpaidBonus = 0;
     let dbUnpaidFund = 0;
 
-    if (isFullTimeCat && !isNonStaffCategory && (fullTimeStaffRow || (isMigration && targetStaffId))) {
+    if (!isMigration && isFullTimeCat && !isNonStaffCategory && fullTimeStaffRow) {
       if (catLower.includes('salary')) {
-        const hasExplicitBonus = body.unpaidBonus !== undefined && body.unpaidBonus !== null && String(body.unpaidBonus).trim() !== '';
-        const hasExplicitFund = body.unpaidFund !== undefined && body.unpaidFund !== null && String(body.unpaidFund).trim() !== '';
-
-        const rawBonus = hasExplicitBonus ? parseFloat(body.unpaidBonus) : parseFloat(fullTimeStaffRow?.bonus || 0);
-        const rawFund = hasExplicitFund ? parseFloat(body.unpaidFund) : parseFloat(fullTimeStaffRow?.fund || 0);
-
-        dbUnpaidBonus = Number.isFinite(rawBonus) ? Math.round(Math.abs(rawBonus) * 100) / 100 : 0;
-        dbUnpaidFund = Number.isFinite(rawFund) ? Math.round(Math.abs(rawFund) * 100) / 100 : 0;
+        // 🔒 Staff List Matrix (`total_salary`, `bonus`, `fund`) အတိုင်းသာ အသေသိမ်းသည်
+        creditVal = Math.round(Math.max(0, parseFloat(fullTimeStaffRow.total_salary || 0)) * 100) / 100;
+        dbUnpaidBonus = Math.round(Math.max(0, parseFloat(fullTimeStaffRow.bonus || 0)) * 100) / 100;
+        dbUnpaidFund = Math.round(Math.max(0, parseFloat(fullTimeStaffRow.fund || 0)) * 100) / 100;
+        if (creditVal <= 0) {
+          return {
+            success: false,
+            message: "ဤ Full Time ဝန်ထမ်း၏ Staff List လစာ (Total Salary) သည် 0 MMK ဖြစ်နေသဖြင့် လစာထုတ်ပေး၍ မရပါ။"
+          };
+        }
       } else if (catLower.includes('bonus')) {
-        dbUnpaidBonus = creditVal > 0 ? -Math.abs(creditVal) : 0;
+        // 🔒 Staff List ရှိ `unpaid_bonus` အတိအကျသာ အသေထုတ်ပေးသည်
+        const exactUnpaidBonus = Math.round(Math.max(0, parseFloat(fullTimeStaffRow.unpaid_bonus || 0)) * 100) / 100;
+        if (exactUnpaidBonus <= 0) {
+          return {
+            success: false,
+            message: "ဤဝန်ထမ်းတွင် ထုတ်ပေးရန် Unpaid Bonus လက်ကျန် (0 MMK) မရှိပါ။"
+          };
+        }
+        creditVal = exactUnpaidBonus;
+        dbUnpaidBonus = -exactUnpaidBonus;
         dbUnpaidFund = 0;
       } else if (catLower.includes('fund')) {
+        // 🔒 Staff List ရှိ `unpaid_fund` အတိအကျသာ အသေထုတ်ပေးသည်
+        const exactUnpaidFund = Math.round(Math.max(0, parseFloat(fullTimeStaffRow.unpaid_fund || 0)) * 100) / 100;
+        if (exactUnpaidFund <= 0) {
+          return {
+            success: false,
+            message: "ဤဝန်ထမ်းတွင် ထုတ်ပေးရန် Unpaid Fund လက်ကျန် (0 MMK) မရှိပါ။"
+          };
+        }
+        creditVal = exactUnpaidFund;
         dbUnpaidBonus = 0;
+        dbUnpaidFund = -exactUnpaidFund;
+      }
+    } else if (!isMigration && isPartTimeCat && !isNonStaffCategory && partTimeStaffRow) {
+      // 🔒 Part Time Salary: Staff List `total_salary` အတိုင်းသာ အသေ (Bonus/Fund = 0)
+      creditVal = Math.round(Math.max(0, parseFloat(partTimeStaffRow.total_salary || 0)) * 100) / 100;
+      dbUnpaidBonus = 0;
+      dbUnpaidFund = 0;
+      if (creditVal <= 0) {
+        return {
+          success: false,
+          message: "ဤ Part Time ဝန်ထမ်း၏ Staff List လစာ (Total Salary) သည် 0 MMK ဖြစ်နေသဖြင့် လစာထုတ်ပေး၍ မရပါ။"
+        };
+      }
+    } else if (isMigration && isFullTimeCat && !isNonStaffCategory && targetStaffId) {
+      // Historical Migration Direct Import
+      if (catLower.includes('salary')) {
+        dbUnpaidBonus = Math.round(Math.abs(parseFloat(body.unpaidBonus || 0)) * 100) / 100;
+        dbUnpaidFund = Math.round(Math.abs(parseFloat(body.unpaidFund || 0)) * 100) / 100;
+      } else if (catLower.includes('bonus')) {
+        dbUnpaidBonus = creditVal > 0 ? -Math.abs(creditVal) : 0;
+      } else if (catLower.includes('fund')) {
         dbUnpaidFund = creditVal > 0 ? -Math.abs(creditVal) : 0;
       }
     }
@@ -482,7 +548,6 @@ export async function saveHrPayrollForm(db, userSession, body) {
     ];
 
     // 🛡️ STEP 3: EXACT ATOMIC DELTA ON `staff_fulltime` (Identical values to `payroll` row!)
-    // Full Time Salary (+B, +F) / Bonus Payout (-credit, 0) / Fund Payout (0, -credit)
     if (!isMigration && isFullTimeCat && !isNonStaffCategory && fullTimeStaffRow && (dbUnpaidBonus !== 0 || dbUnpaidFund !== 0)) {
       batchStatements.push(
         db.prepare(`
