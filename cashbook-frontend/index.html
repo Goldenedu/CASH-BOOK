@@ -90,6 +90,347 @@
   <link rel="stylesheet" href="css/fontawesome.min.css?v=20260808b">
   <link rel="stylesheet" href="css/style.css?v=20260808b">
 
+  <!-- 💡 Scoped Light-Theme Frameless Login UI (Safely overrides style.css global !important rules) -->
+  <style>
+    #login-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 100;
+      color-scheme: light !important;
+      background-color: #FAF9F6;
+      background-image: radial-gradient(
+        ellipse 58% 42% at 50% 0%,
+        rgba(216, 179, 98, 0.17) 0%,
+        rgba(250, 249, 246, 0) 74%
+      );
+      color: #1C1E22;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, "Pyidaungsu", "Noto Sans Myanmar", "Padauk", sans-serif;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      padding: max(24px, env(safe-area-inset-top)) 20px max(24px, env(safe-area-inset-bottom));
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Light scrollbar inside login screen only */
+    #login-overlay::-webkit-scrollbar-track {
+      background: #FAF9F6;
+    }
+
+    #login-overlay::-webkit-scrollbar-thumb {
+      background: #DCD5C7;
+      border-radius: 4px;
+    }
+
+    #login-overlay::-webkit-scrollbar-thumb:hover {
+      background: #C49635;
+    }
+
+    #login-overlay .ge-bg-lines {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 0;
+      opacity: 0.7;
+    }
+
+    #login-overlay .ge-login-shell {
+      position: relative;
+      z-index: 1;
+      width: 100%;
+      max-width: 390px;
+      margin: auto;
+      padding: 12px 4px;
+    }
+
+    /* Brand Header */
+    #login-overlay .ge-brand {
+      text-align: center;
+      margin-bottom: 40px;
+    }
+
+    #login-overlay .ge-cap-icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: #B88928;
+      margin-bottom: 16px;
+    }
+
+    #login-overlay .ge-school-title {
+      margin: 0;
+      font-size: clamp(19px, 5vw, 22px);
+      font-weight: 650;
+      letter-spacing: -0.02em;
+      line-height: 1.3;
+      color: #1C1E22;
+    }
+
+    #login-overlay .ge-gold-divider {
+      width: 44px;
+      height: 1.5px;
+      background-color: #C49635;
+      margin: 12px auto 14px;
+      border-radius: 999px;
+    }
+
+    #login-overlay .ge-subtitle {
+      margin: 0;
+      font-size: 11.5px;
+      font-weight: 600;
+      letter-spacing: 0.17em;
+      text-transform: uppercase;
+      color: #9E7621;
+    }
+
+    /* Boxless Underline Form */
+    #login-overlay .ge-form {
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+      text-align: left;
+    }
+
+    #login-overlay .ge-field {
+      display: flex;
+      flex-direction: column;
+    }
+
+    #login-overlay .ge-label {
+      display: block;
+      font-size: 10.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.11em;
+      color: #6E6A63;
+      margin-bottom: 4px;
+      transition: color 0.2s ease;
+    }
+
+    #login-overlay .ge-field:focus-within .ge-label {
+      color: #9E7621;
+    }
+
+    #login-overlay .ge-control-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    /* High-specificity override against style.css global input/select !important */
+    #login-overlay input.ge-control,
+    #login-overlay select.ge-control {
+      width: 100% !important;
+      appearance: none !important;
+      -webkit-appearance: none !important;
+      background-color: transparent !important;
+      background-image: none !important;
+      border: none !important;
+      border-bottom: 1px solid #DFDBD2 !important;
+      border-radius: 0 !important;
+      box-shadow: none !important;
+      padding: 10px 36px 10px 2px !important;
+      font-size: 15px !important;
+      font-weight: 500 !important;
+      line-height: 1.6 !important;
+      color: #1C1E22 !important;
+      outline: none !important;
+      transition: border-color 0.2s ease, box-shadow 0.2s ease !important;
+    }
+
+    #login-overlay select.ge-control {
+      cursor: pointer !important;
+    }
+
+    #login-overlay select.ge-control option {
+      background-color: #FAF9F6 !important;
+      color: #1C1E22 !important;
+    }
+
+    #login-overlay input.ge-control::placeholder {
+      color: #A4A099 !important;
+      font-weight: 400 !important;
+      opacity: 1 !important;
+    }
+
+    #login-overlay input.ge-control:focus,
+    #login-overlay select.ge-control:focus {
+      border-color: transparent !important;
+      border-bottom-color: #B88928 !important;
+      outline: none !important;
+      box-shadow: 0 1px 0 0 #B88928 !important;
+    }
+
+    /* Chrome / Safari Autofill Box Fix */
+    #login-overlay input.ge-control:-webkit-autofill,
+    #login-overlay input.ge-control:-webkit-autofill:hover,
+    #login-overlay input.ge-control:-webkit-autofill:focus {
+      -webkit-box-shadow: 0 0 0 1000px #FAF9F6 inset !important;
+      -webkit-text-fill-color: #1C1E22 !important;
+      transition: background-color 5000s ease-in-out 0s;
+    }
+
+    #login-overlay .ge-trailing-icon {
+      position: absolute;
+      right: 4px;
+      top: 50%;
+      transform: translateY(-50%);
+      color: #7D7870;
+      pointer-events: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: color 0.2s ease;
+    }
+
+    #login-overlay .ge-field:focus-within .ge-trailing-icon {
+      color: #9E7621;
+    }
+
+    #login-overlay .ge-eye-btn {
+      position: absolute;
+      right: -4px;
+      top: 50%;
+      transform: translateY(-50%);
+      width: 38px;
+      height: 38px;
+      border: none;
+      background: transparent;
+      color: #7D7870;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      padding: 0;
+      border-radius: 999px;
+      transition: color 0.2s ease;
+    }
+
+    #login-overlay .ge-eye-btn:hover,
+    #login-overlay .ge-eye-btn:focus-visible {
+      color: #9E7621;
+      outline: none;
+    }
+
+    /* Error Message (Controlled by auth.js via .hidden class) */
+    #login-overlay #login-error {
+      background-color: #FEF2F2;
+      border: 1px solid #FECACA;
+      color: #B91C1C;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 10px 14px;
+      border-radius: 12px;
+      text-align: center;
+      line-height: 1.5;
+    }
+
+    #login-overlay #login-error.hidden {
+      display: none;
+    }
+
+    /* Gold Pill Submit Button */
+    #login-overlay .ge-submit-btn {
+      width: 100%;
+      height: 48px;
+      margin-top: 8px;
+      border: none;
+      border-radius: 9999px;
+      background: linear-gradient(135deg, #CA9F3B 0%, #A97D1E 100%);
+      color: #FFFFFF;
+      font-size: 14.5px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      cursor: pointer;
+      box-shadow: 0 10px 22px -6px rgba(176, 132, 45, 0.42);
+      transition: transform 0.16s ease, box-shadow 0.2s ease, filter 0.2s ease;
+    }
+
+    #login-overlay .ge-submit-btn:hover {
+      filter: brightness(1.03);
+      box-shadow: 0 12px 24px -6px rgba(176, 132, 45, 0.5);
+    }
+
+    #login-overlay .ge-submit-btn:active {
+      transform: scale(0.985);
+    }
+
+    #login-overlay .ge-submit-btn:focus-visible {
+      outline: 2px solid #B88928;
+      outline-offset: 3px;
+    }
+
+    #login-overlay .ge-submit-btn:disabled {
+      opacity: 0.65;
+      cursor: not-allowed;
+      transform: none;
+    }
+
+    /* Minimal Status Row */
+    #login-overlay .ge-footer {
+      margin-top: 28px;
+      padding-top: 16px;
+      border-top: 1px solid #EAE6DD;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.5px;
+      color: #7A766F;
+    }
+
+    #login-overlay .ge-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 500;
+    }
+
+    #login-overlay .ge-status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 9999px;
+      background-color: #22A05B;
+      flex-shrink: 0;
+    }
+
+    #login-overlay .ge-version {
+      font-weight: 500;
+      letter-spacing: 0.01em;
+    }
+
+    /* Mobile Adjustments */
+    @media (max-width: 640px) {
+      #login-overlay {
+        padding: max(20px, env(safe-area-inset-top)) 22px max(20px, env(safe-area-inset-bottom));
+      }
+
+      #login-overlay .ge-bg-lines {
+        opacity: 0.35;
+      }
+
+      #login-overlay .ge-brand {
+        margin-bottom: 32px;
+      }
+
+      /* iOS Safari auto-zoom ကာကွယ်ရန် global 0.75rem !important ကို 16px !important ဖြင့် အုပ်သည် */
+      #login-overlay input.ge-control,
+      #login-overlay select.ge-control {
+        font-size: 16px !important;
+        padding: 12px 38px 12px 2px !important;
+      }
+
+      #login-overlay .ge-submit-btn {
+        height: 50px;
+        font-size: 15px;
+      }
+    }
+  </style>
+
   <!-- 💡 SheetJS Library for Multi-Tab Excel (.xlsx) Export with Security Crossorigin -->
   <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js" crossorigin="anonymous"></script>
 </head>
@@ -97,81 +438,106 @@
 <body class="bg-[#090d16] font-sans flex h-screen overflow-hidden text-slate-300">
 
   <!-- ==================== 1. LOGIN OVERLAY ==================== -->
-  <div id="login-overlay" class="fixed inset-0 bg-[#090d16] z-[100] flex items-center justify-center p-4">
-    <div
-      class="relative w-full max-w-md bg-[#0e131f]/90 border border-amber-500/20 backdrop-blur-xl rounded-3xl p-8 shadow-[0_20px_50px_rgba(0,0,0,0.8)] text-center overflow-hidden space-y-6 text-slate-300">
+  <div id="login-overlay">
+    <!-- Subtle Geometric Hairlines (Desktop & Mobile Background Accent) -->
+    <svg class="ge-bg-lines" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice" fill="none" aria-hidden="true">
+      <line x1="1095" y1="0" x2="1440" y2="205" stroke="#D8C39E" stroke-opacity="0.55" stroke-width="1" />
+      <line x1="1285" y1="0" x2="1440" y2="430" stroke="#D8C39E" stroke-opacity="0.55" stroke-width="1" />
+      <line x1="0" y1="440" x2="165" y2="900" stroke="#D8C39E" stroke-opacity="0.5" stroke-width="1" />
+      <line x1="0" y1="695" x2="385" y2="900" stroke="#D8C39E" stroke-opacity="0.5" stroke-width="1" />
+    </svg>
 
-      <div
-        class="absolute -top-12 left-1/2 -translate-x-1/2 w-48 h-48 bg-amber-500/10 rounded-full blur-3xl pointer-events-none">
-      </div>
-
-      <div class="text-center">
-        <div
-          class="inline-flex items-center justify-center p-4 rounded-2xl bg-gradient-to-b from-amber-500/15 to-amber-600/5 border border-amber-500/30 shadow-inner group transition-all duration-300 hover:scale-105 mb-3">
-          <i
-            class="fa-solid fa-graduation-cap text-4xl text-amber-400 filter drop-shadow-[0_2px_8px_rgba(245,158,11,0.5)]"></i>
+    <div class="ge-login-shell">
+      <!-- Brand Header (Frameless) -->
+      <div class="ge-brand">
+        <div class="ge-cap-icon" aria-hidden="true">
+          <svg width="46" height="46" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 10L12 5L2 10L12 15L22 10Z" />
+            <path d="M6 12.2V16.4C6 18 8.7 19.3 12 19.3C15.3 19.3 18 18 18 16.4V12.2" />
+            <path d="M22 10V14.8" />
+          </svg>
         </div>
 
-        <h2
-          class="text-xl font-black tracking-tight mb-1 text-gold-gradient filter drop-shadow-[0_2px_4px_rgba(0,0,0,0.8)]">
-          Golden Education Private High School
-        </h2>
-
-        <p
-          class="text-[11px] font-extrabold uppercase tracking-[0.25em] text-amber-200/70 pb-3 border-b border-amber-500/10">
-          Financial Management System
-        </p>
+        <h2 class="ge-school-title">Golden Education Private High School</h2>
+        <div class="ge-gold-divider" aria-hidden="true"></div>
+        <p class="ge-subtitle">Financial Management System</p>
       </div>
 
-      <form id="login-form" onsubmit="handleLoginSubmit(event)" class="space-y-4 text-xs text-left">
+      <!-- Login Form (IDs & Handlers Preserved 100%) -->
+      <form id="login-form" onsubmit="handleLoginSubmit(event)" class="ge-form">
 
         <!-- 💡 ၁။ SYSTEM TYPE SELECTOR -->
-        <div>
-          <label class="block font-bold text-[11px] text-slate-300 uppercase tracking-widest mb-1.5">Select System
-            Type</label>
-          <select id="login-system-type" onchange="onSystemTypeChange()" required
-            class="w-full p-3 bg-[#070a12]/80 border border-slate-700/60 rounded-xl text-xs text-amber-300 font-extrabold outline-none focus:border-amber-400 focus:ring-2 focus:ring-amber-500/20 transition">
-            <option value="finance" selected>Financial Management (ERP)</option>
-            <option value="pos">Golden POS System</option>
-          </select>
+        <div class="ge-field">
+          <label for="login-system-type" class="ge-label">Select System Type</label>
+          <div class="ge-control-wrap">
+            <select id="login-system-type" onchange="onSystemTypeChange()" required class="ge-control">
+              <option value="finance" selected>Financial Management (ERP)</option>
+              <option value="pos">Golden POS System</option>
+            </select>
+            <span class="ge-trailing-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="6 9 12 15 18 9"></polyline>
+              </svg>
+            </span>
+          </div>
         </div>
 
         <!-- 💡 ၂။ USERNAME / ROLE SELECTOR -->
-        <div>
-          <label class="block font-bold text-[11px] text-slate-300 uppercase tracking-widest mb-1.5">Select Username /
-            Role</label>
-          <select id="login-username" required
-            class="w-full p-3 bg-[#070a12]/80 border border-slate-700/60 rounded-xl text-xs text-slate-100 font-bold outline-none focus:border-amber-400 focus:ring-2 focus:ring-amber-500/20 transition">
-            <!-- auth.js မှ ဖြည့်စွက်ပေးမည် -->
-          </select>
+        <div class="ge-field">
+          <label for="login-username" class="ge-label">Select Username / Role</label>
+          <div class="ge-control-wrap">
+            <select id="login-username" required class="ge-control">
+              <!-- auth.js မှ ဖြည့်စွက်ပေးမည် -->
+            </select>
+            <span class="ge-trailing-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="6 9 12 15 18 9"></polyline>
+              </svg>
+            </span>
+          </div>
         </div>
 
         <!-- 💡 ၃။ PASSWORD INPUT -->
-        <div>
-          <label class="block font-bold text-[11px] text-slate-300 uppercase tracking-widest mb-1.5">Password</label>
-          <input type="password" id="login-password" required placeholder="Type password..."
-            class="w-full p-3 bg-[#070a12]/80 border border-slate-700/60 rounded-xl text-xs text-slate-100 placeholder:text-slate-600 outline-none focus:border-amber-400 focus:ring-2 focus:ring-amber-500/20 transition">
+        <div class="ge-field">
+          <label for="login-password" class="ge-label">Password</label>
+          <div class="ge-control-wrap">
+            <input type="password" id="login-password" required autocomplete="current-password" enterkeyhint="go"
+              placeholder="Type password..." class="ge-control">
+            <button type="button" class="ge-eye-btn" aria-label="Show password"
+              onclick="var p=document.getElementById('login-password');var show=p.type==='password';p.type=show?'text':'password';this.setAttribute('aria-label',show?'Hide password':'Show password');this.firstElementChild.style.display=show?'none':'block';this.lastElementChild.style.display=show?'block':'none';">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" style="display:block;">
+                <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z" />
+                <circle cx="12" cy="12" r="3" />
+              </svg>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" style="display:none;">
+                <path d="M10.7 5.1A9.8 9.8 0 0 1 12 5c6.5 0 10 7 10 7a16.8 16.8 0 0 1-3.1 4.1" />
+                <path d="M6.6 6.6A17 17 0 0 0 2 12s3.5 7 10 7a9.7 9.7 0 0 0 5.4-1.6" />
+                <path d="M14.1 14.1a3 3 0 0 1-4.2-4.2" />
+                <line x1="2" y1="2" x2="22" y2="22" />
+              </svg>
+            </button>
+          </div>
         </div>
 
-        <div id="login-error"
-          class="hidden text-rose-400 font-semibold text-[11px] bg-rose-500/10 border border-rose-500/20 p-2.5 rounded-xl text-center">
-        </div>
+        <div id="login-error" class="hidden"></div>
 
-        <button type="submit"
-          class="w-full py-3.5 mt-2 bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white font-bold rounded-xl transition shadow-lg shadow-indigo-500/25 flex items-center justify-center gap-2 text-xs tracking-wider active:scale-[0.99] cursor-pointer">
+        <button type="submit" class="ge-submit-btn">
           <span>Enter System</span>
-          <i class="fa-solid fa-arrow-right-to-bracket text-sm"></i>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="5" y1="12" x2="19" y2="12"></line>
+            <polyline points="12 5 19 12 12 19"></polyline>
+          </svg>
         </button>
       </form>
 
-      <div class="pt-4 border-t border-slate-800/80 flex items-center justify-between text-[11px] text-slate-500">
-        <div class="flex items-center gap-2">
-          <span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-          <span class="font-medium text-slate-400">System Ready</span>
+      <!-- Minimal Status Footer -->
+      <div class="ge-footer">
+        <div class="ge-status">
+          <span class="ge-status-dot" aria-hidden="true"></span>
+          <span>System Ready</span>
         </div>
-        <span class="font-mono text-slate-500">v2.4 Secured</span>
+        <span class="ge-version">v2.4 Secured</span>
       </div>
-
     </div>
   </div>
 
