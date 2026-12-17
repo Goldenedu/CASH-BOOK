@@ -55,54 +55,101 @@ async function renumberStudentFySequence(db, cleanFy, deletedNo = null) {
 }
 
 /**
- * 💡 Get Student Data (⚡ Multi-Filter Indexed Query Support)
+ * 💡 Get Student Data (⚡ Multi-Filter Indexed Query + FTS5 Trigram CROSS JOIN)
  */
 export async function getStudentData(db, body) {
   try {
     const activeFy = normalizeFyClean(body.fy);
     const classFilter = String(body.class || body.grade || "").trim();
     const searchVal = String(body.searchVal || "").trim();
-    const page = parseInt(body.page || 1, 10);
-    const limit = parseInt(body.limit || 5000, 10);
+    const page = Math.max(1, parseInt(body.page || 1, 10) || 1);
+    const limit = Math.max(1, parseInt(body.limit || 5000, 10) || 5000);
     const offset = (page - 1) * limit;
 
-    let whereClauses = [];
-    let params = [];
+    const baseWhere = [];
+    const baseParams = [];
 
     // 1. Fiscal Year Filter (Normalized `fy = ?` Index Seek)
     if (body.fy && body.fy !== 'all') {
-      whereClauses.push(`fy = ?`);
-      params.push(activeFy);
+      baseWhere.push(`s.fy = ?`);
+      baseParams.push(activeFy);
     }
 
     // 2. Class / Grade Filter
     if (classFilter && classFilter !== 'all') {
-      whereClauses.push(`class = ?`);
-      params.push(classFilter);
+      baseWhere.push(`s.class = ?`);
+      baseParams.push(classFilter);
     }
 
-    // 3. Smart Search Query (Student ID Index Seek -> FTS5 Trigram -> LIKE Fallback)
+    const selectCols = `s.id, s.student_id, s.no, s.stu_status, s.date, s.fy, s.fyid, s.name, s.fyid_name, s.class, s.category, s.promo, s.status, s.transfer_date, s.gender, s.parents_name, s.phone_no, s.address, s.uniqueid`;
+
+    let cteSql = '';
+    let fromSql = 'FROM student s';
+    let cteBind = [];
+    let whereClauses = [...baseWhere];
+    let params = [...baseParams];
+    let rawRows = null;
+
+    // 3. Smart Search Query (1-Row Student ID Seek -> FTS5 Trigram CROSS JOIN -> LIKE Fallback)
     if (searchVal) {
       const idOnlyMatch = searchVal.match(/^\s*(?:ID\s*[-:\s]*)?(\d{1,5})\s*$/i);
+      let handledByIdSeek = false;
+
       if (idOnlyMatch && parseInt(idOnlyMatch[1], 10) > 0) {
         const sid = parseInt(idOnlyMatch[1], 10);
-        const pad4 = String(sid).padStart(4, '0');
-        whereClauses.push(`(student_id = ? OR fyid LIKE ? OR phone_no LIKE ?)`);
-        params.push(sid, `%${pad4}%`, `%${searchVal}%`);
-      } else {
-        let canUseStudentFts = false;
+        const wId = [...baseWhere, `s.student_id = ?`];
+        const pId = [...baseParams, sid];
+        const idRes = await db.prepare(`
+          SELECT ${selectCols}
+          FROM student s
+          WHERE ${wId.join(' AND ')}
+          ORDER BY s.no DESC, s.id DESC
+          LIMIT ? OFFSET ?
+        `).bind(...pId, limit, offset).all();
+
+        const foundById = idRes.results || [];
+        // Student ID တွေ့ပါက တန်းသုံးမည် (မတွေ့ပါက ဖုန်းနံပါတ်/FYID ဖြစ်နိုင်သဖြင့် FTS5 သို့ ဆက်ရှာမည်)
+        if (foundById.length > 0 || offset > 0) {
+          rawRows = foundById;
+          whereClauses = wId;
+          params = pId;
+          handledByIdSeek = true;
+        }
+      }
+
+      if (!handledByIdSeek) {
+        let usedStudentFts = false;
         if (Array.from(searchVal).length >= 3) {
           try {
-            await db.prepare(`SELECT 1 FROM student_fts LIMIT 1`).first();
-            canUseStudentFts = true;
-          } catch (e) { }
+            const ftsMatchExpr = `"${searchVal.replace(/"/g, '""')}"`;
+            const ftsCte = `WITH matched AS MATERIALIZED (SELECT rowid FROM student_fts WHERE student_fts MATCH ?)`;
+            const ftsFrom = `FROM matched m CROSS JOIN student s ON s.id = m.rowid`;
+            const ftsWhereSql = baseWhere.length > 0 ? `WHERE ${baseWhere.join(' AND ')}` : '';
+
+            const ftsRes = await db.prepare(`
+              ${ftsCte}
+              SELECT ${selectCols}
+              ${ftsFrom}
+              ${ftsWhereSql}
+              ORDER BY s.no DESC, s.id DESC
+              LIMIT ? OFFSET ?
+            `).bind(ftsMatchExpr, ...baseParams, limit, offset).all();
+
+            rawRows = ftsRes.results || [];
+            cteSql = ftsCte;
+            fromSql = ftsFrom;
+            cteBind = [ftsMatchExpr];
+            whereClauses = [...baseWhere];
+            params = [...baseParams];
+            usedStudentFts = true;
+          } catch (ftsErr) {
+            // Safe fallback if `student_fts` is not created yet
+          }
         }
-        if (canUseStudentFts) {
-          whereClauses.push(`id IN (SELECT rowid FROM student_fts WHERE search_text LIKE ?)`);
-          params.push(`%${searchVal}%`);
-        } else {
-          whereClauses.push(`(name LIKE ? OR fyid LIKE ? OR fyid_name LIKE ? OR CAST(student_id AS TEXT) LIKE ? OR class LIKE ? OR category LIKE ? OR phone_no LIKE ?)`);
+
+        if (!usedStudentFts) {
           const p = `%${searchVal}%`;
+          whereClauses.push(`(s.name LIKE ? OR s.fyid LIKE ? OR s.fyid_name LIKE ? OR CAST(s.student_id AS TEXT) LIKE ? OR s.class LIKE ? OR s.category LIKE ? OR s.phone_no LIKE ?)`);
           params.push(p, p, p, p, p, p, p);
         }
       }
@@ -110,16 +157,19 @@ export async function getStudentData(db, body) {
 
     const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
 
-    // 🚀 1-Pass Data Fetch (Avoids scanning `student` table twice when all rows fit in `limit`)
-    const dataQuery = `
-      SELECT id, student_id, no, stu_status, date, fy, fyid, name, fyid_name, class, category, promo, status, transfer_date, gender, parents_name, phone_no, address, uniqueid 
-      FROM student 
-      ${whereSql} 
-      ORDER BY no DESC, id DESC 
-      LIMIT ? OFFSET ?
-    `;
-    const rowsRes = await db.prepare(dataQuery).bind(...params, limit, offset).all();
-    const rawRows = rowsRes.results || [];
+    // 🚀 1-Pass Data Fetch (Skip duplicate query if already fetched via ID seek or FTS5)
+    if (rawRows === null) {
+      const dataQuery = `
+        ${cteSql}
+        SELECT ${selectCols}
+        ${fromSql}
+        ${whereSql}
+        ORDER BY s.no DESC, s.id DESC
+        LIMIT ? OFFSET ?
+      `;
+      const rowsRes = await db.prepare(dataQuery).bind(...cteBind, ...params, limit, offset).all();
+      rawRows = rowsRes.results || [];
+    }
 
     let totalRows = 0;
     let totalActive = 0;
@@ -134,12 +184,14 @@ export async function getStudentData(db, body) {
       });
     } else {
       const statsRow = await db.prepare(`
+        ${cteSql}
         SELECT 
-          COUNT(id) as totalCount,
-          COALESCE(SUM(CASE WHEN status = 'Active' THEN 1 ELSE 0 END), 0) as activeCount,
-          COALESCE(SUM(CASE WHEN COALESCE(status, '') != 'Active' THEN 1 ELSE 0 END), 0) as inactiveCount
-        FROM student ${whereSql}
-      `).bind(...params).first() || { totalCount: 0, activeCount: 0, inactiveCount: 0 };
+          COUNT(s.id) as totalCount,
+          COALESCE(SUM(CASE WHEN s.status = 'Active' THEN 1 ELSE 0 END), 0) as activeCount,
+          COALESCE(SUM(CASE WHEN COALESCE(s.status, '') != 'Active' THEN 1 ELSE 0 END), 0) as inactiveCount
+        ${fromSql}
+        ${whereSql}
+      `).bind(...cteBind, ...params).first() || { totalCount: 0, activeCount: 0, inactiveCount: 0 };
 
       totalRows = statsRow.totalCount || 0;
       totalActive = statsRow.activeCount || 0;

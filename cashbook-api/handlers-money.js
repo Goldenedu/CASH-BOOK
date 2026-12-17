@@ -678,21 +678,22 @@ export async function getStudentMoneyData(db, body) {
     // =========================================================================
     // 📋 FILTERED / STATEMENT MODAL / CSV EXPORT PATH
     // =========================================================================
-    let baseWhereClauses = [`fy = ?`];
+    let baseWhereClauses = [`sm.fy = ?`];
     let baseParams = [fy];
+    let smFtsMatchExpr = null;
 
     if (studentIdFilter > 0) {
-      baseWhereClauses.push(`student_id = ?`);
+      baseWhereClauses.push(`sm.student_id = ?`);
       baseParams.push(studentIdFilter);
     }
 
     if (searchVal) {
       const numMatch = searchVal.match(/^\s*(?:ID\s*[-:\s]*)?(\d+)\s*$/i);
       if (numMatch) {
+        // 🚀 FIX Query #5 & #6: Pure `idx_sm_fy_stu_no_desc` Seek (NO `OR ... LIKE` full scan!)
         const studentIdNum = parseInt(numMatch[1], 10);
-        const padded4Digit = String(studentIdNum).padStart(4, '0');
-        baseWhereClauses.push(`(student_id = ? OR fyid LIKE ? OR fyid_name LIKE ?)`);
-        baseParams.push(studentIdNum, `%${padded4Digit}%`, `%${padded4Digit}%`);
+        baseWhereClauses.push(`sm.student_id = ?`);
+        baseParams.push(studentIdNum);
       } else {
         let canUseSmFts = false;
         if (Array.from(searchVal).length >= 3) {
@@ -702,10 +703,10 @@ export async function getStudentMoneyData(db, body) {
           } catch (e) { }
         }
         if (canUseSmFts) {
-          baseWhereClauses.push(`id IN (SELECT rowid FROM student_money_fts WHERE search_text LIKE ?)`);
-          baseParams.push(`%${searchVal}%`);
+          // 🚀 Drives join from `student_money_fts` FIRST via `MATERIALIZED` + `CROSS JOIN`
+          smFtsMatchExpr = `"${searchVal.replace(/"/g, '""')}"`;
         } else {
-          baseWhereClauses.push(`(fyid_name LIKE ? OR fyid LIKE ? OR class LIKE ? OR remark LIKE ?)`);
+          baseWhereClauses.push(`(sm.fyid_name LIKE ? OR sm.fyid LIKE ? OR sm.class LIKE ? OR sm.remark LIKE ?)`);
           const p = `%${searchVal}%`;
           baseParams.push(p, p, p, p);
         }
@@ -713,10 +714,10 @@ export async function getStudentMoneyData(db, body) {
     }
 
     if (balanceFilter === 'has_balance') {
-      baseWhereClauses.push(`student_id IN (SELECT student_id FROM student_wallet_balances WHERE fy = ? AND net_balance > 0)`);
+      baseWhereClauses.push(`sm.student_id IN (SELECT student_id FROM student_wallet_balances WHERE fy = ? AND net_balance > 0)`);
       baseParams.push(fy);
     } else if (balanceFilter === 'zero_balance') {
-      baseWhereClauses.push(`student_id IN (SELECT student_id FROM student_wallet_balances WHERE fy = ? AND net_balance <= 0)`);
+      baseWhereClauses.push(`sm.student_id IN (SELECT student_id FROM student_wallet_balances WHERE fy = ? AND net_balance <= 0)`);
       baseParams.push(fy);
     }
 
@@ -724,29 +725,39 @@ export async function getStudentMoneyData(db, body) {
     let params = [...baseParams];
 
     if (dateFrom) {
-      whereClauses.push(`date >= ?`);
+      whereClauses.push(`sm.date >= ?`);
       params.push(dateFrom);
     }
     if (dateTo) {
-      whereClauses.push(`date <= ?`);
+      whereClauses.push(`sm.date <= ?`);
       params.push(dateTo);
     }
+
+    const cteSql = smFtsMatchExpr
+      ? `WITH matched AS MATERIALIZED (SELECT rowid FROM student_money_fts WHERE student_money_fts MATCH ?)`
+      : ``;
+    const fromSql = smFtsMatchExpr
+      ? `FROM matched m CROSS JOIN student_money sm ON sm.id = m.rowid`
+      : `FROM student_money sm`;
+    const cteBind = smFtsMatchExpr ? [smFtsMatchExpr] : [];
 
     const baseWhereSql = `WHERE ${baseWhereClauses.join(' AND ')}`;
     const whereSql = `WHERE ${whereClauses.join(' AND ')}`;
 
     const dataQuery = `
-      SELECT id, no, date, fy, student_id, fyid, fyid_name, class, method, debit, credit, balances, remark, uniqueid
-      FROM student_money ${whereSql}
-      ORDER BY no DESC, id DESC
+      ${cteSql}
+      SELECT sm.id, sm.no, sm.date, sm.fy, sm.student_id, sm.fyid, sm.fyid_name, sm.class, sm.method, sm.debit, sm.credit, sm.balances, sm.remark, sm.uniqueid
+      ${fromSql}
+      ${whereSql}
+      ORDER BY sm.no DESC, sm.id DESC
       LIMIT ? OFFSET ?
     `;
 
     // 🚀 CSV EXPORT FAST PATH
     if (isExport) {
-      const exportBatch = [db.prepare(dataQuery).bind(...params, limit, offset)];
+      const exportBatch = [db.prepare(dataQuery).bind(...cteBind, ...params, limit, offset)];
       if (page === 1) {
-        exportBatch.push(db.prepare(`SELECT COUNT(id) as c FROM student_money ${whereSql}`).bind(...params));
+        exportBatch.push(db.prepare(`${cteSql} SELECT COUNT(sm.id) as c ${fromSql} ${whereSql}`).bind(...cteBind, ...params));
       }
       const exportRes = await db.batch(exportBatch);
       const rawRows = exportRes[0]?.results || [];
@@ -764,16 +775,17 @@ export async function getStudentMoneyData(db, body) {
       };
     }
 
-    // 🎯 STATEMENT MODAL PATH (Uses 1-Row `student_wallet_balances` + `idx_sm_fy_stu_no_desc`)
+    // 🎯 STATEMENT MODAL PATH
     if (studentIdFilter > 0) {
       const [statsRowRes, rowsRes, walletRow] = await Promise.all([
         db.prepare(`
-          SELECT COUNT(id) as c,
-                 COALESCE(SUM(debit), 0) as d,
-                 COALESCE(SUM(credit), 0) as cred
-          FROM student_money ${whereSql}
-        `).bind(...params).first(),
-        db.prepare(dataQuery).bind(...params, limit, offset).all(),
+          ${cteSql}
+          SELECT COUNT(sm.id) as c,
+                 COALESCE(SUM(sm.debit), 0) as d,
+                 COALESCE(SUM(sm.credit), 0) as cred
+          ${fromSql} ${whereSql}
+        `).bind(...cteBind, ...params).first(),
+        db.prepare(dataQuery).bind(...cteBind, ...params, limit, offset).all(),
         readStudentWalletRow(db, fy, studentIdFilter)
       ]);
 
@@ -812,17 +824,18 @@ export async function getStudentMoneyData(db, body) {
       };
     }
 
-    // 🎯 FILTERED MAIN TABLE PATH (Search or Date Range active; Vault Cash still comes from 2-row Meta Stats!)
+    // 🎯 FILTERED MAIN TABLE PATH (Search or Date Range active)
     const activeDepPromise = hasSearchOrBalFilter
       ? db.prepare(`
+          ${cteSql}
           SELECT COUNT(*) as active_depositors FROM (
-            SELECT student_id
-            FROM student_money
-            ${baseWhereSql} AND student_id > 0
-            GROUP BY student_id
-            HAVING ROUND(SUM(debit - credit), 2) > 0
+            SELECT sm.student_id
+            ${fromSql}
+            ${baseWhereSql} AND sm.student_id > 0
+            GROUP BY sm.student_id
+            HAVING ROUND(SUM(sm.debit - sm.credit), 2) > 0
           )
-        `).bind(...baseParams).first()
+        `).bind(...cteBind, ...baseParams).first()
       : db.prepare(`SELECT COUNT(*) as active_depositors FROM student_wallet_balances WHERE fy = ? AND net_balance > 0`).bind(fy).first()
           .catch(() => db.prepare(`
             SELECT COUNT(*) as active_depositors FROM (
@@ -833,12 +846,13 @@ export async function getStudentMoneyData(db, body) {
 
     const [statsRes, rowsRes, activeDepRes, metaBundle] = await Promise.all([
       db.prepare(`
-        SELECT COUNT(id) as c,
-               COALESCE(SUM(CASE WHEN student_id > 0 THEN debit ELSE 0 END), 0) as d,
-               COALESCE(SUM(CASE WHEN student_id > 0 THEN credit ELSE 0 END), 0) as cred
-        FROM student_money ${whereSql}
-      `).bind(...params).first(),
-      db.prepare(dataQuery).bind(...params, limit, offset).all(),
+        ${cteSql}
+        SELECT COUNT(sm.id) as c,
+               COALESCE(SUM(CASE WHEN sm.student_id > 0 THEN sm.debit ELSE 0 END), 0) as d,
+               COALESCE(SUM(CASE WHEN sm.student_id > 0 THEN sm.credit ELSE 0 END), 0) as cred
+        ${fromSql} ${whereSql}
+      `).bind(...cteBind, ...params).first(),
+      db.prepare(dataQuery).bind(...cteBind, ...params, limit, offset).all(),
       activeDepPromise,
       getSchoolAndPmBalancesFast(db, fy)
     ]);
