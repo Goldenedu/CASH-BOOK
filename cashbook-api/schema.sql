@@ -1681,3 +1681,6 @@ BEGIN
     COALESCE(NEW.remark, '')
   );
 END;
+
+CREATE INDEX IF NOT EXISTS idx_pm_fy_date_resp_cov
+ON pm_cashier_book(fy, date, responsibility_person, debit, credit);
