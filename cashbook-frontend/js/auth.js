@@ -29,7 +29,7 @@ function onSystemTypeChange() {
   const posRoleOptions = [
     { value: 'canteen_admin', label: 'Canteen Admin' },
     { value: 'canteen_cashier', label: 'Canteen Cashier' },
-    { value: 'counter1', label: 'Counter 1)' },
+    { value: 'counter1', label: 'Counter 1' },
     { value: 'counter2', label: 'Counter 2' },
     { value: 'counter3', label: 'Counter 3' },
     { value: 'pm_cashier1', label: 'PM Cashier 1' },
