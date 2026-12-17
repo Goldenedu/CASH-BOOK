@@ -27,13 +27,13 @@ function onSystemTypeChange() {
   const isPos = (systemTypeEl.value === 'pos');
 
   const posRoleOptions = [
-    { value: 'canteen_admin', label: 'Canteen Admin (ကန်တင်းမန်နေဂျာ)' },
-    { value: 'canteen_cashier', label: 'Canteen Cashier (ပင်မအရောင်း)' },
-    { value: 'counter1', label: 'Counter 1 (ကောင်တာ ၁)' },
-    { value: 'counter2', label: 'Counter 2 (ကောင်တာ ၂)' },
-    { value: 'counter3', label: 'Counter 3 (ကောင်တာ ၃)' },
-    { value: 'pm_cashier1', label: 'PM Cashier 1 (မုန့်ဖိုးငွေကိုင် ၁)' },
-    { value: 'pm_cashier2', label: 'PM Cashier 2 (မုန့်ဖိုးငွေကိုင် ၂)' }
+    { value: 'canteen_admin', label: 'Canteen Admin' },
+    { value: 'canteen_cashier', label: 'Canteen Cashier' },
+    { value: 'counter1', label: 'Counter 1)' },
+    { value: 'counter2', label: 'Counter 2' },
+    { value: 'counter3', label: 'Counter 3' },
+    { value: 'pm_cashier1', label: 'PM Cashier 1' },
+    { value: 'pm_cashier2', label: 'PM Cashier 2' }
   ];
 
   const erpRoleOptions = [
@@ -41,7 +41,7 @@ function onSystemTypeChange() {
   ].map(r => ({ value: r, label: r }));
 
   const roles = isPos ? posRoleOptions : erpRoleOptions;
-  const defaultText = isPos ? '-- POS Role / Counter ရွေးချယ်ပါ --' : '-- Username ရွေးချယ်ပါ --';
+  const defaultText = isPos ? '-- Choose POS Role / Counter --' : '-- Choose Username --';
 
   roleSelect.innerHTML = `<option value="">${defaultText}</option>` +
     roles.map(r => `<option value="${r.value}">${r.label}</option>`).join('');
