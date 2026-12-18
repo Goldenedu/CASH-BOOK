@@ -155,26 +155,36 @@ div#erp-workspace header {
   border-bottom: 1px solid rgba(30, 41, 59, 0.35) !important;
 }
 
-/* Table Styling */
+/* Table Styling — Unified Compact SaaS Density Across All Modules */
 table thead th {
   position: sticky; 
   top: 0; 
   z-index: 20;
   background-color: #0c1322 !important;
-  padding: 12px 16px; 
-  font-size: 0.725rem !important;
+  padding: 10px 10px !important;   /* Header အမြင့် ကျစ်ကျစ်ညှိ */
+  font-size: 0.7rem !important;    /* 11.2px */
   text-transform: uppercase; 
   letter-spacing: 0.05em; 
   color: #94a3b8 !important;
   border-bottom: 1px solid rgba(30, 41, 59, 0.4) !important;
 }
 table tbody td {
-  padding: 10px 16px; 
+  padding: 8px 10px !important;    /* Body Row အားလုံး 8px top/bottom, 10px left/right တစ်ညီတည်း */
   border-bottom: 1px solid rgba(30, 41, 59, 0.25) !important;
-  font-size: 0.8rem !important; 
+  font-size: 0.75rem !important;   /* 12px (text-xs နှင့် တူညီ) */
+  line-height: 1.35 !important;
   white-space: nowrap !important;
   color: #cbd5e1 !important;
 }
+/* Cashier, HR, Staff, Promotion တို့ရှိ Action Button p-1.5 ကြောင့် Row မမြင့်သွားစေရန် ညှိခြင်း */
+table tbody td button {
+  padding: 2px 5px !important;
+  line-height: 1 !important;
+}
+table tbody tr:hover { 
+  background-color: rgba(30, 41, 59, 0.2) !important; 
+}
+
 table tbody tr:hover { 
   background-color: rgba(30, 41, 59, 0.2) !important; 
 }
