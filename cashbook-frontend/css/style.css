@@ -161,30 +161,27 @@ table thead th {
   top: 0; 
   z-index: 20;
   background-color: #0c1322 !important;
-  padding: 10px 10px !important;   /* Header အမြင့် ကျစ်ကျစ်ညှိ */
+  padding: 10px 10px !important;   /* <td> နှင့် ဘယ်-ညာ 10px အတိအကျ တူညီစေရန် */
   font-size: 0.7rem !important;    /* 11.2px */
   text-transform: uppercase; 
   letter-spacing: 0.05em; 
   color: #94a3b8 !important;
   border-bottom: 1px solid rgba(30, 41, 59, 0.4) !important;
+  white-space: nowrap !important;
 }
 table tbody td {
-  padding: 8px 10px !important;    /* Body Row အားလုံး 8px top/bottom, 10px left/right တစ်ညီတည်း */
+  padding: 8px 10px !important;    /* Table အားလုံး 8px top/bottom, 10px left/right တစ်ညီတည်း */
   border-bottom: 1px solid rgba(30, 41, 59, 0.25) !important;
-  font-size: 0.75rem !important;   /* 12px (text-xs နှင့် တူညီ) */
+  font-size: 0.75rem !important;   /* 12px */
   line-height: 1.35 !important;
   white-space: nowrap !important;
   color: #cbd5e1 !important;
 }
 /* Cashier, HR, Staff, Promotion တို့ရှိ Action Button p-1.5 ကြောင့် Row မမြင့်သွားစေရန် ညှိခြင်း */
 table tbody td button {
-  padding: 2px 5px !important;
+  padding: 2px 4px !important;     /* p-1 / p-1.5 ကြောင့် Table အချင်းချင်း Row အမြင့် မတူဖြစ်နေတာ ညှိခြင်း */
   line-height: 1 !important;
 }
-table tbody tr:hover { 
-  background-color: rgba(30, 41, 59, 0.2) !important; 
-}
-
 table tbody tr:hover { 
   background-color: rgba(30, 41, 59, 0.2) !important; 
 }
