@@ -120,6 +120,7 @@ window.StudentState = {
   activeData: [],
   searchVal: '',
   fyFilter: '',
+  fyFilterInitialized: false,
   gradeFilter: '',
   stats: { totalActive: 0, totalInactive: 0, total: 0 }
 };
@@ -256,28 +257,39 @@ function populateMainFYFilterStudent() {
   const select = document.getElementById('student-filter-fy');
   if (!select) return;
 
-  const rawData = window.StudentState.activeData || [];
-  const fySet = new Set();
-  fySet.add(getCurrentAcademicYear());
+  const state = window.StudentState;
+  const currentFy = getCurrentAcademicYear();
 
+  // 🎯 ဝင်ဝင်ချင်း Default အနေဖြင့် Current FY (e.g. 2026-2027) ကိုပဲ အလိုအလျောက် ရွေးထားမည်
+  if (!state.fyFilterInitialized) {
+    state.fyFilter = currentFy;
+    state.fyFilterInitialized = true;
+  }
+
+  const rawData = state.activeData || [];
+  const fySet = new Set([currentFy]);
   rawData.forEach(r => {
     if (r.fy) fySet.add(String(r.fy).trim().replace(/^FY\s*/i, ''));
   });
 
-  const currentSelected = select.value !== undefined ? select.value : (window.StudentState.fyFilter || '');
+  const sortedFys = Array.from(fySet).sort().reverse();
+  const currentSelected = state.fyFilter || '';
+
   let html = `<option value="" ${!currentSelected ? 'selected' : ''}>-- All FY --</option>`;
-  fySet.forEach(fy => {
+  sortedFys.forEach(fy => {
     html += `<option value="${fy}" ${fy === currentSelected ? 'selected' : ''}>${fy}</option>`;
   });
 
   select.innerHTML = html;
-  window.StudentState.fyFilter = select.value;
+  select.value = currentSelected;
+  state.fyFilter = select.value;
 }
 
 function onFyFilterChangeStudent() {
   const select = document.getElementById('student-filter-fy');
   if (select) {
     window.StudentState.fyFilter = select.value;
+    window.StudentState.fyFilterInitialized = true;
     window.StudentState.page = 1;
     updateStatsStudent();
     renderStudentTable();
@@ -359,6 +371,9 @@ function renderStudentTable() {
     return;
   }
 
+  const maxPage = Math.max(1, Math.ceil(filteredData.length / state.limit));
+  if (state.page > maxPage) state.page = maxPage;
+  
   const startIndex = (state.page - 1) * state.limit;
   const endIndex = Math.min(startIndex + state.limit, filteredData.length);
   const pageItems = filteredData.slice(startIndex, endIndex);
@@ -648,6 +663,12 @@ async function saveStudentForm(e) {
         window.invalidateIncomeMasterCache(false, true);
       }
 
+      if (window.StudentState.fyFilter && fyVal) {
+        window.StudentState.fyFilter = String(fyVal).trim().replace(/^FY\s*/i, '');
+        window.StudentState.fyFilterInitialized = true;
+        window.StudentState.page = 1;
+      }
+
       loadStudentData(true);
     } else {
       if (typeof showToast === 'function') showToast("ERROR", "သိမ်းဆည်းမှု မအောင်မြင်ပါ: " + (response ? response.message : ""));
@@ -719,7 +740,15 @@ function editStudentEntry(uniqueId) {
   if (dateEl) dateEl.value = row.date || "";
 
   const fyEl = document.getElementById('stu-fy');
-  if (fyEl) fyEl.value = row.fy || "";
+  if (fyEl && row.fy) {
+    const cleanFy = String(row.fy).trim().replace(/^FY\s*/i, '');
+    if (!Array.from(fyEl.options).some(o => o.value === cleanFy)) {
+      const opt = document.createElement('option');
+      opt.value = cleanFy; opt.textContent = cleanFy;
+      fyEl.appendChild(opt);
+    }
+    fyEl.value = cleanFy;
+  } 
 
   const stuStatusEl = document.getElementById('stu-stustatus');
   if (stuStatusEl) {
