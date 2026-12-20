@@ -153,13 +153,13 @@ function filterStudentData(list = [], searchVal = '', fyFilter = '', gradeFilter
   let filtered = [...list];
 
   // 1. Fiscal Year Filter
-  if (fyFilter && fyFilter.trim()) {
-    const fyQ = fyFilter.trim().toLowerCase();
-    filtered = filtered.filter(row => String(row.fy || '').trim().toLowerCase() === fyQ);
+  if (fyFilter && fyFilter.trim() && fyFilter.trim().toLowerCase() !== 'all') {
+    const fyQ = fyFilter.trim().replace(/^FY\s*/i, '').toLowerCase();
+    filtered = filtered.filter(row => String(row.fy || '').trim().replace(/^FY\s*/i, '').toLowerCase() === fyQ);
   }
 
   // 2. Grade / Class Filter
-  if (gradeFilter && gradeFilter.trim()) {
+  if (gradeFilter && gradeFilter.trim() && gradeFilter.trim().toLowerCase() !== 'all') {
     const gradeQ = gradeFilter.trim().toLowerCase();
     filtered = filtered.filter(row => String(row.class || '').trim().toLowerCase() === gradeQ);
   }
@@ -820,28 +820,56 @@ async function deleteStudentEntry(uniqueId) {
   }
 }
 
+/**
+ * 💡 Export Student List CSV (Strictly follows FY Filter & Grade Filter — 0 D1 Reads!)
+ */
 function exportToCSVStudent() {
-  const data = window.StudentState.activeData;
-  if (!data || data.length === 0) {
+  const state = window.StudentState;
+  const rawData = state.activeData || [];
+  if (rawData.length === 0) {
     if (typeof showToast === 'function') showToast("ERROR", "ထုတ်ယူရန် မည်သည့် စာရင်းမျှ မရှိပါ။");
+    return;
+  }
+
+  // Live DOM value ကို ဦးစားပေးဖတ်ပြီး `""` (-- All FY -- / -- All Grades --) ကိုလည်း တိကျစွာ လက်ခံသည်
+  const fySelect = document.getElementById('student-filter-fy');
+  const gradeSelect = document.getElementById('student-filter-grade');
+  const fyFilter = fySelect ? fySelect.value : (state.fyFilter || '');
+  const gradeFilter = gradeSelect ? gradeSelect.value : (state.gradeFilter || '');
+
+  // ⚡ Zero D1 Reads: Memory ထဲမှ FY Filter နှင့် Grade Filter အတိုင်းသာ တိကျစွာ စစ်ထုတ်သည်
+  // (Search Box ပါ ထည့်စစ်ချင်ပါက '' နေရာတွင် state.searchVal ဟု ပြောင်းနိုင်ပါသည်)
+  const data = filterStudentData(rawData, '', fyFilter, gradeFilter);
+
+  if (!data || data.length === 0) {
+    if (typeof showToast === 'function') {
+      showToast("ERROR", "ရွေးချယ်ထားသော FY / Grade Filter နှင့် ကိုက်ညီသော ကျောင်းသားစာရင်း မရှိပါ။");
+    }
     return;
   }
 
   let csv = "NO,STU STATUS,DATE,FY,ID,FYID,NAME,CLASS,CATEGORY,PROMO,STATUS,GENDER,TRANSFER DATE,PARENTS NAME,PHONE NO,ADDRESS,UNIQUEID\n";
   data.forEach((row, idx) => {
-    let transDate = row.transfer_date || row.transferDate || '';
-    let isTransferred = !!transDate;
-    let stat = isTransferred ? 'Inactive' : (row.status || 'Active');
+    const transDate = row.transfer_date || row.transferDate || '';
+    const isTransferred = !!transDate;
+    const stat = isTransferred ? 'Inactive' : (row.status || 'Active');
 
     const displayNo = parseInt(row.no, 10) || (idx + 1);
-    const genderVal = row.gender || autoDetectGender(row.name);
+
+    // Table display (`renderStudentTable`) နှင့် Gender 100% တူညီစေရန်
+    let genderVal = String(row.gender || '').trim();
+    const autoGen = autoDetectGender(row.name);
+    if (!genderVal || genderVal.toLowerCase() === 'non' || (genderVal.toLowerCase() === 'male' && autoGen === 'Female')) {
+      genderVal = autoGen;
+    }
+
     const fyidClean = sanitizeFyidStr(row.fyid || '');
 
     csv += `${displayNo},` +
       `${safeCsvCell(row.stu_status || row.stuStatus || '')},` +
       `${safeCsvCell(row.date || '')},` +
       `${safeCsvCell(row.fy || '')},` +
-      `${safeCsvCell(row.student_id || row.id || '')},` +
+      `${safeCsvCell(row.student_id || row.studentId || row.id || '')},` +
       `${safeCsvCell(fyidClean)},` +
       `${safeCsvCell(row.name || '')},` +
       `${safeCsvCell(row.class || '')},` +
@@ -856,15 +884,30 @@ function exportToCSVStudent() {
       `${safeCsvCell(row.uniqueid || row.uniqueId || '')}\n`;
   });
 
+  const cleanFyTag = (fyFilter && fyFilter.toLowerCase() !== 'all')
+    ? fyFilter.trim().replace(/^FY\s*/i, '').replace(/[^a-zA-Z0-9_-]+/g, '_')
+    : 'all_fy';
+  const cleanGradeTag = (gradeFilter && gradeFilter.toLowerCase() !== 'all')
+    ? '_' + gradeFilter.trim().replace(/[^a-zA-Z0-9_-]+/g, '_')
+    : '';
+  const todayTag = new Date(Date.now() + (6.5 * 3600 * 1000)).toISOString().slice(0, 10);
+
   const blob = new Blob(["\uFEFF" + csv], { type: 'text/csv;charset=utf-8;' });
   const link = document.createElement("a");
   const url = URL.createObjectURL(blob);
   link.setAttribute("href", url);
-  link.setAttribute("download", `student_list_${new Date().toISOString().slice(0, 10)}.csv`);
+  link.setAttribute("download", `student_list_${cleanFyTag}${cleanGradeTag}_${todayTag}.csv`);
   link.style.visibility = 'hidden';
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+  if (typeof showToast === 'function') {
+    const fyLabel = (fyFilter && fyFilter.toLowerCase() !== 'all') ? fyFilter : 'All FY';
+    const gradeLabel = (gradeFilter && gradeFilter.toLowerCase() !== 'all') ? gradeFilter : 'All Grades';
+    showToast("SUCCESS", `${fyLabel} • ${gradeLabel} (${data.length.toLocaleString('en-US')} ဦး) CSV ထုတ်ယူပြီးပါပြီ။`);
+  }
 }
 
 // 💡 EXPOSE GLOBALLY
