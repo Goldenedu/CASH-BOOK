@@ -403,6 +403,7 @@ function renderHrPayrollTable() {
 
     const isSourceLinked = uid.startsWith('TRANS_') || uid.startsWith('UNIPROFIT_') || uid.startsWith('UNICASHIER_') || uid.startsWith('DAILY_INC_') || uid.startsWith('INCMAIN_');
     const isLocked = Boolean(item.isLocked || isSourceLinked || !mutation.allowed);
+    const lockClass = isLocked ? "opacity-30 cursor-not-allowed pointer-events-none" : "hover:text-white";
     const lockTitle = (item.isLocked || isSourceLinked) ? "Locked (Must be edited/deleted from Source Book)" : (isLocked ? mutation.reason : "");
     const disabledAttr = isLocked ? 'disabled' : '';
 
