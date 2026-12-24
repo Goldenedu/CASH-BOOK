@@ -637,11 +637,14 @@ function calculateDebitOffice(autoFillDebit) {
         }
 
         var sellingPrice = prod.sellingPrice;
+        var totalSellingAmt = unit * sellingPrice;
         var profitPerUnit = sellingPrice - unitPrice;
         var totalProfit = Math.max(0, unit * profitPerUnit);
 
         if (profitDisplayEl) {
-          profitDisplayEl.innerText = Number(totalProfit || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " MMK";
+          profitDisplayEl.innerText =
+            Number(totalProfit || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) +
+            " MMK  (Selling: " + Number(totalSellingAmt || 0).toLocaleString('en-US') + " MMK)";
         }
         return;
       }
@@ -1016,12 +1019,8 @@ async function saveOfficeForm(e) {
 
       if (category === "Advance Uniform" || category === "Advance Unifrom") {
         window.OfficeState.uniformProducts = [];
-        if (typeof window.bckActiveData !== 'undefined') {
-          window.bckActiveData = [];
-        }
-        if (typeof window.loadUniformData === 'function') {
-          window.loadUniformData(true);
-        }
+        if (window.UniformState) window.UniformState.activeData = [];
+        if (typeof window.bckActiveData !== 'undefined') window.bckActiveData = [];
       }
 
       loadOfficeData(true, true);
@@ -1069,12 +1068,12 @@ async function editOfficeEntry(uniqueId) {
       pidToSearch = pidToSearch.replace(/^PID\s*/i, '').trim();
       var searchTerm = pidToSearch.toLowerCase();
 
-      var matchingOpt = Array.from(prodSelect.options).find(function (opt) {
-        var optValue = (opt.value || '').toLowerCase();
-        var optDataPid = (opt.getAttribute('data-pid') || '').toLowerCase();
-        var optText = (opt.text || '').toLowerCase();
+      var cleanNumStr = pidToSearch.replace(/^PID\s*/i, '').trim();
+      var normalizedPid = /^\d+$/.test(cleanNumStr) ? ('pid ' + cleanNumStr.padStart(3, '0')) : pidToSearch.toLowerCase();
 
-        return optDataPid === searchTerm || optValue.includes(searchTerm) || optText.includes(searchTerm);
+      var matchingOpt = Array.from(prodSelect.options).find(function (opt) {
+        var optDataPid = (opt.getAttribute('data-pid') || '').trim().toLowerCase();
+        return optDataPid === normalizedPid || optDataPid === cleanNumStr.toLowerCase();
       });
 
       if (matchingOpt) {
@@ -1116,6 +1115,13 @@ async function editOfficeEntry(uniqueId) {
 }
 
 async function deleteOfficeEntry(uniqueId) {
+  var row = window.OfficeState.activeData.find(function (item) { return item.uniqueId === uniqueId; });
+  var uidStr = String(uniqueId || '');
+  if (row?.isLocked || uidStr.startsWith('TRANS_') || uidStr.startsWith('UNIPROFIT_') || uidStr.startsWith('UNICASHIER_')) {
+    if (typeof showToast === 'function') showToast("ERROR", "အခြားစာအုပ်မှ လွှဲပြောင်းထားသော စာရင်းဖြစ်သဖြင့် မူရင်းစာအုပ်မှသာ ဖျက်သိမ်းနိုင်ပါသည်။");
+    return;
+  }
+
   var ctx = getExpenseBookContext();
   if (confirm('ဤ ' + ctx.label + ' Expense စာရင်းအား အပြီးတိုင် ဖျက်သိမ်းလိုပါသလား။')) {
     if (typeof toggleLoading === 'function') toggleLoading(true);
@@ -1129,6 +1135,9 @@ async function deleteOfficeEntry(uniqueId) {
       if (response && response.success) {
         if (typeof showToast === 'function') showToast("SUCCESS", "စာရင်းအား အောင်မြင်စွာ ဖျက်သိမ်းပြီးပါပြီ။");
         if (typeof window.clearAllApiCache === 'function') window.clearAllApiCache();
+        // 🎯 FIX: Uniform Ledger Memory Cache ပါ ချက်ချင်းရှင်းမှသာ Stock အသစ် ချက်ချင်းတက်မည်!
+        window.OfficeState.uniformProducts = [];
+        if (window.UniformState) window.UniformState.activeData = [];
         loadOfficeData(true, true);
       } else {
         if (typeof showToast === 'function') showToast("ERROR", "ဖျက်သိမ်းမှု မအောင်မြင်ပါ: " + (response ? response.message : ""));

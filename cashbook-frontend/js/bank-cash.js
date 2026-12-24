@@ -451,6 +451,12 @@ async function saveBankCashKitForm(e) {
 }
 
 function editBankCashKitEntry(uniqueId) {
+  var uidStr = String(uniqueId || '');
+  if (row?.isLocked || uidStr.startsWith('TRANS_') || uidStr.startsWith('UNIPROFIT_') || uidStr.startsWith('UNICASHIER_') || uidStr.startsWith('INCMAIN_') || uidStr.startsWith('DAILY_INC_')) {
+    if (typeof showToast === 'function') showToast("ERROR", "အခြားစာအုပ်မှ လွှဲပြောင်း/ချိတ်ဆက်ထားသော စာရင်းဖြစ်သဖြင့် မူရင်းစာအုပ်မှသာ ပြင်ဆင်/ဖျက်သိမ်းနိုင်ပါသည်။");
+    return;
+  }
+
   var row = bckActiveData.find(function(item) { return item.uniqueId === uniqueId; });
   if (!row) {
     if (typeof showToast === 'function') showToast("ERROR", "မူရင်း အချက်အလက် ရှာမတွေ့ပါ။");
@@ -489,6 +495,11 @@ function editBankCashKitEntry(uniqueId) {
 }
 
 async function deleteBankCashKitEntry(uniqueId) {
+  var uidStr = String(uniqueId || '');
+  if (row?.isLocked || uidStr.startsWith('TRANS_') || uidStr.startsWith('UNIPROFIT_') || uidStr.startsWith('UNICASHIER_') || uidStr.startsWith('INCMAIN_') || uidStr.startsWith('DAILY_INC_')) {
+    if (typeof showToast === 'function') showToast("ERROR", "အခြားစာအုပ်မှ လွှဲပြောင်း/ချိတ်ဆက်ထားသော စာရင်းဖြစ်သဖြင့် မူရင်းစာအုပ်မှသာ ပြင်ဆင်/ဖျက်သိမ်းနိုင်ပါသည်။");
+    return;
+  }
   if (!confirm("ဤ စာရင်းအား အပြီးတိုင် ဖျက်သိမ်းလိုပါသလား။")) {
     return;
   }

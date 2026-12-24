@@ -404,13 +404,13 @@ async function createPayrollLinkedTransferStmt(db, body, sourceDebit, sourceCred
   const stmt = (targetTable === 'office')
     ? db.prepare(`
         INSERT INTO office (
-          no, date, category, description, unit, unit_price, method, debit, credit, balances, liabilities, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid
-        ) VALUES (?, ?, 'Transfer', ?, 0, 0, ?, ?, ?, 0, 0, 'HR Payroll Exp Book', ?, ?, ?, ?, ?, datetime('now'), ?)
+          no, date, category, description, unit, unit_price, method, debit, credit, balances, liabilities, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid, is_locked
+        ) VALUES (?, ?, 'Transfer', ?, 0, 0, ?, ?, ?, 0, 0, 'HR Payroll Exp Book', ?, ?, ?, ?, ?, datetime('now'), ?, 1)
       `).bind(targetNo, entryDate, targetDesc, targetMethod, targetDebit, targetCredit, targetVrNo, targetMy, fy, titleMap[targetTable], createdBy, transferUid)
     : db.prepare(`
         INSERT INTO ${targetTable} (
-          no, date, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid
-        ) VALUES (?, ?, 'Transfer', ?, ?, ?, ?, 0, 'HR Payroll Exp Book', ?, ?, ?, ?, ?, datetime('now'), ?)
+          no, date, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid, is_locked
+        ) VALUES (?, ?, 'Transfer', ?, ?, ?, ?, 0, 'HR Payroll Exp Book', ?, ?, ?, ?, ?, datetime('now'), ?, 1)
       `).bind(targetNo, entryDate, targetDesc, targetMethod, targetDebit, targetCredit, targetVrNo, targetMy, fy, titleMap[targetTable], createdBy, transferUid);
 
   return { stmt, targetNo };

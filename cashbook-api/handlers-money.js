@@ -1007,7 +1007,10 @@ export async function getStudentMoneySummary(db, body) {
  */
 async function isStudentCarriedToNextFy(db, cleanFy, studentId) {
   const fyStartYr = parseInt(String(cleanFy || '').split('-')[0], 10);
-  if (isNaN(fyStartYr) || !studentId || studentId <= 0) return null;
+  const currentStartYr = parseInt(String(getCurrentAcademicYear()).split('-')[0], 10);
+  if (isNaN(fyStartYr) || isNaN(currentStartYr) || fyStartYr >= currentStartYr || !studentId || studentId <= 0) {
+    return null; // 🚀 Current/Future FY cannot have next-FY rollover yet -> 0 D1 Reads!
+  }
   const nextCleanFy = `${fyStartYr + 1}-${fyStartYr + 2}`;
   const nextFyShort = getFyShortCode(nextCleanFy);
   const carriedRow = await db.prepare(
@@ -1018,7 +1021,10 @@ async function isStudentCarriedToNextFy(db, cleanFy, studentId) {
 
 async function isCashierCarriedToNextFy(db, cleanFy, respPerson) {
   const fyStartYr = parseInt(String(cleanFy || '').split('-')[0], 10);
-  if (isNaN(fyStartYr) || !respPerson) return null;
+  const currentStartYr = parseInt(String(getCurrentAcademicYear()).split('-')[0], 10);
+  if (isNaN(fyStartYr) || isNaN(currentStartYr) || fyStartYr >= currentStartYr || !respPerson) {
+    return null; // 🚀 Current/Future FY -> 0 D1 Reads!
+  }
   const nextCleanFy = `${fyStartYr + 1}-${fyStartYr + 2}`;
   const nextFyShort = getFyShortCode(nextCleanFy);
   const code = String(respPerson).includes('2') ? 'C2' : 'C1';

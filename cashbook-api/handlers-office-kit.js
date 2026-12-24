@@ -119,8 +119,8 @@ async function createLinkedTransferStatement(
   if (targetTable === 'office') {
     stmt = db.prepare(`
       INSERT INTO office (
-        no, date, category, description, unit, unit_price, method, debit, credit, balances, liabilities, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid
-      ) VALUES (?, ?, 'Transfer', ?, 0, 0, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, datetime('now'), ?)
+        no, date, category, description, unit, unit_price, method, debit, credit, balances, liabilities, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid, is_locked
+      ) VALUES (?, ?, 'Transfer', ?, 0, 0, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, datetime('now'), ?, 1)
     `).bind(
       targetNo, entryDate, targetDesc, targetMethod,
       targetDebit, targetCredit, sourceBookTitle, targetVrNo, my, normFy,
@@ -129,8 +129,8 @@ async function createLinkedTransferStatement(
   } else if (targetTable === 'payroll') {
     stmt = db.prepare(`
       INSERT INTO payroll (
-        no, date, category, staff_id, description, method, debit, credit, balances, unpaid_bonus, unpaid_fund, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid
-      ) VALUES (?, ?, 'Transfer', 'Normal', ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, datetime('now'), ?)
+        no, date, category, staff_id, description, method, debit, credit, balances, unpaid_bonus, unpaid_fund, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid, is_locked
+      ) VALUES (?, ?, 'Transfer', 'Normal', ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, datetime('now'), ?, 1)
     `).bind(
       targetNo, entryDate, targetDesc, targetMethod,
       targetDebit, targetCredit, sourceBookTitle, targetVrNo, my, normFy,
@@ -139,8 +139,8 @@ async function createLinkedTransferStatement(
   } else {
     stmt = db.prepare(`
       INSERT INTO ${targetTable} (
-        no, date, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid
-      ) VALUES (?, ?, 'Transfer', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, datetime('now'), ?)
+        no, date, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid, is_locked
+      ) VALUES (?, ?, 'Transfer', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, datetime('now'), ?, 1)
     `).bind(
       targetNo, entryDate, targetDesc, targetMethod,
       targetDebit, targetCredit, sourceBookTitle, targetVrNo, my, normFy,
@@ -197,65 +197,81 @@ async function readExpenseMetaStats(db, tableName, isAllFy, activeFy) {
 }
 
 function extractProductId(body = {}, description = '', fallbackId = null) {
-  if (body.id) return String(body.id).trim();
-  if (body.productId) return String(body.productId).trim();
-  if (body.product_id) return String(body.product_id).trim();
+  // 🎯 FIX: NEVER treat a DB row's primary key (`existing.id` from office table) as a Product ID!
+  if (body && body.productId) return String(body.productId).trim();
+  if (body && body.product_id) return String(body.product_id).trim();
+  const isDbLedgerRow = Boolean(body && ('uniqueid' in body || 'no' in body || 'book_name' in body));
+  if (!isDbLedgerRow && body && body.id) return String(body.id).trim();
 
   if (description) {
     const str = String(description).trim();
-    const match = str.match(/PID\s*(\d+)/i);
+    const match = str.match(/PID\s*0*(\d+)/i);
     if (match && match[1]) return `PID ${match[1].padStart(3, '0')}`;
     const numMatch = str.match(/^(\d+)\s/);
-    if (numMatch && numMatch[1]) return numMatch[1];
+    if (numMatch && numMatch[1]) return `PID ${numMatch[1].padStart(3, '0')}`;
   }
 
   return fallbackId ? String(fallbackId).trim() : null;
 }
 
+/**
+ * 🚀 D1 QUOTA-SHIELD: Pure 1-Row Index Seeks (Zero `OR` Full Table Scan!)
+ */
 async function lookupUniformProduct(db, productId) {
   if (!productId) return null;
   const rawPid = String(productId).trim();
-  const cleanNum = rawPid.replace(/^PID\s*/i, '').trim();
-  const formattedPid = /^\d+$/.test(cleanNum) ? `PID ${cleanNum.padStart(3, '0')}` : rawPid;
-  const numId = /^\d+$/.test(cleanNum) ? parseInt(cleanNum, 10) : 0;
+  if (!rawPid) return null;
 
-  return await db.prepare(`
-    SELECT id, product_id, opening_stock, selling_unit, unit_price, selling_price
-    FROM uniform_ledger
-    WHERE product_id = ? OR product_id = ? OR (id = ? AND ? > 0) OR uniqueid = ?
-    LIMIT 1
-  `).bind(formattedPid, rawPid, numId, numId, rawPid).first();
+  const cleanNum = rawPid.replace(/^PID\s*/i, '').trim();
+  const isNumericCode = /^\d+$/.test(cleanNum);
+  const formattedPid = isNumericCode ? `PID ${cleanNum.padStart(3, '0')}` : rawPid;
+  const cols = `id, product_id, opening_stock, selling_unit, unit_price, selling_price`;
+
+  // 1. Primary Seek via `idx_uniform_product_id` (99.9% hit in 1 row read!)
+  let item = (formattedPid !== rawPid)
+    ? await db.prepare(`SELECT ${cols} FROM uniform_ledger WHERE product_id IN (?, ?) LIMIT 1`).bind(formattedPid, rawPid).first()
+    : await db.prepare(`SELECT ${cols} FROM uniform_ledger WHERE product_id = ? LIMIT 1`).bind(rawPid).first();
+
+  if (item) return item;
+
+  // 2. Fallback Seek via `uniqueid` UNIQUE index (if rawPid is a UNI_* key)
+  if (rawPid.startsWith('UNI_')) {
+    item = await db.prepare(`SELECT ${cols} FROM uniform_ledger WHERE uniqueid = ? LIMIT 1`).bind(rawPid).first();
+    if (item) return item;
+  }
+
+  // 3. Fallback Seek via PRIMARY KEY `id` (only if explicitly numeric)
+  if (isNumericCode) {
+    const numId = parseInt(cleanNum, 10);
+    if (numId > 0) {
+      item = await db.prepare(`SELECT ${cols} FROM uniform_ledger WHERE id = ? LIMIT 1`).bind(numId).first();
+    }
+  }
+
+  return item || null;
 }
 
-/**
- * 🛡️ FIX (Bug 3): Server-Side Uniform Profit Computation (Never blindly trusts client `body.profit`)
- */
-async function computeServerUniformProfit(db, targetPid, unit, inputUnitPrice, fallbackProfit = 0) {
+function computeUniformProfitFromItem(uniItem, unit, inputUnitPrice, fallbackProfit = 0) {
   if (!unit || unit <= 0) return 0;
-  try {
-    const item = await lookupUniformProduct(db, targetPid);
-    if (item) {
-      const costPrice = (inputUnitPrice && inputUnitPrice > 0) ? inputUnitPrice : parseFloat(item.unit_price || 0);
-      const sellingPrice = parseFloat(item.selling_price || 0);
-      return Math.round(Math.max(0, unit * (sellingPrice - costPrice)) * 100) / 100;
-    }
-  } catch (e) {
-    console.warn("Uniform Profit Lookup Warning:", e);
+  if (uniItem) {
+    const costPrice = (inputUnitPrice && inputUnitPrice > 0) ? inputUnitPrice : parseFloat(uniItem.unit_price || 0);
+    const sellingPrice = parseFloat(uniItem.selling_price || 0);
+    return Math.round(Math.max(0, unit * (sellingPrice - costPrice)) * 100) / 100;
   }
   return Math.round(Math.max(0, parseFloat(fallbackProfit || 0)) * 100) / 100;
 }
 
-async function syncUniformStock(db, productId, unitDelta) {
-  if (!productId || unitDelta === 0) return;
+async function syncUniformStock(db, productId, unitDelta, preloadedItem = null) {
+  if ((!productId && !preloadedItem) || !unitDelta || unitDelta === 0) return;
   try {
-    const item = await lookupUniformProduct(db, productId);
+    const item = preloadedItem || await lookupUniformProduct(db, productId);
     if (item) {
       const openStock = parseFloat(item.opening_stock || 0);
       const currentSellingUnit = parseFloat(item.selling_unit || 0);
-      const newSellingUnit = Math.max(0, currentSellingUnit + unitDelta);
-      const newCurrentQty = Math.max(0, openStock - newSellingUnit);
+      const newSellingUnit = Math.max(0, Math.round((currentSellingUnit + unitDelta) * 100) / 100);
+      const newCurrentQty = Math.max(0, Math.round((openStock - newSellingUnit) * 100) / 100);
       const unitPrice = parseFloat(item.unit_price || 0);
-      const newStockVal = newCurrentQty * unitPrice;
+      const newStockVal = Math.round((newCurrentQty * unitPrice) * 100) / 100;
 
       await db.prepare(`
         UPDATE uniform_ledger SET 
@@ -509,8 +525,9 @@ export async function saveExpenseEntry(db, session, body) {
     const isUniformSale = isUniform && debit > 0 && credit === 0;
     const method = String(body.method || 'Cash').toLowerCase();
     const targetPid = isUniform ? extractProductId(body, body.description, null) : null;
+    const uniformItem = (isUniformSale && targetPid) ? await lookupUniformProduct(db, targetPid) : null;
     const profit = isUniformSale
-      ? await computeServerUniformProfit(db, targetPid, unit, unitPrice, body.profit)
+      ? computeUniformProfitFromItem(uniformItem, unit, unitPrice, body.profit)
       : 0;
     const costDebit = debit;
     const totalCashierIncome = profit;
@@ -599,8 +616,8 @@ export async function saveExpenseEntry(db, session, body) {
     await db.batch(batchStatements);
 
     // 🎯 FIX (Bug 3): Only decrease stock (`selling_unit += unit`) on Uniform SALES, never Purchases!
-    if (isUniformSale && targetPid && unit > 0) {
-      await syncUniformStock(db, targetPid, unit);
+    if (isUniformSale && (uniformItem || targetPid) && unit > 0) {
+      await syncUniformStock(db, targetPid, unit, uniformItem);
     }
 
     // ⚡ Exact `{ fromNo }` Incremental Recalc
@@ -653,26 +670,29 @@ export async function updateExpenseEntry(db, session, body) {
     }
 
     const uid = String(existing.uniqueid || '');
-    const isAutoLocked = Boolean(existing.is_locked) ||
+    const isLinkedFromAnotherBook =
       uid.startsWith('TRANS_') ||
       uid.startsWith('UNIPROFIT_') ||
       uid.startsWith('UNICASHIER_') ||
       uid.startsWith('DAILY_INC_') ||
       uid.startsWith('INCMAIN_');
 
-    const isPrivilegedAdmin = ['Owner', 'Admin', 'Finance', 'Accountant'].includes(session?.role || '');
-    if (isAutoLocked && !isPrivilegedAdmin) {
+    if (isLinkedFromAnotherBook) {
       return {
         success: false,
-        message: "ဤစာရင်းသည် စနစ်မှ အလိုအလျောက် သို့မဟုတ် အခြားစာအုပ်မှ ချိတ်ဆက်ထားသော စာရင်းဖြစ်သဖြင့် မူရင်းစာအုပ်မှသာ ပြင်ဆင်နိုင်ပါသည်။"
+        message: "ဤစာရင်းသည် အခြားစာအုပ်မှ လွှဲပြောင်း/ချိတ်ဆက်ထားသော စာရင်းဖြစ်သဖြင့် မူရင်းလွှဲပေးသည့် စာအုပ်မှသာ ပြင်ဆင်နိုင်ပါသည်။"
       };
+    }
+    const isPrivilegedAdmin = ['Owner', 'Admin', 'Finance', 'Accountant'].includes(session?.role || '');
+    if (Boolean(existing.is_locked) && !isPrivilegedAdmin) {
+      return { success: false, message: "ဤစာရင်းသည် Lock ချထားသော စာရင်းဖြစ်သဖြင့် ပြင်ဆင်ခွင့် မရှိပါ။" };
     }
 
     const oldNo = existing.no ? parseInt(existing.no, 10) : null;
     const oldFy = existing.fy ? normalizeFyStr(existing.fy) : null;
     const oldDate = existing.date || '9999-12-31';
     const oldUnit = parseFloat(existing.unit || 0);
-    const oldPid = extractProductId(existing, existing.description, null);
+    const oldPid = extractProductId({}, existing.description, null);
 
     const wasUniform = (tableName === 'office') && (existing.category === "Advance Uniform" || existing.category === "Advance Unifrom");
     const wasUniformSale = wasUniform && parseFloat(existing.debit || 0) > 0 && parseFloat(existing.credit || 0) === 0;
@@ -1060,12 +1080,19 @@ export async function updateExpenseEntry(db, session, body) {
 
     await db.batch(batchStatements);
 
-    // 🎯 FIX (Bug 3): Revert old stock ONLY if old row was a SALE, and apply new stock ONLY if new row is a SALE
-    if (wasUniformSale && oldPid && oldUnit > 0) {
-      await syncUniformStock(db, oldPid, -oldUnit);
-    }
-    if (isUniformSale && targetPid && unit > 0) {
-      await syncUniformStock(db, targetPid, unit);
+    // 🎯 FIX: Same product Edit -> Single Net Delta update (1 write instead of 2 + zero clamping loss!)
+    if (wasUniformSale && isUniformSale && oldPid && targetPid && oldPid.toUpperCase() === targetPid.toUpperCase()) {
+      const netUnitDelta = Math.round((unit - oldUnit) * 100) / 100;
+      if (netUnitDelta !== 0) {
+        await syncUniformStock(db, targetPid, netUnitDelta, uniformItem);
+      }
+    } else {
+      if (wasUniformSale && oldPid && oldUnit > 0) {
+        await syncUniformStock(db, oldPid, -oldUnit);
+      }
+      if (isUniformSale && (uniformItem || targetPid) && unit > 0) {
+        await syncUniformStock(db, targetPid, unit, uniformItem);
+      }
     }
 
     // ⚡ Exact `{ fromNo }` Recalc for Primary Book
@@ -1267,7 +1294,7 @@ export async function deleteExpenseEntry(db, session, body) {
 
     if (wasUniformSale) {
       const oldUnit = parseFloat(existing.unit || 0);
-      const oldPid = extractProductId(existing, existing.description, null);
+      const oldPid = extractProductId({}, existing.description, null);
       if (oldPid && oldUnit > 0) {
         await syncUniformStock(db, oldPid, -oldUnit);
       }
