@@ -25,14 +25,22 @@ import {
 
 const BOOK_TABLE_MAP = {
   "bank": "bank",
+  "bank book": "bank",
   "main bank book": "bank",
   "cash": "cash",
+  "cash book": "cash",
   "main cash book": "cash",
   "office": "office",
+  "office book": "office",
   "office exp book": "office",
+  "office expense book": "office",
   "kitchen": "kitchen",
+  "kitchen book": "kitchen",
   "kitchen exp book": "kitchen",
+  "kitchen expense book": "kitchen",
   "payroll": "payroll",
+  "payroll book": "payroll",
+  "salary book": "payroll",
   "hr payroll exp book": "payroll"
 };
 
@@ -40,6 +48,12 @@ function getTableName(rawBook) {
   if (!rawBook) return "cash";
   const key = String(rawBook).trim().toLowerCase();
   return BOOK_TABLE_MAP[key] || "cash";
+}
+
+function resolveTransferTargetTable(rawBook) {
+  if (!rawBook) return null;
+  const key = String(rawBook).trim().toLowerCase();
+  return BOOK_TABLE_MAP[key] || null;
 }
 
 function getTablePrefix(tableName) {
@@ -130,8 +144,8 @@ async function createTargetTransferStatement(db, body, sourceTable, targetTable,
   if (targetTable === 'office') {
     stmt = db.prepare(`
       INSERT INTO office (
-        no, date, category, description, unit, unit_price, method, debit, credit, balances, liabilities, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid
-      ) VALUES (?, ?, 'Transfer', ?, 0, 0, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, datetime('now'), ?)
+        no, date, category, description, unit, unit_price, method, debit, credit, balances, liabilities, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid, is_locked
+      ) VALUES (?, ?, 'Transfer', ?, 0, 0, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, datetime('now'), ?, 1)
     `).bind(
       targetNo, entryDate, targetDesc, body.method || 'Cash',
       targetDebit, targetCredit, sourceBookTitle, targetVrNo, my, normFy,
@@ -140,8 +154,8 @@ async function createTargetTransferStatement(db, body, sourceTable, targetTable,
   } else if (targetTable === 'payroll') {
     stmt = db.prepare(`
       INSERT INTO payroll (
-        no, date, category, staff_id, description, method, debit, credit, balances, unpaid_bonus, unpaid_fund, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid
-      ) VALUES (?, ?, 'Transfer', 'Normal', ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, datetime('now'), ?)
+        no, date, category, staff_id, description, method, debit, credit, balances, unpaid_bonus, unpaid_fund, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid, is_locked
+      ) VALUES (?, ?, 'Transfer', 'Normal', ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, datetime('now'), ?, 1)
     `).bind(
       targetNo, entryDate, targetDesc, body.method || 'Cash',
       targetDebit, targetCredit, sourceBookTitle, targetVrNo, my, normFy,
@@ -150,8 +164,8 @@ async function createTargetTransferStatement(db, body, sourceTable, targetTable,
   } else {
     stmt = db.prepare(`
       INSERT INTO ${targetTable} (
-        no, date, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid
-      ) VALUES (?, ?, 'Transfer', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, datetime('now'), ?)
+        no, date, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid, is_locked
+      ) VALUES (?, ?, 'Transfer', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, datetime('now'), ?, 1)
     `).bind(
       targetNo, entryDate, targetDesc, body.method || 'Cash',
       targetDebit, targetCredit, sourceBookTitle, targetVrNo, my, normFy,
@@ -236,7 +250,14 @@ export async function getBankCashData(db, body) {
 
     const formattedRows = rawRows.map(row => {
       const uid = String(row.uniqueid || '');
-      const isAutoLocked = Boolean(row.is_locked || uid.startsWith('UNIPROFIT_') || uid.startsWith('UNICASHIER_') || uid.startsWith('TRANS_') || uid.startsWith('DAILY_INC_'));
+      const isAutoLocked = Boolean(
+        row.is_locked ||
+        uid.startsWith('UNIPROFIT_') ||
+        uid.startsWith('UNICASHIER_') ||
+        uid.startsWith('INCMAIN_') ||
+        uid.startsWith('TRANS_') ||
+        uid.startsWith('DAILY_INC_')
+      );
       return {
         id: row.id,
         no: Math.floor(parseFloat(row.no || row.id || 1)),
@@ -343,8 +364,8 @@ export async function saveBankCashEntry(db, session, body) {
     let targetInsertedNo = null;
 
     if (isTransfer) {
-      targetTable = getTableName(body.transfer);
-      if (targetTable !== tableName) {
+    targetTable = resolveTransferTargetTable(body.transfer);
+    if (targetTable && targetTable !== tableName) {
         const transferUid = `TRANS_${uniqueid}`;
         const built = await createTargetTransferStatement(
           db, body, tableName, targetTable, entryDate, my, fy, createdBy, transferUid
@@ -403,17 +424,26 @@ export async function updateBankCashEntry(db, session, body) {
     }
 
     const uid = String(existing.uniqueid || '');
-    const isAutoLocked = Boolean(existing.is_locked) ||
+    const isLinkedFromAnotherBook =
       uid.startsWith('TRANS_') ||
       uid.startsWith('UNIPROFIT_') ||
       uid.startsWith('UNICASHIER_') ||
+      uid.startsWith('INCMAIN_') ||
       uid.startsWith('DAILY_INC_');
 
-    const isPrivilegedAdmin = ['Owner', 'Admin', 'Finance', 'Accountant'].includes(session?.role || '');
-    if (isAutoLocked && !isPrivilegedAdmin) {
+    // 🛡️ STRICT SOURCE-BOOK LOCK: Even Admin/Finance MUST edit/delete transferred rows from the SOURCE book!
+    if (isLinkedFromAnotherBook) {
       return {
         success: false,
-        message: "ဤစာရင်းသည် စနစ်မှ အလိုအလျောက် သို့မဟုတ် အခြားစာအုပ်မှ လွှဲပြောင်းထားသော စာရင်းဖြစ်သဖြင့် မူရင်းစာအုပ်မှသာ ပြင်ဆင်နိုင်ပါသည်။"
+        message: "ဤစာရင်းသည် အခြားစာအုပ်မှ လွှဲပြောင်း/ချိတ်ဆက်ထားသော စာရင်းဖြစ်သဖြင့် မူရင်းလွှဲပေးသည့် စာအုပ်မှသာ ပြင်ဆင်/ဖျက်သိမ်းနိုင်ပါသည်။"
+      };
+    }
+
+    const isPrivilegedAdmin = ['Owner', 'Admin', 'Finance', 'Accountant'].includes(session?.role || '');
+    if (Boolean(existing.is_locked) && !isPrivilegedAdmin) {
+      return {
+        success: false,
+        message: "ဤစာရင်းသည် Lock ချထားသော စာရင်းဖြစ်သဖြင့် ပြင်ဆင်/ဖျက်သိမ်းခွင့် မရှိပါ။"
       };
     }
 
@@ -436,7 +466,7 @@ export async function updateBankCashEntry(db, session, body) {
     const credit = parseFloat(body.credit || 0);
 
     const isTransfer = String(body.category || '').trim() === 'Transfer' && body.transfer;
-    const targetTable = isTransfer ? getTableName(body.transfer) : null;
+    const targetTable = isTransfer ? resolveTransferTargetTable(body.transfer) : null;
 
     const batchStatements = [];
     const deletedTransferTables = new Map(); // tbl -> { no, fy }
@@ -548,17 +578,26 @@ export async function deleteBankCashEntry(db, session, body) {
     }
 
     const uid = String(existing.uniqueid || '');
-    const isAutoLocked = Boolean(existing.is_locked) ||
+    const isLinkedFromAnotherBook =
       uid.startsWith('TRANS_') ||
       uid.startsWith('UNIPROFIT_') ||
       uid.startsWith('UNICASHIER_') ||
+      uid.startsWith('INCMAIN_') ||
       uid.startsWith('DAILY_INC_');
 
-    const isPrivilegedAdmin = ['Owner', 'Admin', 'Finance', 'Accountant'].includes(session?.role || '');
-    if (isAutoLocked && !isPrivilegedAdmin) {
+    // 🛡️ STRICT SOURCE-BOOK LOCK: Even Admin/Finance MUST edit/delete transferred rows from the SOURCE book!
+    if (isLinkedFromAnotherBook) {
       return {
         success: false,
-        message: "ဤစာရင်းသည် စနစ်မှ အလိုအလျောက် သို့မဟုတ် အခြားစာအုပ်မှ လွှဲပြောင်းထားသော စာရင်းဖြစ်သဖြင့် မူရင်းစာအုပ်မှသာ ဖျက်သိမ်းနိုင်ပါသည်။"
+        message: "ဤစာရင်းသည် အခြားစာအုပ်မှ လွှဲပြောင်း/ချိတ်ဆက်ထားသော စာရင်းဖြစ်သဖြင့် မူရင်းလွှဲပေးသည့် စာအုပ်မှသာ ပြင်ဆင်/ဖျက်သိမ်းနိုင်ပါသည်။"
+      };
+    }
+
+    const isPrivilegedAdmin = ['Owner', 'Admin', 'Finance', 'Accountant'].includes(session?.role || '');
+    if (Boolean(existing.is_locked) && !isPrivilegedAdmin) {
+      return {
+        success: false,
+        message: "ဤစာရင်းသည် Lock ချထားသော စာရင်းဖြစ်သဖြင့် ပြင်ဆင်/ဖျက်သိမ်းခွင့် မရှိပါ။"
       };
     }
 

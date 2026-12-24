@@ -24,18 +24,44 @@ import {
   getCurrentAcademicYear,
   verifyRecordMutationPolicy
 } from './utils.js';
+import { saveHrPayrollForm } from './handlers-payroll-staff.js';
 
+// 🎯 FIX (Bug 5): Strict 3 Expense Tables ONLY (Removed `ca_office`/`ca_kitchen` which belong to handlers-cashier.js)
 const BOOK_TABLE_MAP = {
   "kitchen": "kitchen",
+  "kitchen book": "kitchen",
   "kitchen exp book": "kitchen",
   "kitchen expense book": "kitchen",
   "office": "office",
+  "office book": "office",
   "office exp book": "office",
   "office expense book": "office",
   "payroll": "payroll",
-  "hr payroll exp book": "payroll",
-  "caoffice": "ca_office",
-  "cakitchen": "ca_kitchen"
+  "payroll book": "payroll",
+  "salary book": "payroll",
+  "hr payroll exp book": "payroll"
+};
+
+// 🎯 FIX (Bug 2): Full 5-Book Transfer Target Map (Aligned with config.js)
+const TRANSFER_TARGET_MAP = {
+  "bank": "bank",
+  "bank book": "bank",
+  "main bank book": "bank",
+  "cash": "cash",
+  "cash book": "cash",
+  "main cash book": "cash",
+  "office": "office",
+  "office book": "office",
+  "office exp book": "office",
+  "office expense book": "office",
+  "kitchen": "kitchen",
+  "kitchen book": "kitchen",
+  "kitchen exp book": "kitchen",
+  "kitchen expense book": "kitchen",
+  "payroll": "payroll",
+  "payroll book": "payroll",
+  "salary book": "payroll",
+  "hr payroll exp book": "payroll"
 };
 
 function getTableName(rawBook) {
@@ -44,12 +70,85 @@ function getTableName(rawBook) {
   return BOOK_TABLE_MAP[key] || "office";
 }
 
+function resolveTransferTargetTable(rawBook) {
+  if (!rawBook) return null;
+  const key = String(rawBook).trim().toLowerCase();
+  return TRANSFER_TARGET_MAP[key] || null;
+}
+
 function getTablePrefix(tableName) {
   switch (tableName) {
+    case 'bank': return 'BNK';
+    case 'cash': return 'CAH';
     case 'kitchen': return 'KIT';
     case 'payroll': return 'SAL';
     default: return 'OFF';
   }
+}
+
+function getBookTitle(tableName) {
+  switch (tableName) {
+    case 'bank': return 'Main Bank Book';
+    case 'cash': return 'Main Cash Book';
+    case 'office': return 'Office Exp Book';
+    case 'kitchen': return 'Kitchen Exp Book';
+    case 'payroll': return 'HR Payroll Exp Book';
+    default: return tableName;
+  }
+}
+
+/**
+ * 💡 FIX (Bug 2): Target Transfer Statement Factory for Expense Books (Mirrors handlers-bank-cash.js)
+ */
+async function createLinkedTransferStatement(
+  db, body, sourceDebit, sourceCredit, sourceTable, targetTable,
+  entryDate, my, normFy, createdBy, transferUid, preservedMeta = null
+) {
+  const targetDebit = sourceCredit;
+  const targetCredit = sourceDebit;
+
+  const targetPrefix = getTablePrefix(targetTable);
+  const targetVrNo = preservedMeta?.vrNo || await generateVoucherNo(db, targetTable, targetPrefix, entryDate);
+  const targetNo = preservedMeta?.no ? parseInt(preservedMeta.no, 10) : await generateFyNo(db, targetTable, normFy);
+  const sourceBookTitle = getBookTitle(sourceTable);
+  const targetBookTitle = getBookTitle(targetTable);
+  const targetDesc = `[Transfer from ${sourceBookTitle}] ${body.description || ''}`.trim();
+  const targetMethod = body.method || (targetTable === 'bank' ? 'Bank' : 'Cash');
+
+  let stmt;
+  if (targetTable === 'office') {
+    stmt = db.prepare(`
+      INSERT INTO office (
+        no, date, category, description, unit, unit_price, method, debit, credit, balances, liabilities, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid, is_locked
+      ) VALUES (?, ?, 'Transfer', ?, 0, 0, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, datetime('now'), ?, 1)
+    `).bind(
+      targetNo, entryDate, targetDesc, targetMethod,
+      targetDebit, targetCredit, sourceBookTitle, targetVrNo, my, normFy,
+      targetBookTitle, createdBy, transferUid
+    );
+  } else if (targetTable === 'payroll') {
+    stmt = db.prepare(`
+      INSERT INTO payroll (
+        no, date, category, staff_id, description, method, debit, credit, balances, unpaid_bonus, unpaid_fund, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid, is_locked
+      ) VALUES (?, ?, 'Transfer', 'Normal', ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, datetime('now'), ?, 1)
+    `).bind(
+      targetNo, entryDate, targetDesc, targetMethod,
+      targetDebit, targetCredit, sourceBookTitle, targetVrNo, my, normFy,
+      targetBookTitle, createdBy, transferUid
+    );
+  } else {
+    stmt = db.prepare(`
+      INSERT INTO ${targetTable} (
+        no, date, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid, is_locked
+      ) VALUES (?, ?, 'Transfer', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, datetime('now'), ?, 1)
+    `).bind(
+      targetNo, entryDate, targetDesc, targetMethod,
+      targetDebit, targetCredit, sourceBookTitle, targetVrNo, my, normFy,
+      targetBookTitle, createdBy, transferUid
+    );
+  }
+
+  return { stmt, targetNo };
 }
 
 /**
@@ -98,42 +197,81 @@ async function readExpenseMetaStats(db, tableName, isAllFy, activeFy) {
 }
 
 function extractProductId(body = {}, description = '', fallbackId = null) {
-  if (body.id) return String(body.id).trim();
-  if (body.productId) return String(body.productId).trim();
-  if (body.product_id) return String(body.product_id).trim();
+  // 🎯 FIX: NEVER treat a DB row's primary key (`existing.id` from office table) as a Product ID!
+  if (body && body.productId) return String(body.productId).trim();
+  if (body && body.product_id) return String(body.product_id).trim();
+  const isDbLedgerRow = Boolean(body && ('uniqueid' in body || 'no' in body || 'book_name' in body));
+  if (!isDbLedgerRow && body && body.id) return String(body.id).trim();
 
   if (description) {
     const str = String(description).trim();
-    const match = str.match(/PID\s*(\d+)/i);
+    const match = str.match(/PID\s*0*(\d+)/i);
     if (match && match[1]) return `PID ${match[1].padStart(3, '0')}`;
     const numMatch = str.match(/^(\d+)\s/);
-    if (numMatch && numMatch[1]) return numMatch[1];
+    if (numMatch && numMatch[1]) return `PID ${numMatch[1].padStart(3, '0')}`;
   }
 
   return fallbackId ? String(fallbackId).trim() : null;
 }
 
-async function syncUniformStock(db, productId, unitDelta) {
-  if (!productId || unitDelta === 0) return;
+/**
+ * 🚀 D1 QUOTA-SHIELD: Pure 1-Row Index Seeks (Zero `OR` Full Table Scan!)
+ */
+async function lookupUniformProduct(db, productId) {
+  if (!productId) return null;
+  const rawPid = String(productId).trim();
+  if (!rawPid) return null;
+
+  const cleanNum = rawPid.replace(/^PID\s*/i, '').trim();
+  const isNumericCode = /^\d+$/.test(cleanNum);
+  const formattedPid = isNumericCode ? `PID ${cleanNum.padStart(3, '0')}` : rawPid;
+  const cols = `id, product_id, opening_stock, selling_unit, unit_price, selling_price`;
+
+  // 1. Primary Seek via `idx_uniform_product_id` (99.9% hit in 1 row read!)
+  let item = (formattedPid !== rawPid)
+    ? await db.prepare(`SELECT ${cols} FROM uniform_ledger WHERE product_id IN (?, ?) LIMIT 1`).bind(formattedPid, rawPid).first()
+    : await db.prepare(`SELECT ${cols} FROM uniform_ledger WHERE product_id = ? LIMIT 1`).bind(rawPid).first();
+
+  if (item) return item;
+
+  // 2. Fallback Seek via `uniqueid` UNIQUE index (if rawPid is a UNI_* key)
+  if (rawPid.startsWith('UNI_')) {
+    item = await db.prepare(`SELECT ${cols} FROM uniform_ledger WHERE uniqueid = ? LIMIT 1`).bind(rawPid).first();
+    if (item) return item;
+  }
+
+  // 3. Fallback Seek via PRIMARY KEY `id` (only if explicitly numeric)
+  if (isNumericCode) {
+    const numId = parseInt(cleanNum, 10);
+    if (numId > 0) {
+      item = await db.prepare(`SELECT ${cols} FROM uniform_ledger WHERE id = ? LIMIT 1`).bind(numId).first();
+    }
+  }
+
+  return item || null;
+}
+
+function computeUniformProfitFromItem(uniItem, unit, inputUnitPrice, fallbackProfit = 0) {
+  if (!unit || unit <= 0) return 0;
+  if (uniItem) {
+    const costPrice = (inputUnitPrice && inputUnitPrice > 0) ? inputUnitPrice : parseFloat(uniItem.unit_price || 0);
+    const sellingPrice = parseFloat(uniItem.selling_price || 0);
+    return Math.round(Math.max(0, unit * (sellingPrice - costPrice)) * 100) / 100;
+  }
+  return Math.round(Math.max(0, parseFloat(fallbackProfit || 0)) * 100) / 100;
+}
+
+async function syncUniformStock(db, productId, unitDelta, preloadedItem = null) {
+  if ((!productId && !preloadedItem) || !unitDelta || unitDelta === 0) return;
   try {
-    const rawPid = String(productId).trim();
-    const cleanNum = rawPid.replace(/^PID\s*/i, '').trim();
-    const formattedPid = `PID ${cleanNum.padStart(3, '0')}`;
-    const numId = parseInt(cleanNum, 10) || 0;
-
-    const item = await db.prepare(`
-      SELECT id, opening_stock, selling_unit, unit_price FROM uniform_ledger 
-      WHERE product_id = ? OR product_id = ? OR id = ? OR uniqueid = ? 
-      LIMIT 1
-    `).bind(formattedPid, rawPid, numId, rawPid).first();
-
+    const item = preloadedItem || await lookupUniformProduct(db, productId);
     if (item) {
       const openStock = parseFloat(item.opening_stock || 0);
       const currentSellingUnit = parseFloat(item.selling_unit || 0);
-      const newSellingUnit = Math.max(0, currentSellingUnit + unitDelta);
-      const newCurrentQty = Math.max(0, openStock - newSellingUnit);
+      const newSellingUnit = Math.max(0, Math.round((currentSellingUnit + unitDelta) * 100) / 100);
+      const newCurrentQty = Math.max(0, Math.round((openStock - newSellingUnit) * 100) / 100);
       const unitPrice = parseFloat(item.unit_price || 0);
-      const newStockVal = newCurrentQty * unitPrice;
+      const newStockVal = Math.round((newCurrentQty * unitPrice) * 100) / 100;
 
       await db.prepare(`
         UPDATE uniform_ledger SET 
@@ -275,6 +413,13 @@ export async function saveExpenseEntry(db, session, body) {
   try {
     const rawBook = body.bookName || body.book || "office";
     const tableName = getTableName(rawBook);
+
+    // 🎯 FIX (Bug 5): Delegate Payroll creation strictly to `saveHrPayrollForm`
+    // (Enforces locked salary/bonus/fund & atomic `staff_fulltime` accrual sync!)
+    if (tableName === 'payroll') {
+      return await saveHrPayrollForm(db, session, body);
+    }
+
     const createdBy = session?.name || body.createdBy || "Admin";
 
     const entryDate = getMyanmarDateString(body.date);
@@ -326,27 +471,6 @@ export async function saveExpenseEntry(db, session, body) {
           body.method || 'Cash', debit, credit, body.transfer || '',
           vrNo, my, fy, rawBook, createdBy, uniqueid
         ).run();
-      } else if (tableName === 'payroll') {
-        const staffIdStr = String(body.staffId || '').trim();
-        const isNonStaffCategory = ['Bank Interest', 'Other', 'Opening', 'Closing', 'Transfer'].includes(body.category);
-        let dbStaffId = 'Normal';
-        if (!isNonStaffCategory && staffIdStr && staffIdStr.toLowerCase() !== 'normal') {
-          const numMatch = staffIdStr.match(/\d+/);
-          const targetStaffId = numMatch ? parseInt(numMatch[0], 10) : null;
-          const isPartTime = String(body.category || '').toLowerCase().includes('part time');
-          const prefix = isPartTime ? 'PID' : 'FID';
-          dbStaffId = targetStaffId ? `${prefix} ${String(targetStaffId).padStart(3, '0')}` : staffIdStr;
-        }
-
-        await db.prepare(`
-          INSERT OR REPLACE INTO payroll (
-            no, date, category, staff_id, description, method, debit, credit, balances, unpaid_bonus, unpaid_fund, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?)
-        `).bind(
-          newNo, entryDate, body.category || 'Full Time Salary', dbStaffId, body.description || '',
-          body.method || 'Cash', debit, credit, parseFloat(body.unpaidBonus || 0), parseFloat(body.unpaidFund || 0),
-          body.transfer || '', vrNo, my, fy, rawBook, createdBy, uniqueid
-        ).run();
       } else {
         await db.prepare(`
           INSERT OR REPLACE INTO office (
@@ -382,29 +506,6 @@ export async function saveExpenseEntry(db, session, body) {
           vrNo, my, fy, rawBook, createdBy, uniqueid
         )
       );
-    } else if (tableName === 'payroll') {
-      const staffIdStr = String(body.staffId || '').trim();
-      const isNonStaffCategory = ['Bank Interest', 'Other', 'Opening', 'Closing', 'Transfer'].includes(body.category);
-      let dbStaffId = 'Normal';
-      if (!isNonStaffCategory && staffIdStr && staffIdStr.toLowerCase() !== 'normal') {
-        const numMatch = staffIdStr.match(/\d+/);
-        const targetStaffId = numMatch ? parseInt(numMatch[0], 10) : null;
-        const isPartTime = String(body.category || '').toLowerCase().includes('part time');
-        const prefix = isPartTime ? 'PID' : 'FID';
-        dbStaffId = targetStaffId ? `${prefix} ${String(targetStaffId).padStart(3, '0')}` : staffIdStr;
-      }
-
-      batchStatements.push(
-        db.prepare(`
-          INSERT INTO payroll (
-            no, date, category, staff_id, description, method, debit, credit, balances, unpaid_bonus, unpaid_fund, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?)
-        `).bind(
-          newNo, entryDate, body.category || 'Full Time Salary', dbStaffId, body.description || '',
-          body.method || 'Cash', debit, credit, parseFloat(body.unpaidBonus || 0), parseFloat(body.unpaidFund || 0),
-          body.transfer || '', vrNo, my, fy, rawBook, createdBy, uniqueid
-        )
-      );
     } else {
       batchStatements.push(
         db.prepare(`
@@ -419,10 +520,16 @@ export async function saveExpenseEntry(db, session, body) {
       );
     }
 
+    // 🎯 FIX (Bug 3): Separate Uniform SALE (`debit > 0, credit === 0`) from PURCHASE (`credit > 0`)
     const isUniform = (tableName === 'office') && (body.category === "Advance Uniform" || body.category === "Advance Unifrom");
+    const isUniformSale = isUniform && debit > 0 && credit === 0;
     const method = String(body.method || 'Cash').toLowerCase();
-    const profit = parseFloat(body.profit || 0);
-    const costDebit = parseFloat(body.debit || 0);
+    const targetPid = isUniform ? extractProductId(body, body.description, null) : null;
+    const uniformItem = (isUniformSale && targetPid) ? await lookupUniformProduct(db, targetPid) : null;
+    const profit = isUniformSale
+      ? computeUniformProfitFromItem(uniformItem, unit, unitPrice, body.profit)
+      : 0;
+    const costDebit = debit;
     const totalCashierIncome = profit;
 
     const mainTable = (method === 'bank') ? 'bank' : 'cash';
@@ -432,7 +539,7 @@ export async function saveExpenseEntry(db, session, body) {
     let caOffInsertedNo = null;
 
     if (isUniform) {
-      if (profit > 0) {
+      if (isUniformSale && profit > 0) {
         const mainPrefix = (method === 'bank') ? 'BNK' : 'CAH';
         const mainVrNo = await generateVoucherNo(db, mainTable, mainPrefix, entryDate);
         const mainNo = await generateFyNo(db, mainTable, fy);
@@ -452,7 +559,7 @@ export async function saveExpenseEntry(db, session, body) {
         );
       }
 
-      if (totalCashierIncome > 0) {
+      if (isUniformSale && totalCashierIncome > 0) {
         const caPrefix = (method === 'bank') ? 'CAB' : 'CAC';
         const caVrNo = await generateVoucherNo(db, caTable, caPrefix, entryDate);
         const caNo = await generateFyNo(db, caTable, fy);
@@ -492,20 +599,35 @@ export async function saveExpenseEntry(db, session, body) {
       }
     }
 
-    await db.batch(batchStatements);
+    // 🎯 FIX (Bug 2): Auto-post linked Transfer (`TRANS_${uniqueid}`) to Destination Book
+    const isTransfer = String(body.category || '').trim() === 'Transfer' && Boolean(String(body.transfer || '').trim());
+    const transferTargetTable = isTransfer ? resolveTransferTargetTable(body.transfer) : null;
+    let transferInsertedNo = null;
 
-    if (isUniform) {
-      const targetPid = extractProductId(body, body.description, null);
-      if (targetPid && unit > 0) {
-        await syncUniformStock(db, targetPid, unit);
-      }
+    if (isTransfer && transferTargetTable && transferTargetTable !== tableName) {
+      const transferUid = `TRANS_${uniqueid}`;
+      const built = await createLinkedTransferStatement(
+        db, body, debit, credit, tableName, transferTargetTable, entryDate, my, fy, createdBy, transferUid
+      );
+      batchStatements.push(built.stmt);
+      transferInsertedNo = built.targetNo;
     }
 
-    // ⚡ Exact `{ fromNo }` Incremental Recalc (Touches ONLY 1 row per affected table!)
+    await db.batch(batchStatements);
+
+    // 🎯 FIX (Bug 3): Only decrease stock (`selling_unit += unit`) on Uniform SALES, never Purchases!
+    if (isUniformSale && (uniformItem || targetPid) && unit > 0) {
+      await syncUniformStock(db, targetPid, unit, uniformItem);
+    }
+
+    // ⚡ Exact `{ fromNo }` Incremental Recalc
     await recalculateLedgerBalances(db, tableName, fy, entryDate, { fromNo: newNo });
     if (mainInsertedNo) await recalculateLedgerBalances(db, mainTable, fy, entryDate, { fromNo: mainInsertedNo });
     if (caInsertedNo) await recalculateLedgerBalances(db, caTable, fy, entryDate, { fromNo: caInsertedNo });
     if (caOffInsertedNo) await recalculateLedgerBalances(db, 'ca_office', fy, entryDate, { fromNo: caOffInsertedNo });
+    if (transferTargetTable && transferTargetTable !== tableName && transferInsertedNo) {
+      await recalculateLedgerBalances(db, transferTargetTable, fy, entryDate, { fromNo: transferInsertedNo });
+    }
 
     return {
       success: true,
@@ -532,11 +654,11 @@ export async function updateExpenseEntry(db, session, body) {
 
     let existingQuery = '';
     if (tableName === 'payroll') {
-      existingQuery = `SELECT no, fy, date, category, staff_id, description, credit, unpaid_bonus, unpaid_fund, id, is_locked, uniqueid FROM payroll WHERE uniqueid = ?`;
+      existingQuery = `SELECT no, fy, date, category, staff_id, description, debit, credit, unpaid_bonus, unpaid_fund, id, transfer, is_locked, uniqueid FROM payroll WHERE uniqueid = ?`;
     } else if (tableName === 'office') {
-      existingQuery = `SELECT no, fy, date, unit, description, id, category, is_locked, uniqueid FROM office WHERE uniqueid = ?`;
+      existingQuery = `SELECT no, fy, date, unit, description, id, category, debit, credit, transfer, is_locked, uniqueid FROM office WHERE uniqueid = ?`;
     } else {
-      existingQuery = `SELECT no, fy, date, description, id, category, is_locked, uniqueid FROM kitchen WHERE uniqueid = ?`;
+      existingQuery = `SELECT no, fy, date, description, id, category, transfer, is_locked, uniqueid FROM kitchen WHERE uniqueid = ?`;
     }
 
     const existing = await db.prepare(existingQuery).bind(uniqueid).first();
@@ -548,28 +670,32 @@ export async function updateExpenseEntry(db, session, body) {
     }
 
     const uid = String(existing.uniqueid || '');
-    const isAutoLocked = Boolean(existing.is_locked) ||
+    const isLinkedFromAnotherBook =
       uid.startsWith('TRANS_') ||
       uid.startsWith('UNIPROFIT_') ||
       uid.startsWith('UNICASHIER_') ||
       uid.startsWith('DAILY_INC_') ||
       uid.startsWith('INCMAIN_');
 
-    const isPrivilegedAdmin = ['Owner', 'Admin', 'Finance', 'Accountant'].includes(session?.role || '');
-    if (isAutoLocked && !isPrivilegedAdmin) {
+    if (isLinkedFromAnotherBook) {
       return {
         success: false,
-        message: "ဤစာရင်းသည် စနစ်မှ အလိုအလျောက် သို့မဟုတ် အခြားစာအုပ်မှ ချိတ်ဆက်ထားသော စာရင်းဖြစ်သဖြင့် မူရင်းစာအုပ်မှသာ ပြင်ဆင်နိုင်ပါသည်။"
+        message: "ဤစာရင်းသည် အခြားစာအုပ်မှ လွှဲပြောင်း/ချိတ်ဆက်ထားသော စာရင်းဖြစ်သဖြင့် မူရင်းလွှဲပေးသည့် စာအုပ်မှသာ ပြင်ဆင်နိုင်ပါသည်။"
       };
+    }
+    const isPrivilegedAdmin = ['Owner', 'Admin', 'Finance', 'Accountant'].includes(session?.role || '');
+    if (Boolean(existing.is_locked) && !isPrivilegedAdmin) {
+      return { success: false, message: "ဤစာရင်းသည် Lock ချထားသော စာရင်းဖြစ်သဖြင့် ပြင်ဆင်ခွင့် မရှိပါ။" };
     }
 
     const oldNo = existing.no ? parseInt(existing.no, 10) : null;
     const oldFy = existing.fy ? normalizeFyStr(existing.fy) : null;
     const oldDate = existing.date || '9999-12-31';
     const oldUnit = parseFloat(existing.unit || 0);
-    const oldPid = extractProductId(existing, existing.description, null);
+    const oldPid = extractProductId({}, existing.description, null);
 
     const wasUniform = (tableName === 'office') && (existing.category === "Advance Uniform" || existing.category === "Advance Unifrom");
+    const wasUniformSale = wasUniform && parseFloat(existing.debit || 0) > 0 && parseFloat(existing.credit || 0) === 0;
     const isUniform = (tableName === 'office') && (body.category === "Advance Uniform" || body.category === "Advance Unifrom");
 
     const entryDate = getMyanmarDateString(body.date || existing.date);
@@ -588,21 +714,29 @@ export async function updateExpenseEntry(db, session, body) {
     const unitPrice = parseFloat(body.unitPrice || 0);
     const liabilities = parseAccountingNum(body.liabilities);
 
+    const isUniformSale = isUniform && debit > 0 && credit === 0;
     const method = String(body.method || 'Cash').toLowerCase();
-    const profit = parseFloat(body.profit || 0);
-    const costDebit = parseFloat(body.debit || 0);
+    const targetPid = isUniform ? extractProductId(body, body.description, null) : null;
+    const profit = isUniformSale
+      ? await computeServerUniformProfit(db, targetPid, unit, unitPrice, body.profit)
+      : 0;
+    const costDebit = debit;
     const totalCashierIncome = profit;
 
     const profitUid = `UNIPROFIT_${uniqueid}`;
     const cashierUid = `UNICASHIER_${uniqueid}`;
     const caOfficeUid = `UNICASHIER_OFF_${uniqueid}`;
+    const transferUid = `TRANS_${uniqueid}`;
     const mainTable = (method === 'bank') ? 'bank' : 'cash';
     const caTable = (method === 'bank') ? 'ca_bank' : 'ca_cash';
     const createdBy = session?.name || 'Admin';
 
+    const isTransfer = String(body.category || '').trim() === 'Transfer' && Boolean(String(body.transfer || '').trim());
+    const transferTargetTable = isTransfer ? resolveTransferTargetTable(body.transfer) : null;
+
     const batchStatements = [];
 
-    // 🛡️ Targeted Inspection of Uniform Linked Rows (Deletes & Recalculates ONLY tables that actually hold rows!)
+    // 🛡️ Targeted Inspection of Uniform Linked Rows
     const deletedUniRows = new Map(); // tbl -> { no, fy }
     let exMainMeta = null;
     let exCaMeta = null;
@@ -632,6 +766,34 @@ export async function updateExpenseEntry(db, session, body) {
             if (t.tbl === mainTable) exMainMeta = { no: (rFy === fy) ? rNo : null, vrNo: row.vr_no || null };
             if (t.tbl === caTable) exCaMeta = { no: (rFy === fy) ? rNo : null, vrNo: row.vr_no || null };
             if (t.tbl === 'ca_office') exCaOffMeta = { no: (rFy === fy) ? rNo : null, vrNo: row.vr_no || null };
+          }
+        }
+      });
+    }
+
+    // 🛡️ FIX (Bug 2): Inspect existing linked Transfer rows (Preserves `no` & `vr_no` on Edit!)
+    const deletedTransferTables = new Map(); // tbl -> { no, fy }
+    let preservedTransferMeta = null;
+
+    if (existing.transfer || isTransfer) {
+      const transTables = ['bank', 'cash', 'office', 'kitchen', 'payroll'];
+      const transChecks = await db.batch(
+        transTables.map(tbl => db.prepare(`SELECT no, vr_no, fy FROM ${tbl} WHERE uniqueid = ?`).bind(transferUid))
+      );
+      transChecks.forEach((res, idx) => {
+        const row = res?.results?.[0];
+        if (row) {
+          const tbl = transTables[idx];
+          const rFy = row.fy ? normalizeFyStr(row.fy) : (oldFy || fy);
+          const rNo = row.no ? parseInt(row.no, 10) : null;
+          deletedTransferTables.set(tbl, { no: rNo, fy: rFy });
+          batchStatements.push(db.prepare(`DELETE FROM ${tbl} WHERE uniqueid = ?`).bind(transferUid));
+
+          if (transferTargetTable && tbl === transferTargetTable) {
+            preservedTransferMeta = {
+              no: (rFy === fy) ? rNo : null,
+              vrNo: row.vr_no || null
+            };
           }
         }
       });
@@ -848,7 +1010,7 @@ export async function updateExpenseEntry(db, session, body) {
     const insertedUniTables = new Map(); // tbl -> no
 
     if (isUniform) {
-      if (profit > 0) {
+      if (isUniformSale && profit > 0) {
         const mainPrefix = (method === 'bank') ? 'BNK' : 'CAH';
         const mainVrNo = exMainMeta?.vrNo || await generateVoucherNo(db, mainTable, mainPrefix, entryDate);
         const mainNo = exMainMeta?.no || await generateFyNo(db, mainTable, fy);
@@ -867,7 +1029,7 @@ export async function updateExpenseEntry(db, session, body) {
         );
       }
 
-      if (totalCashierIncome > 0) {
+      if (isUniformSale && totalCashierIncome > 0) {
         const caPrefix = (method === 'bank') ? 'CAB' : 'CAC';
         const caVrNo = exCaMeta?.vrNo || await generateVoucherNo(db, caTable, caPrefix, entryDate);
         const caNo = exCaMeta?.no || await generateFyNo(db, caTable, fy);
@@ -905,15 +1067,31 @@ export async function updateExpenseEntry(db, session, body) {
       }
     }
 
+    // 🎯 FIX (Bug 2): Re-insert updated linked Transfer row in Destination Book
+    let transferInsertedNo = null;
+    if (isTransfer && transferTargetTable && transferTargetTable !== tableName) {
+      const built = await createLinkedTransferStatement(
+        db, body, debit, credit, tableName, transferTargetTable,
+        entryDate, my, fy, createdBy, transferUid, preservedTransferMeta
+      );
+      batchStatements.push(built.stmt);
+      transferInsertedNo = built.targetNo;
+    }
+
     await db.batch(batchStatements);
 
-    if (wasUniform && oldPid && oldUnit > 0) {
-      await syncUniformStock(db, oldPid, -oldUnit);
-    }
-    if (isUniform) {
-      const targetPid = extractProductId(body, body.description, null);
-      if (targetPid && unit > 0) {
-        await syncUniformStock(db, targetPid, unit);
+    // 🎯 FIX: Same product Edit -> Single Net Delta update (1 write instead of 2 + zero clamping loss!)
+    if (wasUniformSale && isUniformSale && oldPid && targetPid && oldPid.toUpperCase() === targetPid.toUpperCase()) {
+      const netUnitDelta = Math.round((unit - oldUnit) * 100) / 100;
+      if (netUnitDelta !== 0) {
+        await syncUniformStock(db, targetPid, netUnitDelta, uniformItem);
+      }
+    } else {
+      if (wasUniformSale && oldPid && oldUnit > 0) {
+        await syncUniformStock(db, oldPid, -oldUnit);
+      }
+      if (isUniformSale && (uniformItem || targetPid) && unit > 0) {
+        await syncUniformStock(db, targetPid, unit, uniformItem);
       }
     }
 
@@ -923,12 +1101,24 @@ export async function updateExpenseEntry(db, session, body) {
       await recalculateLedgerBalances(db, tableName, oldFy, oldDate, oldNo ? { fromNo: oldNo + 1 } : {});
     }
 
-    // ⚡ Targeted Recalc for ONLY Uniform-Affected Books (Zero wasted recalculations!)
+    // ⚡ Targeted Recalc for Uniform-Affected Books
     for (const [tbl, insNo] of insertedUniTables.entries()) {
       await recalculateLedgerBalances(db, tbl, fy, recalcDate, insNo ? { fromNo: insNo } : {});
     }
     for (const [delTbl, meta] of deletedUniRows.entries()) {
       if (!insertedUniTables.has(delTbl) || meta.fy !== fy) {
+        const nextNo = (meta.no && meta.no > 0) ? meta.no + 1 : null;
+        await recalculateLedgerBalances(db, delTbl, meta.fy, oldDate, nextNo ? { fromNo: nextNo } : {});
+      }
+    }
+
+    // ⚡ Targeted Recalc for Active & Previously-Linked Transfer Books
+    if (transferTargetTable && transferTargetTable !== tableName && transferInsertedNo) {
+      await recalculateLedgerBalances(db, transferTargetTable, fy, recalcDate, { fromNo: transferInsertedNo });
+    }
+    for (const [delTbl, meta] of deletedTransferTables.entries()) {
+      if (delTbl === tableName) continue;
+      if (delTbl !== transferTargetTable || meta.fy !== fy) {
         const nextNo = (meta.no && meta.no > 0) ? meta.no + 1 : null;
         await recalculateLedgerBalances(db, delTbl, meta.fy, oldDate, nextNo ? { fromNo: nextNo } : {});
       }
@@ -956,7 +1146,7 @@ export async function deleteExpenseEntry(db, session, body) {
     if (tableName === 'payroll') {
       existingQuery = `SELECT no, fy, date, category, staff_id, description, debit, credit, unpaid_bonus, unpaid_fund, id, transfer, is_locked, uniqueid FROM payroll WHERE uniqueid = ?`;
     } else if (tableName === 'office') {
-      existingQuery = `SELECT no, fy, date, category, unit, description, id, transfer, is_locked, uniqueid FROM office WHERE uniqueid = ?`;
+      existingQuery = `SELECT no, fy, date, category, unit, debit, credit, description, id, transfer, is_locked, uniqueid FROM office WHERE uniqueid = ?`;
     } else {
       existingQuery = `SELECT no, fy, date, category, description, id, transfer, is_locked, uniqueid FROM kitchen WHERE uniqueid = ?`;
     }
@@ -1011,6 +1201,7 @@ export async function deleteExpenseEntry(db, session, body) {
     };
 
     const wasUniform = (tableName === 'office') && (existing.category === "Advance Uniform" || existing.category === "Advance Unifrom");
+    const wasUniformSale = wasUniform && parseFloat(existing.debit || 0) > 0 && parseFloat(existing.credit || 0) === 0;
 
     if (wasUniform) {
       const uniTargets = [
@@ -1101,9 +1292,9 @@ export async function deleteExpenseEntry(db, session, body) {
 
     await db.batch(batchStatements);
 
-    if (wasUniform) {
+    if (wasUniformSale) {
       const oldUnit = parseFloat(existing.unit || 0);
-      const oldPid = extractProductId(existing, existing.description, null);
+      const oldPid = extractProductId({}, existing.description, null);
       if (oldPid && oldUnit > 0) {
         await syncUniformStock(db, oldPid, -oldUnit);
       }

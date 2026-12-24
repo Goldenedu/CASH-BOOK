@@ -1003,6 +1003,49 @@ export async function getStudentMoneySummary(db, body) {
 }
 
 /**
+ * 🛡️ FIX (Bug 4): Rollover & PM Cashier Balance Verification Helpers
+ */
+async function isStudentCarriedToNextFy(db, cleanFy, studentId) {
+  const fyStartYr = parseInt(String(cleanFy || '').split('-')[0], 10);
+  const currentStartYr = parseInt(String(getCurrentAcademicYear()).split('-')[0], 10);
+  if (isNaN(fyStartYr) || isNaN(currentStartYr) || fyStartYr >= currentStartYr || !studentId || studentId <= 0) {
+    return null; // 🚀 Current/Future FY cannot have next-FY rollover yet -> 0 D1 Reads!
+  }
+  const nextCleanFy = `${fyStartYr + 1}-${fyStartYr + 2}`;
+  const nextFyShort = getFyShortCode(nextCleanFy);
+  const carriedRow = await db.prepare(
+    `SELECT 1 as ok FROM student_money WHERE fy = ? AND uniqueid = ? LIMIT 1`
+  ).bind(nextCleanFy, `STM_OPEN_${nextFyShort}_STU_${studentId}`).first();
+  return carriedRow ? nextCleanFy : null;
+}
+
+async function isCashierCarriedToNextFy(db, cleanFy, respPerson) {
+  const fyStartYr = parseInt(String(cleanFy || '').split('-')[0], 10);
+  const currentStartYr = parseInt(String(getCurrentAcademicYear()).split('-')[0], 10);
+  if (isNaN(fyStartYr) || isNaN(currentStartYr) || fyStartYr >= currentStartYr || !respPerson) {
+    return null; // 🚀 Current/Future FY -> 0 D1 Reads!
+  }
+  const nextCleanFy = `${fyStartYr + 1}-${fyStartYr + 2}`;
+  const nextFyShort = getFyShortCode(nextCleanFy);
+  const code = String(respPerson).includes('2') ? 'C2' : 'C1';
+  const carriedRow = await db.prepare(
+    `SELECT 1 as ok FROM pm_cashier_book WHERE fy = ? AND uniqueid = ? LIMIT 1`
+  ).bind(`FY ${nextCleanFy}`, `PMC_OPEN_${nextFyShort}_${code}`).first();
+  return carriedRow ? nextCleanFy : null;
+}
+
+async function getPmCashierCurrentBalanceFast(db, pmFy, respPerson) {
+  const cashierMeta = await readLedgerMetaRow(db, `pm_cashier_book:${respPerson}`, pmFy);
+  if (cashierMeta.found) {
+    return Math.round((cashierMeta.totalDebit - cashierMeta.totalCredit) * 100) / 100;
+  }
+  const fallbackPm = await db.prepare(
+    `SELECT COALESCE(SUM(debit - credit), 0) as bal FROM pm_cashier_book WHERE fy = ? AND responsibility_person = ?`
+  ).bind(pmFy, respPerson).first();
+  return Math.round(parseFloat(fallbackPm?.bal || 0) * 100) / 100;
+}
+
+/**
  * 💡 Save / Update Student Money Entry (100% Atomic Validation-First Batch + Security & Negative-Balance Guards)
  */
 export async function saveStudentMoneyEntry(db, session, body) {
@@ -1051,7 +1094,9 @@ export async function saveStudentMoneyEntry(db, session, body) {
     let oldPmcDate = null;
     let oldPmcFy = null;
     let oldPmcNo = null;
+    let oldPmcResp = null;
     let oldPmcDebit = 0;
+    let oldPmcCredit = 0;
 
     if (existingStm) {
       if (!body.isUpdate) {
@@ -1129,7 +1174,7 @@ export async function saveStudentMoneyEntry(db, session, body) {
       }
 
       const existingPmc = await db.prepare(
-        "SELECT id, no, vr_no, fy, date, debit FROM pm_cashier_book WHERE uniqueid IN (?, ?)"
+        "SELECT id, no, vr_no, fy, date, responsibility_person, debit, credit FROM pm_cashier_book WHERE uniqueid IN (?, ?)"
       ).bind(pmcUniqueId, stmUniqueId).first();
 
       if (existingPmc) {
@@ -1137,7 +1182,9 @@ export async function saveStudentMoneyEntry(db, session, body) {
         oldPmcDate = existingPmc.date || oldStmDate;
         oldPmcFy = existingPmc.fy ? normalizeFyStr(existingPmc.fy) : fy;
         oldPmcNo = existingPmc.no ? parseInt(existingPmc.no, 10) : null;
+        oldPmcResp = existingPmc.responsibility_person || 'Cashier 1';
         oldPmcDebit = parseFloat(existingPmc.debit || 0);
+        oldPmcCredit = parseFloat(existingPmc.credit || 0);
 
         const exPmcCleanFy = oldPmcFy.replace(/^FY\s*/i, '');
         if (exPmcCleanFy === cleanFy && oldPmcNo) {
@@ -1174,6 +1221,64 @@ export async function saveStudentMoneyEntry(db, session, body) {
           success: false,
           message: `ပြင်ဆင်ခွင့် မပြုပါ! မူလကျောင်းသား (ID ${oldStudentId}) သည် ဤအပ်ငွေထဲမှ အသုံးပြုပြီးဖြစ်သဖြင့် ပြောင်းလဲပါက လက်ကျန်ငွေ အနုတ် (${projectedOldStuBal.toLocaleString('en-US')} MMK) ဖြစ်သွားပါမည်။`
         };
+      }
+    }
+
+    // 🛡️ FIX (Bug 4A): Rollover Lock Guard — နှစ်သစ်သို့ Opening သယ်ယူပြီးသား နှစ်ဟောင်းစာရင်းများကို Deposit/Withdraw/Edit မလုပ်ရ
+    if (existingStm && oldStudentId && oldStudentId > 0) {
+      const oldCarriedFy = await isStudentCarriedToNextFy(db, oldStmCleanFy, oldStudentId);
+      if (oldCarriedFy) {
+        return {
+          success: false,
+          message: `ပြင်ဆင်ခွင့် မပြုပါ! ကျောင်းသား (ID ${oldStudentId}) ၏ (${oldStmCleanFy}) လက်ကျန်ကို (${oldCarriedFy}) သို့ Opening Balance သယ်ယူပြီးဖြစ်ပါသည်။`
+        };
+      }
+    }
+    if (!isTransfer && studentId && studentId > 0) {
+      const targetCarriedFy = await isStudentCarriedToNextFy(db, cleanFy, studentId);
+      if (targetCarriedFy) {
+        return {
+          success: false,
+          message: `သွင်းယူခွင့် မပြုပါ! ကျောင်းသား (ID ${studentId}) ၏ (${cleanFy}) လက်ကျန်ကို (${targetCarriedFy}) သို့ Opening Balance သယ်ယူပြီးဖြစ်ပါသည်။ (${targetCarriedFy}) တွင်သာ ဆောင်ရွက်ပါ။`
+        };
+      }
+    }
+    if (hadOldPmc && oldPmcFy) {
+      const oldPmcCleanFy = oldPmcFy.replace(/^FY\s*/i, '');
+      const oldPmcCarriedFy = await isCashierCarriedToNextFy(db, oldPmcCleanFy, oldPmcResp);
+      if (oldPmcCarriedFy) {
+        return {
+          success: false,
+          message: `ပြင်ဆင်ခွင့် မပြုပါ! ${oldPmcResp} ၏ (${oldPmcCleanFy}) လက်ကျန်အရင်းငွေကို (${oldPmcCarriedFy}) သို့ Opening Balance သယ်ယူပြီးဖြစ်ပါသည်။`
+        };
+      }
+    }
+    if (isTransfer) {
+      const newResp = body.responsibilityPerson || 'Cashier 1';
+      const newPmcCarriedFy = await isCashierCarriedToNextFy(db, cleanFy, newResp);
+      if (newPmcCarriedFy) {
+        return {
+          success: false,
+          message: `ငွေလွှဲခွင့် မပြုပါ! ${newResp} ၏ (${cleanFy}) လက်ကျန်အရင်းငွေကို (${newPmcCarriedFy}) သို့ Opening Balance သယ်ယူပြီးဖြစ်ပါသည်။ (${newPmcCarriedFy}) တွင်သာ လွှဲပြောင်းပါ။`
+        };
+      }
+    }
+
+    // 🛡️ FIX (Bug 4B): Updating/Reducing/Reassigning a Finance Transfer MUST NOT make old PM Cashier balance negative!
+    if (existingStm && hadOldPmc && oldPmcDebit > oldPmcCredit) {
+      const newRespPerson = body.responsibilityPerson || 'Cashier 1';
+      const isSamePmcScope = isTransfer && oldPmcFy === fy && oldPmcResp === newRespPerson;
+      if (!isSamePmcScope || credit < oldPmcDebit) {
+        const curOldCashierBal = await getPmCashierCurrentBalanceFast(db, oldPmcFy, oldPmcResp);
+        const projectedOldCashierBal = Math.round(
+          (curOldCashierBal - oldPmcDebit + oldPmcCredit + (isSamePmcScope ? credit : 0)) * 100
+        ) / 100;
+        if (projectedOldCashierBal < 0) {
+          return {
+            success: false,
+            message: `ပြင်ဆင်ခွင့် မပြုပါ! ${oldPmcResp} သည် ဤအရင်းငွေထဲမှ ကျောင်းသားများအား ထုတ်ပေးပြီးဖြစ်သဖြင့် ပြောင်းလဲပါက ငွေကိုင်လက်ကျန် အနုတ် (${projectedOldCashierBal.toLocaleString('en-US')} MMK) ဖြစ်သွားပါမည်။`
+          };
+        }
       }
     }
 
@@ -1340,7 +1445,7 @@ export async function deleteStudentMoneyEntry(db, session, body) {
     if (!uid) return { success: false, message: "Unique ID မပါဝင်ပါ။" };
 
     const existing = await db.prepare(
-      "SELECT no, fy, date, student_id, remark, created_by, uniqueid FROM student_money WHERE uniqueid = ?"
+      "SELECT no, fy, date, student_id, fyid, class, debit, credit, remark, created_by, uniqueid FROM student_money WHERE uniqueid = ?"
     ).bind(uid).first();
     if (!existing) return { success: false, message: "ဖျက်မည့် စာရင်း ရှာမတွေ့ပါ။" };
 
@@ -1349,10 +1454,18 @@ export async function deleteStudentMoneyEntry(db, session, body) {
       return { success: false, message: policy.message };
     }
 
-    const isFinanceTransfer = String(existing.remark || '').startsWith('[Finance Transfer]');
+    const exRemark = String(existing.remark || '');
+    const exCreatedBy = String(existing.created_by || '');
+    const exClass = String(existing.class || '');
+    const exFyid = String(existing.fyid || '').toUpperCase();
+    const exUid = String(existing.uniqueid || '');
+
+    const isFinanceTransfer = exRemark.startsWith('[Finance Transfer]');
     const isPmCashierTransaction = !isFinanceTransfer && (
-      String(existing.remark || '').includes('[PM Cashier') ||
-      String(existing.created_by || '').includes('PM Cashier')
+      exRemark.includes('[PM Cashier') ||
+      exCreatedBy.includes('PM Cashier') ||
+      exClass.includes('Vault Return') ||
+      exFyid === 'RETURN'
     );
 
     if (isPmCashierTransaction) {
@@ -1362,10 +1475,27 @@ export async function deleteStudentMoneyEntry(db, session, body) {
       };
     }
 
+    // 🛡️ FIX (Bug 4): Block deleting Canteen POS Sales from Student Money (Protects Stock & Day Closures/Settlements!)
+    const isCanteenPosTransaction =
+      exRemark.includes('[Canteen') ||
+      exRemark.includes('POS Sales') ||
+      exRemark.includes('Canteen POS') ||
+      exUid.startsWith('STM_CAN_') ||
+      exUid.startsWith('STM_POS_') ||
+      exUid.startsWith('POS_') ||
+      exUid.startsWith('CAN_');
+
+    if (isCanteenPosTransaction) {
+      return {
+        success: false,
+        message: "ဖျက်ခွင့် မရှိပါ! Canteen POS အရောင်းစာရင်းများကို Student Money စာအုပ်မှ တိုက်ရိုက်ဖျက်သိမ်းခွင့် မရှိပါ။"
+      };
+    }
+
     const isAutoOpeningRow =
-      String(existing.uniqueid || '').startsWith('STM_OPEN_') ||
-      String(existing.uniqueid || '').startsWith('PMC_OPEN_') ||
-      String(existing.remark || '').startsWith('[Opening Balance]');
+      exUid.startsWith('STM_OPEN_') ||
+      exUid.startsWith('PMC_OPEN_') ||
+      exRemark.startsWith('[Opening Balance]');
 
     if (isAutoOpeningRow) {
       return {
@@ -1374,23 +1504,75 @@ export async function deleteStudentMoneyEntry(db, session, body) {
       };
     }
 
+    const cleanFy = existing.fy ? String(existing.fy).replace(/^FY\s*/i, '') : getCurrentAcademicYear();
+    const exStuId = existing.student_id ? parseInt(existing.student_id, 10) : null;
+    const exDebit = parseFloat(existing.debit || 0);
+    const exCredit = parseFloat(existing.credit || 0);
+
+    // 🛡️ FIX (Bug 4): Rollover Lock & Student Wallet Overdraft Guard BEFORE deleting a Deposit
+    if (exStuId && exStuId > 0) {
+      const carriedNextFy = await isStudentCarriedToNextFy(db, cleanFy, exStuId);
+      if (carriedNextFy) {
+        return {
+          success: false,
+          message: `ဖျက်သိမ်းခွင့် မပြုပါ! ကျောင်းသား (ID ${exStuId}) ၏ (${cleanFy}) လက်ကျန်ငွေကို (${carriedNextFy}) သို့ Opening Balance သယ်ယူပြီးဖြစ်ပါသည်။`
+        };
+      }
+
+      if (exDebit > exCredit) {
+        const walletRes = await getStudentWalletBalance(db, { fy: cleanFy, studentId: exStuId });
+        const curStuBal = parseFloat(walletRes?.data?.netBalance || 0);
+        const projectedBal = Math.round((curStuBal - exDebit + exCredit) * 100) / 100;
+        if (projectedBal < 0) {
+          return {
+            success: false,
+            message: `ဖျက်သိမ်းခွင့် မပြုပါ! ကျောင်းသား (ID ${exStuId}) သည် ဤအပ်ငွေထဲမှ အသုံးပြုပြီးဖြစ်သဖြင့် ဖျက်လိုက်ပါက လက်ကျန်ငွေ အနုတ် (${projectedBal.toLocaleString('en-US')} MMK) ဖြစ်သွားပါမည်။`
+          };
+        }
+      }
+    }
+
     const coreId = uid.replace(/^(STM_|PMC_|CAN_|POS_|OFF_)+/i, '');
-    const cleanFy = existing.fy ? existing.fy.replace(/^FY\s*/i, '') : getCurrentAcademicYear();
-    const exactKeys = [uid, coreId, `STM_${coreId}`, `PMC_${coreId}`, `CAN_${coreId}`, `POS_${coreId}`, `OFF_${coreId}`];
+    const exactKeys = Array.from(new Set([uid, coreId, `STM_${coreId}`, `PMC_${coreId}`]));
     const placeholders = exactKeys.map(() => '?').join(',');
 
-    const [pmCheckRes, canCheckRes] = await db.batch([
-      db.prepare(`SELECT MIN(no) as minNo FROM pm_cashier_book WHERE uniqueid IN (${placeholders})`).bind(...exactKeys),
-      db.prepare(`SELECT MIN(no) as minNo FROM canteen_book WHERE uniqueid IN (${placeholders})`).bind(...exactKeys)
-    ]);
-    const pmMinNo = pmCheckRes?.results?.[0]?.minNo ? parseInt(pmCheckRes.results[0].minNo, 10) : null;
-    const canMinNo = canCheckRes?.results?.[0]?.minNo ? parseInt(canCheckRes.results[0].minNo, 10) : null;
+    // 🛡️ FIX (Bug 4): PM Cashier Negative-Balance & Rollover Guard BEFORE deleting linked Finance Transfer
+    const pmLinkedRes = await db.prepare(
+      `SELECT id, no, fy, responsibility_person, debit, credit FROM pm_cashier_book WHERE uniqueid IN (${placeholders})`
+    ).bind(...exactKeys).all();
+    const pmLinkedRows = pmLinkedRes?.results || [];
 
+    for (const pmRow of pmLinkedRows) {
+      const pmFy = pmRow.fy ? normalizeFyStr(pmRow.fy) : `FY ${cleanFy}`;
+      const pmCleanFy = pmFy.replace(/^FY\s*/i, '');
+      const pmResp = pmRow.responsibility_person || 'Cashier 1';
+      const pmDebit = parseFloat(pmRow.debit || 0);
+      const pmCredit = parseFloat(pmRow.credit || 0);
+
+      const carriedCashierFy = await isCashierCarriedToNextFy(db, pmCleanFy, pmResp);
+      if (carriedCashierFy) {
+        return {
+          success: false,
+          message: `ဖျက်သိမ်းခွင့် မပြုပါ! ${pmResp} ၏ (${pmCleanFy}) လက်ကျန်အရင်းငွေကို (${carriedCashierFy}) သို့ Opening Balance သယ်ယူပြီးဖြစ်ပါသည်။`
+        };
+      }
+
+      if (pmDebit > pmCredit) {
+        const curCashierBal = await getPmCashierCurrentBalanceFast(db, pmFy, pmResp);
+        const projectedCashierBal = Math.round((curCashierBal - pmDebit + pmCredit) * 100) / 100;
+        if (projectedCashierBal < 0) {
+          return {
+            success: false,
+            message: `ဖျက်သိမ်းခွင့် မပြုပါ! ${pmResp} သည် ဤအရင်းငွေထဲမှ ကျောင်းသားများအား ထုတ်ပေးပြီးဖြစ်သဖြင့် ဖျက်လိုက်ပါက ငွေကိုင်လက်ကျန် အနုတ် (${projectedCashierBal.toLocaleString('en-US')} MMK) ဖြစ်သွားပါမည်။`
+          };
+        }
+      }
+    }
+
+    // Atomic Delete ONLY from `student_money` & linked `pm_cashier_book`
     await db.batch([
       db.prepare(`DELETE FROM student_money WHERE uniqueid IN (${placeholders})`).bind(...exactKeys),
-      db.prepare(`DELETE FROM pm_cashier_book WHERE uniqueid IN (${placeholders})`).bind(...exactKeys),
-      db.prepare(`DELETE FROM canteen_book WHERE uniqueid IN (${placeholders})`).bind(...exactKeys),
-      db.prepare(`DELETE FROM pos_sales_orders WHERE uniqueid IN (${placeholders})`).bind(...exactKeys)
+      db.prepare(`DELETE FROM pm_cashier_book WHERE uniqueid IN (${placeholders})`).bind(...exactKeys)
     ]);
 
     const nextNo = (existing.no && parseInt(existing.no, 10) > 0) ? parseInt(existing.no, 10) + 1 : null;
@@ -1403,11 +1585,18 @@ export async function deleteStudentMoneyEntry(db, session, body) {
       await recalculateLedgerBalances(db, 'student_money', cleanFy, null, { fromNo: nextNo });
     }
 
-    if (pmMinNo) {
-      await recalculateLedgerBalances(db, 'pm_cashier_book', `FY ${cleanFy}`, existing.date, { fromNo: pmMinNo + 1 });
-    }
-    if (canMinNo) {
-      await recalculateLedgerBalances(db, 'canteen_book', `FY ${cleanFy}`, existing.date, { fromNo: canMinNo + 1 });
+    // Recalculate each affected FY in `pm_cashier_book`
+    const pmRecalcByFy = new Map();
+    pmLinkedRows.forEach(pmRow => {
+      const pmFy = pmRow.fy ? normalizeFyStr(pmRow.fy) : `FY ${cleanFy}`;
+      const rNo = pmRow.no ? parseInt(pmRow.no, 10) : null;
+      const prev = pmRecalcByFy.get(pmFy);
+      if (prev === undefined || (rNo && (!prev || rNo < prev))) {
+        pmRecalcByFy.set(pmFy, rNo);
+      }
+    });
+    for (const [pmFy, minNo] of pmRecalcByFy.entries()) {
+      await recalculateLedgerBalances(db, 'pm_cashier_book', pmFy, existing.date, minNo ? { fromNo: minNo + 1 } : {});
     }
 
     return { success: true };
@@ -1716,6 +1905,13 @@ export async function savePmCashierBookEntry(db, session, body) {
     }
 
     if (category === 'PM Withdraw' && studentId > 0 && credit > 0) {
+      const carriedNextFy = await isStudentCarriedToNextFy(db, cleanFy, studentId);
+      if (carriedNextFy) {
+        return {
+          success: false,
+          message: `မုန့်ဖိုးထုတ်ပေးခွင့် မပြုပါ! ကျောင်းသား၏ (${cleanFy}) လက်ကျန်ငွေကို (${carriedNextFy}) သို့ Opening Balance သယ်ယူပြီးဖြစ်ပါသည်။ (${carriedNextFy}) တွင်သာ ထုတ်ပေးပါ။`
+        };
+      }
       const walletRes = await getStudentWalletBalance(db, { fy: cleanFy, studentId });
       let curStuBal = parseFloat(walletRes?.data?.netBalance || 0);
       if (existingPmc && oldStudentId === studentId) {
@@ -1908,6 +2104,13 @@ export async function saveCanteenBookEntry(db, session, body) {
 
     // 🛡️ 1-Row Wallet Overdraft Check
     if (category === 'POS Sales' && studentId > 0) {
+      const carriedNextFy = await isStudentCarriedToNextFy(db, cleanFy, studentId);
+      if (carriedNextFy) {
+        return {
+          success: false,
+          message: `ကန်တင်းအရောင်း မအောင်မြင်ပါ! ကျောင်းသား၏ (${cleanFy}) လက်ကျန်ငွေကို (${carriedNextFy}) သို့ Opening Balance သယ်ယူပြီးဖြစ်ပါသည်။`
+        };
+      }
       const walletRes = await getStudentWalletBalance(db, { fy: cleanFy, studentId });
       const curStuBal = parseFloat(walletRes?.data?.netBalance || 0);
       if (debit > curStuBal) {

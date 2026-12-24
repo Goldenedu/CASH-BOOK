@@ -136,8 +136,8 @@ async function createTargetCashierTransferStatement(db, body, sourceBookTitle, t
 
   const stmt = db.prepare(`
     INSERT INTO ${targetTable} (
-      no, date, responsibility_person, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid
-    ) VALUES (?, ?, ?, 'Transfer', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, datetime('now'), ?)
+      no, date, responsibility_person, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid,  is_locked
+    ) VALUES (?, ?, ?, 'Transfer', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, datetime('now'), ?, 1)
   `).bind(
     targetNo, entryDate, respPersonVal, targetDesc, body.method || 'Cash',
     targetDebit, targetCredit, sourceBookTitle, targetVrNo, my, normFy,
@@ -508,19 +508,22 @@ export async function updateCashierEntry(db, session, body) {
     }
 
     const uid = String(existing.uniqueid || '');
-    const isAutoLocked = Boolean(existing.is_locked) ||
+    const isLinkedFromAnotherBook =
       uid.startsWith('TRANS_') ||
       uid.startsWith('UNIPROFIT_') ||
       uid.startsWith('UNICASHIER_') ||
-      uid.startsWith('INCCASHIER_') ||
-      uid.startsWith('DAILY_INC_');
+      uid.startsWith('DAILY_INC_') ||
+      uid.startsWith('INCMAIN_');
 
-    const isPrivilegedAdmin = ['Owner', 'Admin', 'Finance', 'Accountant'].includes(session?.role || '');
-    if (isAutoLocked && !isPrivilegedAdmin) {
+    if (isLinkedFromAnotherBook) {
       return {
         success: false,
-        message: "ဤစာရင်းသည် မူရင်းစာအုပ်မှ အလိုအလျောက် ရောက်ရှိလာသော စာရင်းဖြစ်သဖြင့် မူရင်းစာအုပ်မှသာ ပြင်ဆင်နိုင်ပါသည်။"
+        message: "ဤစာရင်းသည် အခြားစာအုပ်မှ လွှဲပြောင်း/ချိတ်ဆက်ထားသော စာရင်းဖြစ်သဖြင့် မူရင်းလွှဲပေးသည့် စာအုပ်မှသာ ပြင်ဆင်နိုင်ပါသည်။"
       };
+    }
+    const isPrivilegedAdmin = ['Owner', 'Admin', 'Finance', 'Accountant'].includes(session?.role || '');
+    if (Boolean(existing.is_locked) && !isPrivilegedAdmin) {
+      return { success: false, message: "ဤစာရင်းသည် Lock ချထားသော စာရင်းဖြစ်သဖြင့် ပြင်ဆင်ခွင့် မရှိပါ။" };
     }
 
     const oldNo = existing.no ? parseInt(existing.no, 10) : null;
@@ -661,19 +664,22 @@ export async function deleteCashierEntry(db, session, body) {
     }
 
     const uid = String(existing.uniqueid || '');
-    const isAutoLocked = Boolean(existing.is_locked) ||
+    const isLinkedFromAnotherBook =
       uid.startsWith('TRANS_') ||
       uid.startsWith('UNIPROFIT_') ||
       uid.startsWith('UNICASHIER_') ||
-      uid.startsWith('INCCASHIER_') ||
-      uid.startsWith('DAILY_INC_');
+      uid.startsWith('DAILY_INC_') ||
+      uid.startsWith('INCMAIN_');
 
-    const isPrivilegedAdmin = ['Owner', 'Admin', 'Finance', 'Accountant'].includes(session?.role || '');
-    if (isAutoLocked && !isPrivilegedAdmin) {
+    if (isLinkedFromAnotherBook) {
       return {
         success: false,
-        message: "ဤစာရင်းသည် မူရင်းစာအုပ်မှ အလိုအလျောက် ရောက်ရှိလာသော စာရင်းဖြစ်သဖြင့် မူရင်းစာအုပ်မှသာ ဖျက်သိမ်းနိုင်ပါသည်။"
+        message: "ဤစာရင်းသည် အခြားစာအုပ်မှ လွှဲပြောင်း/ချိတ်ဆက်ထားသော စာရင်းဖြစ်သဖြင့် မူရင်းလွှဲပေးသည့် စာအုပ်မှသာ ပြင်ဆင်နိုင်ပါသည်။"
       };
+    }
+    const isPrivilegedAdmin = ['Owner', 'Admin', 'Finance', 'Accountant'].includes(session?.role || '');
+    if (Boolean(existing.is_locked) && !isPrivilegedAdmin) {
+      return { success: false, message: "ဤစာရင်းသည် Lock ချထားသော စာရင်းဖြစ်သဖြင့် ပြင်ဆင်ခွင့် မရှိပါ။" };
     }
 
     const targetFy = existing.fy ? normalizeFyStr(existing.fy) : null;

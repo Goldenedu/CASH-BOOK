@@ -360,6 +360,62 @@ export async function deleteStaffEntry(db, userSession, body) {
   }
 }
 
+const PAYROLL_TRANSFER_MAP = {
+  "bank": "bank",
+  "bank book": "bank",
+  "main bank book": "bank",
+  "cash": "cash",
+  "cash book": "cash",
+  "main cash book": "cash",
+  "office": "office",
+  "office book": "office",
+  "office exp book": "office",
+  "office expense book": "office",
+  "kitchen": "kitchen",
+  "kitchen book": "kitchen",
+  "kitchen exp book": "kitchen",
+  "kitchen expense book": "kitchen"
+};
+
+function resolvePayrollTransferTarget(rawBook) {
+  if (!rawBook) return null;
+  return PAYROLL_TRANSFER_MAP[String(rawBook).trim().toLowerCase()] || null;
+}
+
+async function createPayrollLinkedTransferStmt(db, body, sourceDebit, sourceCredit, targetTable, entryDate, fy, createdBy, transferUid) {
+  const targetDebit = sourceCredit;
+  const targetCredit = sourceDebit;
+  const prefixMap = { bank: 'BNK', cash: 'CAH', office: 'OFF', kitchen: 'KIT' };
+  const titleMap = {
+    bank: 'Main Bank Book',
+    cash: 'Main Cash Book',
+    office: 'Office Exp Book',
+    kitchen: 'Kitchen Exp Book'
+  };
+  const targetVrNo = await generateVoucherNo(db, targetTable, prefixMap[targetTable] || 'BCK', entryDate);
+  const targetNo = await generateFyNo(db, targetTable, fy);
+  const targetDesc = `[Transfer from HR Payroll Exp Book] ${body.description || ''}`.trim();
+  const targetMethod = body.method || (targetTable === 'bank' ? 'Bank' : 'Cash');
+
+  const dObj = new Date(entryDate);
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const targetMy = !isNaN(dObj.getTime()) ? `${months[dObj.getMonth()]}-${dObj.getFullYear()}` : '';
+
+  const stmt = (targetTable === 'office')
+    ? db.prepare(`
+        INSERT INTO office (
+          no, date, category, description, unit, unit_price, method, debit, credit, balances, liabilities, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid, is_locked
+        ) VALUES (?, ?, 'Transfer', ?, 0, 0, ?, ?, ?, 0, 0, 'HR Payroll Exp Book', ?, ?, ?, ?, ?, datetime('now'), ?, 1)
+      `).bind(targetNo, entryDate, targetDesc, targetMethod, targetDebit, targetCredit, targetVrNo, targetMy, fy, titleMap[targetTable], createdBy, transferUid)
+    : db.prepare(`
+        INSERT INTO ${targetTable} (
+          no, date, category, description, method, debit, credit, balances, transfer, vr_no, my, fy, book_name, created_by, created_at, uniqueid, is_locked
+        ) VALUES (?, ?, 'Transfer', ?, ?, ?, ?, 0, 'HR Payroll Exp Book', ?, ?, ?, ?, ?, datetime('now'), ?, 1)
+      `).bind(targetNo, entryDate, targetDesc, targetMethod, targetDebit, targetCredit, targetVrNo, targetMy, fy, titleMap[targetTable], createdBy, transferUid);
+
+  return { stmt, targetNo };
+}
+
 /**
  * 💡 Save HR Payroll Entry (Strict Full-Time-Only Bonus/Fund + 100% Exact Symmetry Atomic Batch)
  */
@@ -559,10 +615,27 @@ export async function saveHrPayrollForm(db, userSession, body) {
       );
     }
 
+    // 🎯 FIX (Bug 2): Auto-post Payroll Transfer (`TRANS_${uniqueid}`) to Bank/Cash/Office/Kitchen
+    const isPayrollTransfer = !isMigration && (category === 'Transfer') && Boolean(String(body.transfer || '').trim());
+    const transferTargetTable = isPayrollTransfer ? resolvePayrollTransferTarget(body.transfer) : null;
+    let transferInsertedNo = null;
+
+    if (transferTargetTable) {
+      const transferUid = `TRANS_${uniqueid}`;
+      const built = await createPayrollLinkedTransferStmt(
+        db, body, debitVal, creditVal, transferTargetTable, dateStr, fy, userSession?.name || 'Admin', transferUid
+      );
+      batchStatements.push(built.stmt);
+      transferInsertedNo = built.targetNo;
+    }
+
     await db.batch(batchStatements);
 
     // ⚡ Incremental Recalc (`no` နှင့် `balances` အတိအကျ ပြန်တွက်ပေးခြင်း)
     await recalculateLedgerBalances(db, 'payroll', fy, dateStr, { fromNo: newNo });
+    if (transferTargetTable && transferInsertedNo) {
+      await recalculateLedgerBalances(db, transferTargetTable, fy, dateStr, { fromNo: transferInsertedNo });
+    }
 
     return {
       success: true,
