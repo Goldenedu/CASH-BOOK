@@ -25,14 +25,22 @@ import {
 
 const BOOK_TABLE_MAP = {
   "bank": "bank",
+  "bank book": "bank",
   "main bank book": "bank",
   "cash": "cash",
+  "cash book": "cash",
   "main cash book": "cash",
   "office": "office",
+  "office book": "office",
   "office exp book": "office",
+  "office expense book": "office",
   "kitchen": "kitchen",
+  "kitchen book": "kitchen",
   "kitchen exp book": "kitchen",
+  "kitchen expense book": "kitchen",
   "payroll": "payroll",
+  "payroll book": "payroll",
+  "salary book": "payroll",
   "hr payroll exp book": "payroll"
 };
 
@@ -40,6 +48,12 @@ function getTableName(rawBook) {
   if (!rawBook) return "cash";
   const key = String(rawBook).trim().toLowerCase();
   return BOOK_TABLE_MAP[key] || "cash";
+}
+
+function resolveTransferTargetTable(rawBook) {
+  if (!rawBook) return null;
+  const key = String(rawBook).trim().toLowerCase();
+  return BOOK_TABLE_MAP[key] || null;
 }
 
 function getTablePrefix(tableName) {
@@ -343,8 +357,8 @@ export async function saveBankCashEntry(db, session, body) {
     let targetInsertedNo = null;
 
     if (isTransfer) {
-      targetTable = getTableName(body.transfer);
-      if (targetTable !== tableName) {
+    targetTable = resolveTransferTargetTable(body.transfer);
+    if (targetTable && targetTable !== tableName) {
         const transferUid = `TRANS_${uniqueid}`;
         const built = await createTargetTransferStatement(
           db, body, tableName, targetTable, entryDate, my, fy, createdBy, transferUid
@@ -436,7 +450,7 @@ export async function updateBankCashEntry(db, session, body) {
     const credit = parseFloat(body.credit || 0);
 
     const isTransfer = String(body.category || '').trim() === 'Transfer' && body.transfer;
-    const targetTable = isTransfer ? getTableName(body.transfer) : null;
+    const targetTable = isTransfer ? resolveTransferTargetTable(body.transfer) : null;
 
     const batchStatements = [];
     const deletedTransferTables = new Map(); // tbl -> { no, fy }

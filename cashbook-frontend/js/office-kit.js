@@ -587,9 +587,10 @@ function onProductChangeOffice() {
 }
 
 /**
- * 💡 Debit & Uniform Profit Preview Calculator
+ * 💡 Debit & Uniform Profit Preview Calculator (Sale vs Purchase Separated)
  */
-function calculateDebitOffice() {
+function calculateDebitOffice(autoFillDebit) {
+  if (autoFillDebit === undefined) autoFillDebit = true;
   var categoryEl = document.getElementById('office-category');
   var category = categoryEl ? categoryEl.value : '';
 
@@ -599,15 +600,28 @@ function calculateDebitOffice() {
     var unitEl = document.getElementById('office-unit');
     var unit = parseCleanNum(unitEl ? unitEl.value : 0);
     var unitPrice = parseCleanNum(document.getElementById('office-unit-price')?.value);
-    var creditVal = parseCleanNum(document.getElementById('office-credit')?.value);
+    var debitEl = document.getElementById('office-debit');
+    var creditEl = document.getElementById('office-credit');
+    var debitVal = parseCleanNum(debitEl?.value);
+    var creditVal = parseCleanNum(creditEl?.value);
+    var profitDisplayEl = document.getElementById('office-calculated-profit');
 
-    if (creditVal === 0 && document.getElementById('office-debit')) {
-      document.getElementById('office-debit').value = unit * unitPrice;
+    // 🎯 FIX (Bug 3): Purchase Mode (`credit > 0`) => No Sale Profit & Debit = 0
+    if (creditVal > 0) {
+      if (debitEl && debitVal !== 0) debitEl.value = 0;
+      if (profitDisplayEl) profitDisplayEl.innerText = "0.00 MMK (Purchase)";
+      return;
+    }
+
+    if (autoFillDebit && creditVal === 0 && debitEl) {
+      debitEl.value = unit * unitPrice;
+      debitVal = unit * unitPrice;
     }
 
     var productsList = getAvailableUniformProducts();
+    var isSale = (debitVal > 0 && creditVal === 0);
 
-    if (selectedKey && productsList.length > 0) {
+    if (isSale && selectedKey && productsList.length > 0) {
       var rawProd = productsList.find(function (p) {
         var item = getUniformItemProps(p);
         return item.uniqueKey.toLowerCase() === String(selectedKey).trim().toLowerCase() ||
@@ -624,14 +638,16 @@ function calculateDebitOffice() {
 
         var sellingPrice = prod.sellingPrice;
         var profitPerUnit = sellingPrice - unitPrice;
-        var totalProfit = unit * profitPerUnit;
+        var totalProfit = Math.max(0, unit * profitPerUnit);
 
-        var profitDisplayEl = document.getElementById('office-calculated-profit');
         if (profitDisplayEl) {
           profitDisplayEl.innerText = Number(totalProfit || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " MMK";
         }
+        return;
       }
     }
+
+    if (profitDisplayEl) profitDisplayEl.innerText = "0.00 MMK";
   }
 }
 
@@ -867,12 +883,28 @@ function bindModalOfficeListeners() {
 
   var unitPriceInput = document.getElementById('office-unit-price');
   if (unitPriceInput) {
-    unitPriceInput.oninput = calculateDebitOffice;
+    unitPriceInput.oninput = function () { calculateDebitOffice(true); };
   }
 
   var prodSelect = document.getElementById('office-product-id');
   if (prodSelect) {
     prodSelect.onchange = onProductChangeOffice;
+  }
+
+  var debitInput = document.getElementById('office-debit');
+  if (debitInput) {
+    debitInput.oninput = function () {
+      var creditEl = document.getElementById('office-credit');
+      if (parseCleanNum(debitInput.value) > 0 && creditEl && parseCleanNum(creditEl.value) > 0) {
+        creditEl.value = 0;
+      }
+      calculateDebitOffice(false);
+    };
+  }
+
+  var creditInput = document.getElementById('office-credit');
+  if (creditInput) {
+    creditInput.oninput = function () { calculateDebitOffice(false); };
   }
 }
 
@@ -926,10 +958,13 @@ async function saveOfficeForm(e) {
   var unit = parseCleanNum(document.getElementById('office-unit')?.value);
   var unitPrice = parseCleanNum(document.getElementById('office-unit-price')?.value);
 
+  var debitVal = parseCleanNum(document.getElementById('office-debit')?.value);
+  var creditVal = parseCleanNum(document.getElementById('office-credit')?.value);
+  var isUniformSale = (category === "Advance Uniform" || category === "Advance Unifrom") && debitVal > 0 && creditVal === 0;
   var productsList = getAvailableUniformProducts();
   var calculatedProfit = 0;
 
-  if ((category === "Advance Uniform" || category === "Advance Unifrom") && selectedKey && productsList.length > 0) {
+  if (isUniformSale && selectedKey && productsList.length > 0) {
     var rawProd = productsList.find(function (p) {
       var item = getUniformItemProps(p);
       return item.uniqueKey.toLowerCase() === String(selectedKey).trim().toLowerCase() ||
@@ -939,7 +974,7 @@ async function saveOfficeForm(e) {
       var prod = getUniformItemProps(rawProd);
       var sellingPrice = prod.sellingPrice;
       var profitPerUnit = sellingPrice - unitPrice;
-      calculatedProfit = unit * profitPerUnit;
+      calculatedProfit = Math.max(0, unit * profitPerUnit);
       cleanPid = prod.id;
     }
   }
@@ -1064,6 +1099,8 @@ async function editOfficeEntry(uniqueId) {
 
   var creditEl = document.getElementById('office-credit');
   if (creditEl) creditEl.value = row.credit || 0;
+
+  calculateDebitOffice(false);
 
   var liabEl = document.getElementById('office-liabilities');
   if (liabEl) liabEl.value = row.liabilities !== undefined ? row.liabilities : 0;

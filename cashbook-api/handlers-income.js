@@ -642,20 +642,38 @@ async function upsertDailyIncomeRollup(db, tableName, entryDate, fy, createdBy, 
   const isBank = tableName === 'bank';
   const prefix = isBank ? 'BNK' : 'CAH';
   const methodLabel = isBank ? 'Bank' : 'Cash';
+  const otherMethodLabel = isBank ? 'Cash' : 'Bank';
 
   const legacyUid = `DAILY_INC_${tableName.toUpperCase()}_${entryDate}`;
   const fyScopedUid = `DAILY_INC_${tableName.toUpperCase()}_${entryDate}_${fyShort}`;
 
+  // 🎯 FIX (Bug 1): Refunds (`debit > 0`) are posted individually via `INCMAIN_REFUND_*`.
+  // Daily Rollup MUST sum gross positive receipts (`credit > 0`) ONLY to prevent double deduction!
   // Uses idx_income_fy_date (reads ONLY rows of `entryDate` for `normFy`)
   const stats = await db.prepare(`
     SELECT
-      COALESCE(SUM(credit - debit), 0) as netAmount,
-      COUNT(DISTINCT student_id) as studentCount
+      COALESCE(SUM(CASE WHEN credit > 0 THEN credit ELSE 0 END), 0) as grossAmount,
+      COUNT(DISTINCT CASE
+        WHEN credit > 0 THEN CASE WHEN COALESCE(student_id, 0) > 0 THEN student_id ELSE -id END
+      END) as studentCount
     FROM income
-    WHERE fy = ? AND date = ? AND (method LIKE ? OR remark LIKE ?)
-  `).bind(normFy, entryDate, `${methodLabel}%`, `%[Split - ${methodLabel}]%`).first();
+    WHERE fy = ? AND date = ?
+      AND (
+        LOWER(TRIM(COALESCE(method, ''))) LIKE ?
+        OR (
+          LOWER(TRIM(COALESCE(method, ''))) NOT LIKE ?
+          AND remark LIKE ?
+        )
+      )
+  `).bind(
+    normFy,
+    entryDate,
+    `${methodLabel.toLowerCase()}%`,
+    `${otherMethodLabel.toLowerCase()}%`,
+    `%[Split - ${methodLabel}]%`
+  ).first();
 
-  const netAmount = parseFloat(stats?.netAmount || 0);
+  const grossAmount = Math.round(parseFloat(stats?.grossAmount || 0) * 100) / 100;
   const count = parseInt(stats?.studentCount || 0, 10);
 
   // Backward-compatible lookup: check fyScopedUid or legacyUid belonging to normFy
@@ -668,7 +686,7 @@ async function upsertDailyIncomeRollup(db, tableName, entryDate, fy, createdBy, 
     existing = await db.prepare(`SELECT id, no, uniqueid FROM ${tableName} WHERE uniqueid = ?`).bind(targetUid).first();
   }
 
-  if (count <= 0 || netAmount <= 0) {
+  if (count <= 0 || grossAmount <= 0) {
     if (existing) {
       await db.prepare(`DELETE FROM ${tableName} WHERE id = ?`).bind(existing.id).run();
       const deletedNo = existing.no ? parseInt(existing.no, 10) : null;
@@ -680,8 +698,8 @@ async function upsertDailyIncomeRollup(db, tableName, entryDate, fy, createdBy, 
   const ddmmyy = formatDDMMYY(entryDate);
   const studentWord = count === 1 ? 'Student' : 'Students';
   const desc = `Daily Income | ${ddmmyy} | ${count} ${studentWord}`;
-  const debit = netAmount > 0 ? netAmount : 0;
-  const credit = netAmount < 0 ? Math.abs(netAmount) : 0;
+  const debit = grossAmount;
+  const credit = 0;
   const my = getMonthYearLabel(entryDate);
 
   let targetNo = null;
@@ -875,10 +893,11 @@ async function _saveIncomeEntryCore(db, session, body, uniqueid, isMigration, re
       }, isMigration));
 
       if (!isMigration) {
-        const netAmount = credit - debit;
-        if (netAmount > 0) {
+        // 🎯 FIX (Bug 1): Post gross positive receipt (`credit`) to Cashier Individual Line
+        // and post Refund (`debit`) separately via `buildRefundAutoStmts` (100% matches Main Cash/Bank)
+        if (credit > 0) {
           const caStmt = await buildCashierIndividualLineStmt(
-            db, allocState, body.method || 'Cash', netAmount, body, entryDate, my, fy, createdBy, uniqueid, recalcQueue, preservedMap
+            db, allocState, body.method || 'Cash', credit, body, entryDate, my, fy, createdBy, uniqueid, recalcQueue, preservedMap
           );
           if (caStmt) insertStmts.push(caStmt);
         }
